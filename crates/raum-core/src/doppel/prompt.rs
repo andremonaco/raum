@@ -29,7 +29,7 @@ use super::origin::{Origin, PromptAuthor};
 use super::secrets::redact_text;
 use super::select;
 use super::situation::Selection;
-use super::understanding::{Hints, LifeStage, PROMPT_HEADING};
+use super::understanding::{LifeStage, PROMPT_HEADING};
 use crate::agent::AgentKind;
 use crate::config::DoppelConfig;
 
@@ -1503,7 +1503,7 @@ file{} use it.\n\n# How the project uses it\n",
     if ledger.understanding.ready() {
         let _ = writeln!(p, "{PROMPT_HEADING}");
         for stage in [LifeStage::Product, LifeStage::Stack] {
-            let line = ledger.understanding.stage_line(stage, &Hints::default());
+            let line = ledger.understanding.stage_line(stage);
             let _ = writeln!(p, "- {}: {line}", stage.label());
         }
         p.push('\n');
@@ -2070,10 +2070,9 @@ mod tests {
 
     #[test]
     fn look_prompt_has_how_this_project_works_after_where_it_stands() {
-        use crate::doppel::understanding::Hints;
         let ledger = Ledger::default();
         let situation = vec!["Published: v2.1.0 on 28 Nov".to_string()];
-        let understanding = ledger.understanding.prompt_lines(&[], &Hints::default());
+        let understanding = ledger.understanding.prompt_lines(&[]);
         let p = build_prompt(&ObserverContext {
             situation: &situation,
             understanding: &understanding,

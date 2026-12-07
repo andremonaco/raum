@@ -1446,9 +1446,9 @@ describe("<DoppelChat> first contact and an empty chat", () => {
   it("says it is getting to know the project while it studies it, or why it waits", () => {
     const knowing = (h: ReturnType<typeof hydration>, over: Parameters<typeof view>[0] = {}) =>
       view({ knowledge: { facts: [], probes: [], lastStudyMs: 0, hydration: h }, ...over });
-    chat(knowing(hydration("running", { phase: "docs" })));
+    chat(knowing(hydration("running", { phase: "files" })));
     const line = screen.getByTestId("doppel-getting-to-know");
-    expect(line.textContent).toBe("Getting to know this project — reading its docs…");
+    expect(line.textContent).toBe("Getting to know this project — reading its files…");
     expect(line.getAttribute("data-state")).toBe("running");
     // What an empty chat covers is still said under it.
     expect(screen.getByTestId("doppel-receipt").textContent).toBe(

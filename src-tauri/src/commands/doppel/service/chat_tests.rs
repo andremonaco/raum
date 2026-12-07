@@ -2248,7 +2248,7 @@ async fn the_owner_corrects_the_model_through_the_chat() {
                 now,
             )
             .unwrap();
-        u.round.converged_ms = now;
+        u.round.studied_ms = now;
         question = open_check_question(ledger, false, now);
         true
     });

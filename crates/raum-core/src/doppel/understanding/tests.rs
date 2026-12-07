@@ -78,23 +78,6 @@ fn with_part(kind: &str, p: Part, cites: Vec<Cite>) -> EntryDraft {
     }
 }
 
-fn marker(path: &str, provider: Option<&'static str>, slot: &'static str) -> Marker {
-    Marker {
-        path: path.into(),
-        line: 4,
-        word: "word",
-        provider,
-        slot,
-    }
-}
-
-fn hints_with(stage: LifeStage, markers: Vec<Marker>) -> Hints {
-    Hints {
-        markers: BTreeMap::from([(stage, markers)]),
-        ..Hints::default()
-    }
-}
-
 const MODEL: Origin = Origin::ModelFromProject;
 const CODE: Origin = Origin::ObservedByCode;
 const DEV: Origin = Origin::DeveloperTyped;
@@ -104,8 +87,8 @@ fn slots_cover_every_stage_and_keys_are_unique() {
     assert_eq!(SLOTS.len(), 25);
     for stage in LifeStage::ALL {
         assert!(
-            SLOTS.iter().any(|s| s.stage == stage && s.required),
-            "{stage:?} has no required slot"
+            SLOTS.iter().any(|s| s.stage == stage),
+            "{stage:?} has no question"
         );
         assert_eq!(LifeStage::parse(stage.key()), Some(stage));
     }
@@ -504,277 +487,85 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
 }
 
 #[test]
-fn slot_states() {
-    let targets = slot("deploy.targets");
-    let what = slot("product.what");
-    let state = |model: &Understanding, slot: &Slot, hints: &Hints| model.slot_state(slot, hints);
-    let none = Hints::default();
-    let one = |d: EntryDraft, origin: Origin| {
-        let mut m = Understanding::default();
-        m.add(d, origin, 1).unwrap();
-        m
-    };
-
-    // Filled: a file cite, the developer's words, or code.
-    let filled = one(
-        draft("product.what", "A terminal", vec![file("README.md", 1)]),
-        MODEL,
-    );
-    assert_eq!(state(&filled, what, &none), SlotState::Filled);
-    let said = one(
-        draft("product.what", "A terminal", vec![Cite::Message { seq: 1 }]),
-        DEV,
-    );
-    assert_eq!(state(&said, what, &none), SlotState::Filled);
-    let code = one(draft("product.what", "A terminal", vec![chat()]), CODE);
-    assert_eq!(state(&code, what, &none), SlotState::Filled);
-
-    // Absent: only absent entries, each written down.
-    let lib = one(
-        absent(
-            "deploy.targets",
-            "A library; nothing is deployed",
-            vec![file("README.md", 2)],
-        ),
-        MODEL,
-    );
-    assert_eq!(state(&lib, targets, &none), SlotState::Absent);
-
-    // Thin: only a chat, stale, or from outside text.
-    let chat_only = one(draft("product.what", "A terminal", vec![chat()]), MODEL);
-    assert_eq!(state(&chat_only, what, &none), SlotState::Thin);
-    let mut stale = filled.clone();
-    stale.entries[0].stale = true;
-    assert_eq!(state(&stale, what, &none), SlotState::Thin);
-    let outside = one(
-        draft("product.what", "A terminal", vec![file("README.md", 1)]),
-        Origin::ModelFromOutsideText,
-    );
-    assert_eq!(state(&outside, what, &none), SlotState::Thin);
-    let absent_from_chat = one(
-        absent("deploy.targets", "Not deployed", vec![chat()]),
-        MODEL,
-    );
-    assert_eq!(state(&absent_from_chat, targets, &none), SlotState::Thin);
-
-    // Contradictory: absent next to present.
-    let mut both = lib.clone();
-    both.add(
-        with_part(
-            "deploy.targets",
-            part("fly", "raum-web"),
-            vec![file("fly.toml", 1)],
-        ),
-        MODEL,
-        2,
-    )
-    .unwrap();
-    assert_eq!(state(&both, targets, &none), SlotState::Contradictory);
-    // Absent while a marker says otherwise.
-    let deploy_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker(
-            ".github/workflows/deploy.yml",
-            Some("azure_web_app"),
-            "targets",
-        )],
-    );
+fn gaps_are_what_the_study_could_not_find_and_empty_stages() {
+    // Nothing yet: every stage, in order, in the owner's words.
+    let gaps = Understanding::default().gaps();
+    assert_eq!(gaps.len(), LifeStage::ALL.len());
     assert_eq!(
-        state(&lib, targets, &deploy_marker),
-        SlotState::Contradictory
+        (gaps[0].key.as_str(), gaps[0].line.as_str()),
+        ("product", "I could not find what it is.")
     );
-    // An absent deploy while deployments are seen.
-    let deploying = Hints {
-        deployments_seen: true,
-        ..Hints::default()
-    };
-    assert_eq!(state(&lib, targets, &deploying), SlotState::Contradictory);
-    assert_eq!(
-        state(&lib, slot("release.process"), &deploying),
-        SlotState::Empty
-    );
-    // One part with two values for one scope key.
-    let mut scopes = Understanding::default();
-    for (kind, rg) in [("observe.monitoring", "rg-a"), ("observe.logs", "rg-b")] {
-        scopes
-            .add(
-                with_part(
-                    kind,
-                    scoped("app_insights", "web-ai", &[("resource_group", rg)]),
-                    vec![file("infra/main.bicep", 3)],
-                ),
-                MODEL,
-                1,
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        state(&scopes, slot("observe.monitoring"), &none),
-        SlotState::Contradictory
-    );
-    assert_eq!(
-        state(&scopes, slot("observe.logs"), &none),
-        SlotState::Contradictory
-    );
+    assert_eq!(gaps[5].line, "I could not find where it runs.");
 
-    // Missed: a marker names a provider no part in the slot has.
-    let insights_marker = hints_with(
-        LifeStage::Observe,
-        vec![marker(
-            "appsettings.json",
-            Some("app_insights"),
-            "monitoring",
-        )],
-    );
-    let sentry = one(
-        with_part(
-            "observe.monitoring",
-            part("sentry", "web"),
-            vec![file("sentry.ts", 1)],
-        ),
-        MODEL,
-    );
-    let monitoring = slot("observe.monitoring");
-    assert_eq!(
-        state(&sentry, monitoring, &insights_marker),
-        SlotState::Missed {
-            provider: "app_insights".into(),
-            path: "appsettings.json".into()
-        }
-    );
-    let empty = Understanding::default();
-    assert!(matches!(
-        state(&empty, monitoring, &insights_marker),
-        SlotState::Missed { .. }
-    ));
-    // A marker without a provider, or in a slot that takes no part, misses nothing.
-    let alerts_marker = hints_with(
-        LifeStage::Observe,
-        vec![marker("main.bicep", None, "monitoring")],
-    );
-    assert_eq!(
-        state(&sentry, monitoring, &alerts_marker),
-        SlotState::Filled
-    );
-
-    // Unread, then Empty.
-    let unread = Hints {
-        unread: BTreeSet::from([LifeStage::Product]),
-        ..Hints::default()
-    };
-    assert_eq!(state(&empty, what, &unread), SlotState::Unread);
-    assert_eq!(state(&empty, what, &none), SlotState::Empty);
-}
-
-#[test]
-fn requirements_switch_off_when_targets_or_release_are_absent() {
-    let none = Hints::default();
-    let kinds = |model: &Understanding, hints: &Hints| -> Vec<String> {
-        model.gaps(hints).iter().map(|g| g.slot.kind()).collect()
-    };
-    let empty = Understanding::default();
-    let all = kinds(&empty, &none);
-    for kind in [
-        "deploy.targets",
-        "deploy.pipeline",
-        "observe.monitoring",
-        "release.versioning",
-        "release.process",
-    ] {
-        assert!(all.contains(&kind.to_string()), "{kind} in {all:?}");
-    }
-    // Only required slots are gaps when nothing is there.
-    assert!(!all.contains(&"deploy.environments".to_string()));
-    assert_eq!(all.len(), SLOTS.iter().filter(|s| s.required).count());
-
+    // A stage with any entry, absent too, is no gap; a question the study
+    // could not answer is, with what it said.
     let mut model = Understanding::default();
     model
-        .add(
-            absent(
-                "deploy.targets",
-                "A library, never deployed",
-                vec![file("README.md", 1)],
-            ),
-            MODEL,
-            1,
-        )
+        .add(draft("product.what", "A terminal", vec![chat()]), MODEL, 1)
         .unwrap();
     model
         .add(
             absent(
                 "release.process",
-                "Never released",
-                vec![file("README.md", 2)],
+                "A service, never released",
+                vec![file("a", 1)],
             ),
             MODEL,
             1,
         )
         .unwrap();
-    let left = kinds(&model, &none);
-    for kind in [
-        "deploy.targets",
-        "deploy.pipeline",
-        "observe.monitoring",
-        "release.versioning",
-        "release.process",
-    ] {
-        assert!(!left.contains(&kind.to_string()), "{kind} in {left:?}");
-    }
-    assert!(left.contains(&"product.what".to_string()));
-
-    // Files that show monitoring keep observe required.
-    let watched = hints_with(
-        LifeStage::Observe,
-        vec![marker("main.bicep", None, "alerts")],
+    let monitoring = slot("observe.monitoring");
+    model
+        .note_unknown(
+            monitoring,
+            "src/sentry.ts names Sentry, but not which project",
+            vec![],
+            1,
+        )
+        .unwrap();
+    let gaps = model.gaps();
+    let keys: Vec<&str> = gaps.iter().map(|g| g.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "stack",
+            "build",
+            "workflow",
+            "deploy",
+            "observe.monitoring",
+            "dependencies",
+            "security"
+        ]
     );
-    let left = kinds(&model, &watched);
-    assert!(left.contains(&"observe.monitoring".to_string()), "{left:?}");
-    assert!(!left.contains(&"deploy.pipeline".to_string()));
-}
-
-#[test]
-fn gap_lines_are_exact() {
-    let targets = slot("deploy.targets");
-    let cases = [
-        (SlotState::Empty, "I could not find where it runs."),
-        (
-            SlotState::Unread,
-            "I did not get to read everything about where it runs.",
-        ),
-        (
-            SlotState::Thin,
-            "I am not sure about where it runs: I only saw it in a chat or in a file that has \
-             changed.",
-        ),
-        (
-            SlotState::Contradictory,
-            "The files disagree about where it runs.",
-        ),
-        (
-            SlotState::Missed {
-                provider: "azure_web_app".into(),
-                path: "infra/main.bicep".into(),
-            },
-            "infra/main.bicep mentions Azure App Service, but I could not tell which one.",
-        ),
-    ];
-    for (state, line) in cases {
-        assert_eq!(gap_line(targets, &state), line);
-    }
-    // Through `gaps`, in stage then slot order.
-    let gaps = Understanding::default().gaps(&Hints::default());
-    assert_eq!(gaps[0].line, "I could not find what it is.");
-    assert_eq!(gaps[0].stage, LifeStage::Product);
-    assert!(gaps.windows(2).all(|w| w[0].stage <= w[1].stage));
+    assert_eq!(gaps[4].missing, monitoring.missing);
+    assert_eq!(
+        gaps[4].line,
+        format!(
+            "I could not find {}. src/sentry.ts names Sentry, but not which project.",
+            monitoring.missing
+        )
+    );
+    // Said again, it replaces what was said; answered, it is gone.
+    model
+        .note_unknown(monitoring, "no tracker named", vec![], 2)
+        .unwrap();
+    assert_eq!(model.unknown.len(), 1);
+    assert_eq!(model.unknown[0].text, "no tracker named");
+    model.answered(monitoring);
+    assert!(model.unknown.is_empty());
+    assert_eq!(
+        model.note_unknown(slot("observe.logs"), "  ", vec![], 2),
+        Err(Refusal::Empty)
+    );
 }
 
 #[test]
 fn ready_only_after_the_overview() {
     let mut model = Understanding::default();
     assert!(!model.ready());
-    model.round.converged_ms = 5;
+    model.round.studied_ms = 5;
     model.question = Some(CheckQuestion::default());
-    assert!(!model.ready(), "converging is not the overview");
+    assert!(!model.ready(), "a finished study is not the overview");
     model.overview.shown_ms = 6;
     assert!(model.ready());
 }
@@ -958,22 +749,6 @@ fn what_the_developer_called_wrong_is_not_added_again() {
         vec![file_at("fly.toml", 1, "app", "b2")],
     );
     assert_eq!(model.add(changed, MODEL, 3), Err(Refusal::TurnedDown));
-    // Its provider's marker no longer makes a gap there.
-    let fly_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker("fly.toml", Some("fly"), "targets")],
-    );
-    let targets = slot("deploy.targets");
-    assert_eq!(model.slot_state(targets, &fly_marker), SlotState::Empty);
-    let other_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker("deploy.yml", Some("heroku"), "targets")],
-    );
-    assert!(matches!(
-        model.slot_state(targets, &other_marker),
-        SlotState::Missed { .. }
-    ));
-
     // A text entry, rephrased, citing the same unchanged lines.
     let pipeline = |text: &str, line: u32, blob: &str| {
         draft(
@@ -1077,19 +852,28 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
 
 #[test]
 fn prompt_lines_say_not_found_and_stay_under_the_cap() {
-    let none = Hints::default();
     let mut model = Understanding::default();
-    let lines = model.prompt_lines(&[], &none);
+    let lines = model.prompt_lines(&[]);
     assert_eq!(
         lines[0],
         "doppel is still reading this project; much below is not known yet."
     );
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len());
+    assert_eq!(lines[6], "- Where it runs: not found");
+    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
+    // What the study could not answer is named.
+    model
+        .note_unknown(slot("deploy.targets"), "no platform named", vec![], 1)
+        .unwrap();
+    let lines = model.prompt_lines(&[]);
     assert_eq!(
         lines[6],
-        "- Where it runs: where it runs: not found; how it gets deployed: not found"
+        format!(
+            "- Where it runs: {}: not found",
+            slot("deploy.targets").missing
+        )
     );
-    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
+    model.unknown.clear();
 
     model
         .add(
@@ -1123,7 +907,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = model.prompt_lines(&sights, &none);
+    let lines = model.prompt_lines(&sights);
     assert_eq!(
         lines[0],
         "From its files and chats. \"not found\" means nobody has found it yet, not that it does \
@@ -1179,7 +963,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = full.prompt_lines(&many, &none);
+    let lines = full.prompt_lines(&many);
     let size: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
     assert!(size <= MODEL_PROMPT_CHARS, "{size}");
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len() + 2);

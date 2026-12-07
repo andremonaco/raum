@@ -466,7 +466,7 @@ pub fn wanted_checks(ledger: &Ledger) -> Vec<CheckItem> {
 
 /// Open the one check question (plan 25 §3.10): store its checks as
 /// proposed probes of this set and its lookups, and return it. `None`
-/// while one is open, before the study converged, when observing is off,
+/// while one is open, before a study read the files, when observing is off,
 /// when nothing is wanted, or (after the first) within
 /// [`UPDATE_QUESTION_GAP_MS`] of the last one.
 pub fn open_check_question(
@@ -475,8 +475,8 @@ pub fn open_check_question(
     now: u64,
 ) -> Option<CheckQuestion> {
     let u = &ledger.understanding;
-    // After a converged study, or the overview from the files alone.
-    let studied = u.round.converged_ms > 0 || u.overview.files_only;
+    // After a study read the files, or the overview from the files alone.
+    let studied = u.round.studied_ms > 0 || u.overview.files_only;
     if u.question.is_some() || !studied || observe_off {
         return None;
     }

@@ -749,17 +749,18 @@ past chats, how it is built, shipped and watched. What it learns goes into a
 **project model** with nine areas, the stages of a project's life: what it
 is, what it is built with, building and testing, how work flows, releases,
 where it runs, how it is watched, dependencies, and security. Each area has
-a few fixed questions (for where it runs: what runs where, how a change gets
-there, which environments there are). Every answer is a note that says where
-it was read, and raum, not the model, decides what is still missing and when
-a note is out of date. (This study is doppel's own; it has nothing to do with
-how raum prepares a new worktree.)
+a few questions, a checklist the study answers (for where it runs: what runs
+where, how a change gets there, which environments there are). Every answer
+is a note that says where it was read, or why the question does not apply
+here, or what the files do not show. What is missing is what the study said
+it could not find, and any area it found nothing for. raum, not the model,
+decides when a note is out of date. (This study is doppel's own; it has
+nothing to do with how raum prepares a new worktree.)
 
 **When.** As soon as you add a project; for every project not studied yet
 when you switch doppel on; when you choose **study the project again** in
 the project's settings under doppel (a full study, started at once). A
-project studied before doppel kept notes on how it works is studied in full
-once more. After that, a check by code alone runs once a day (see *Staying
+project whose files were never studied is studied in full. After that, a check by code alone runs once a day (see *Staying
 current* below), and every week a refresh reads the chats since the last
 study, when there are any. A study that failed is tried again a day later,
 and one interrupted by quitting raum starts over.
@@ -780,17 +781,29 @@ files (`*.bicep`, `*.tf`, `fly.toml`, Helm charts, …), monitoring and
 dependency-update settings. Every line it keeps is numbered and redacted,
 with environment values blanked. What code can tell on its own (the
 languages from the manifests, the CI from the workflows) is noted at once.
-Then up to six runs on the cheap model, one after the other. A pass with
-nothing to read is skipped.
+Then two runs on the cheap model, one after the other, three when the files
+do not fit in one. A run with nothing to read is skipped. Each is given the
+checklist and answers every question: a note with where it is written, the
+reason it does not apply here (a library is not deployed), or what it would
+need to see. Any question may be answered from any file it was shown.
 
-1. **Docs** fills what the project is, its stack, how it is built, tested
-   and run, how work flows in it and how it is released, from `AGENTS.md`,
+1. **Files** reads the material of all nine areas together: `AGENTS.md`,
    `CLAUDE.md`, `README`, `ARCHITECTURE`, `CONTRIBUTING`, `DOPPEL.md`, the
-   Markdown under `docs/`, the manifests and the other files of those
-   stages. A long document is cut down to its outline: every heading and the
-   first paragraph under it. When a README or a doc also says where the
-   project runs or how it is watched, this pass notes that too: each pass
-   is asked every question, and any file it was shown may answer one.
+   Markdown under `docs/`, the manifests, CI workflows, release and deploy
+   files, monitoring and dependency-update settings. A long document is cut
+   down to its outline: every heading and the first paragraph under it. It
+   is also shown the operations commands the sessions ran (`fly`,
+   `kubectl`, `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host,
+   …) with how often each was used, and the **names** of the configuration
+   variables the project expects: the keys of `.env.example`-style files,
+   Compose `environment:` blocks, `fly.toml`'s `[env]`, `secrets.X` and
+   `vars.X` in workflows. A value is never read, and Kubernetes `Secret`
+   manifests are skipped. When a file names a service and the run cannot
+   tell which one (Sentry, but which project), it says so instead of
+   guessing. When the files do not fit in one run, one more run reads the
+   ones left out; it is told which notes raum could not take from the first
+   and why. It proposes no [checks](#observing-the-running-system): checks
+   are built by code.
 2. **Chats** reads the newest sessions of every harness in the project and
    its worktrees (up to 40 per harness): what was asked and how each session
    ended. Claude Code and Codex sessions come from their transcripts,
@@ -800,28 +813,15 @@ nothing to read is skipped.
    learns where things stand and the project's recent history, and may note
    how the project works from a chat; such a note stays unconfirmed until a
    file says the same.
-3. **Infrastructure** fills where it runs, how it is watched, how its
-   dependencies are kept up to date and how its secrets are kept, from those
-   files, the operations commands the sessions ran (`fly`, `kubectl`,
-   `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host, …) with how
-   often each was used, and the **names** of the configuration variables the
-   project expects: the keys of `.env.example`-style files, Compose
-   `environment:` blocks, `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in
-   workflows. A value is never read, and Kubernetes `Secret` manifests are
-   skipped. It proposes no [checks](#observing-the-running-system): checks
-   are built by code.
-4. **Looking again at what is unclear**: raum lists what is still missing
-   and looks again, in at most three short passes, each on at most four
-   things and only the files that bear on them, the ones not shown yet
-   first. Nothing is asked twice about the same files. When no such pass is
-   left the study is done, and what is still unclear stays a gap.
 
 **Every note is checked.** Each note says where it is written: a file and
 line with a few words copied from that line, or a chat the pass was shown.
 raum checks each quote against the lines it showed (within three lines) and
 drops a citation that does not match; a note with none left is not kept. The
 name of a deployed app, and a value such as a resource group, must be on a
-cited line too, so the model cannot invent one.
+cited line too, so the model cannot invent one. A note raum does not take
+is not dropped in silence: why goes to the follow-up run when there is one,
+and into raum's log.
 
 **The overview.** When the first study is done, doppel posts its overview
 of the project in the chat, once: what its passes were shown ("I read 5
@@ -843,7 +843,7 @@ runs, how it is watched or its releases, doppel says so in one message
 ("How it is watched changed: Sentry `shop-web`: …"). The other areas change
 quietly; the settings view shows them. After the overview doppel may ask
 about one thing it could not find, as a plain message with no buttons ("I
-still do not know how it is monitored for shop. If you tell me, I will note
+still do not know how it is watched for shop. If you tell me, I will note
 it."): only about where it runs, how it is watched or its releases, only
 for a project something runs for or people rely on, a day after the
 overview at the soonest, at most once a month, and never about the same
@@ -865,8 +865,9 @@ next question, answered with a click.
 what is there now. A quote that moved is followed (within 20 lines), one
 that is gone marks its note stale, and a note whose files are all gone is
 removed. Your own notes are never changed by code. An area whose files
-changed (a new workflow, a new manifest) is studied again in one short pass,
-at most once a day. When nothing changed, no model runs.
+changed (a new workflow, a new manifest) is studied again: the files run
+reads that area's files and answers its questions again, at most once a
+day. When nothing changed, no model runs.
 
 **raum reads; the model only sees what raum hands it.** raum does all the
 reading itself, skips credential files, and redacts every text before it
@@ -877,13 +878,14 @@ study only learns: it can add and correct notes and facts, never add or
 change cards, and it cannot propose a check.
 
 **What it costs.** A cold start, a project doppel has never seen, is one
-full study: the survey by code, then at most six runs on the cheap model,
-the prompts capped at roughly 64 000 tokens together (40 000 for the first
-three passes, 8 000 for each pass that looks again): a few cents. Later
-studies cost the same or less, and the daily check costs nothing. Every
-pass, those that look again included, waits while today's budget is spent
-or doppel is saving what is left of it; a study that waited goes on another
-day. Studies do not count against `daily_run_cap`.
+full study: the survey by code, then two runs on the cheap model, three
+when the files do not fit in one, the prompts capped at roughly 53 000
+tokens together (20 000 for each files run, 13 000 for the chats run): a
+few cents. Later studies cost the same or less, and the daily check costs
+nothing. A study waits while today's budget is spent or doppel is saving
+what is left of it, and so does the run for the files that did not fit;
+without room for it those files stay unread until the next study. Studies
+do not count against `daily_run_cap`.
 
 **In the project's settings**, under doppel, **How doppel understands this
 project** shows the model: for each area its summary line and its notes,
@@ -2077,7 +2079,7 @@ with `RAUM_DOPPEL_SCOUT=/path/to/project:package` it also scouts that
 dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
 
 `RAUM_DOPPEL_HYDRATE=/path/to/project cargo test -p raum live_hydration -- --ignored --nocapture`
-studies a real project with the three tool-less passes and prints what each
+studies a real project with the tool-less passes and prints what each
 learned (`RAUM_DOPPEL_DUMP=<dir>` writes the prompts there, `RAUM_DOPPEL_DRY=1`
 runs nothing). `RAUM_DOPPEL_CANARY=1 cargo test -p raum live_secret_canary -- --ignored --nocapture`
 plants credential files with a marker in a throwaway repository and asks

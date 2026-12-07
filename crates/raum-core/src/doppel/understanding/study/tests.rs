@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::doppel::hydrate::{
-    HydrationScope, HydrationState, ProjectState, StudyInput, build_study_prompt, directed_due,
+    HydrationScope, HydrationState, ProjectState, StageSet, StudyInput, build_study_prompt,
+    study_due,
 };
 use crate::doppel::knowledge::KnownFact;
-use crate::doppel::understanding::{Entry, SlotState, SlotTries};
+use crate::doppel::understanding::Entry;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -66,6 +67,21 @@ fn ops(list: Vec<DoppelOp>) -> DoppelOps {
     }
 }
 
+fn files() -> PassScope<'static> {
+    PassScope {
+        phase: HydrationPhase::Files,
+        stages: &LifeStage::ALL,
+        follow_up: false,
+    }
+}
+
+fn chats() -> PassScope<'static> {
+    PassScope {
+        phase: HydrationPhase::Chats,
+        ..files()
+    }
+}
+
 fn refusals(r: &StudyReport) -> Vec<(&str, Refusal)> {
     r.refused.iter().map(|(k, e)| (k.as_str(), *e)).collect()
 }
@@ -73,7 +89,7 @@ fn refusals(r: &StudyReport) -> Vec<(&str, Refusal)> {
 const RUST: &str = r#"Cargo.toml:2 "name = "shop"""#;
 
 #[test]
-fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
+fn study_ops_are_entry_absent_unknown_forget_and_know_on_chats_only() {
     let list = || {
         vec![
             op("entry", "stack.languages", "Written in Rust", &[RUST]),
@@ -84,24 +100,24 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
                 &[r#"Cargo.toml:1 "[package]""#],
             ),
             op("entry", "deploy.targets", "Runs on Fly.io", &["chat 1"]),
+            op(
+                "unknown",
+                "observe.monitoring",
+                "Which error tracker it reports to",
+                &[],
+            ),
             op("know", "history", "Fixed the cart on 3 Dec", &[]),
             op("know", "deploy", "Runs on Fly", &[]),
             op("probe", "", "is it up", &[]),
             op("add", "", "a card", &[]),
         ]
     };
-    // The docs pass: any slot a cite backs, a later stage's too; no facts,
-    // no probe, no card.
+    // The files pass: any question a cite backs, and what it could not
+    // find; no facts, no probe, no card.
     let mut l = Ledger::default();
-    let r = apply_study_ops(
-        &mut l,
-        &ops(list()),
-        &shown(),
-        HydrationPhase::Docs,
-        MODEL,
-        NOW,
-    );
+    let r = apply_study_ops(&mut l, &ops(list()), &shown(), files(), MODEL, NOW);
     assert_eq!(r.entries.len(), 3);
+    assert_eq!(r.unknown, ["observe.monitoring"]);
     assert_eq!(
         refusals(&r),
         [
@@ -118,21 +134,25 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
             .iter()
             .any(|e| e.absent && e.kind() == "release.process")
     );
-
-    // The chats pass: any slot, and recent work as facts.
-    let mut l = Ledger::default();
-    let r = apply_study_ops(
-        &mut l,
-        &ops(list()),
-        &shown(),
-        HydrationPhase::Chats,
-        MODEL,
-        NOW,
+    let unknown = &l.understanding.unknown[0];
+    assert_eq!(
+        (unknown.stage, unknown.slot.as_str(), unknown.text.as_str()),
+        (
+            LifeStage::Observe,
+            "monitoring",
+            "Which error tracker it reports to"
+        )
     );
+
+    // The chats pass: any question, and recent work as facts; never what
+    // the files lack.
+    let mut l = Ledger::default();
+    let r = apply_study_ops(&mut l, &ops(list()), &shown(), chats(), MODEL, NOW);
     assert_eq!(r.entries.len(), 3);
     assert_eq!(r.facts.knowledge, 1);
     assert_eq!(l.knowledge.facts[0].topic, "history");
-    assert_eq!(refusals(&r)[0], ("know", Refusal::NotHere));
+    assert_eq!(refusals(&r)[0], ("observe.monitoring", Refusal::NotHere));
+    assert!(l.understanding.unknown.is_empty());
     let chat_only = l
         .understanding
         .entries
@@ -153,7 +173,7 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
         &mut l,
         &ops(vec![forget(&entry), forget(&fact), forget("u000000")]),
         &shown(),
-        HydrationPhase::Chats,
+        chats(),
         MODEL,
         NOW,
     );
@@ -164,6 +184,65 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
 }
 
 #[test]
+fn an_unknown_lasts_until_a_files_pass_answers_it() {
+    let mut l = Ledger::default();
+    let unknown = op(
+        "unknown",
+        "deploy.targets",
+        "fly.toml names an app, but not which region",
+        &[r#"fly.toml:1 "app = "shop-web"""#],
+    );
+    apply_study_ops(&mut l, &ops(vec![unknown]), &shown(), files(), MODEL, NOW);
+    let u = &l.understanding.unknown[0];
+    assert_eq!(u.cites.len(), 1, "its cite checked out");
+    let gap = l
+        .understanding
+        .gaps()
+        .into_iter()
+        .find(|g| g.stage == LifeStage::Deploy)
+        .unwrap();
+    assert_eq!(
+        (gap.key.as_str(), gap.line.as_str()),
+        (
+            "deploy.targets",
+            "I could not find where it runs. fly.toml names an app, but not which region."
+        )
+    );
+    // A pass over other stages may not say a deploy question is unknown.
+    let observe = PassScope {
+        stages: &[LifeStage::Observe],
+        ..files()
+    };
+    let r = apply_study_ops(
+        &mut l,
+        &ops(vec![op("unknown", "deploy.targets", "no idea", &[])]),
+        &shown(),
+        observe,
+        MODEL,
+        NOW,
+    );
+    assert_eq!(refusals(&r), [("deploy.targets", Refusal::NotHere)]);
+    // A chat that answers it does not take it back; a file does.
+    let fly = op("entry", "deploy.targets", "Runs on Fly.io", &["chat 1"]);
+    apply_study_ops(&mut l, &ops(vec![fly]), &shown(), chats(), MODEL, NOW);
+    assert_eq!(l.understanding.unknown.len(), 1);
+    let fly = op(
+        "entry",
+        "deploy.targets",
+        "Runs on Fly.io",
+        &[r#"fly.toml:1 "app = "shop-web"""#],
+    );
+    apply_study_ops(&mut l, &ops(vec![fly]), &shown(), files(), MODEL, NOW);
+    assert!(l.understanding.unknown.is_empty());
+    assert!(
+        l.understanding
+            .gaps()
+            .iter()
+            .all(|g| g.stage != LifeStage::Deploy)
+    );
+}
+
+#[test]
 fn a_look_or_chat_cannot_write_the_model() {
     let mut l = Ledger::default();
     let limits = LedgerLimits::default();
@@ -171,6 +250,7 @@ fn a_look_or_chat_cannot_write_the_model() {
         &ops(vec![
             op("entry", "stack.languages", "Written in Rust", &[RUST]),
             op("absent", "release.process", "Never released", &[RUST]),
+            op("unknown", "deploy.targets", "Where it runs", &[]),
         ]),
         limits,
         NOW,
@@ -180,7 +260,7 @@ fn a_look_or_chat_cannot_write_the_model() {
 }
 
 #[test]
-fn an_entry_whose_quote_is_not_on_the_line_is_refused_and_counts_a_try() {
+fn an_entry_whose_quote_is_not_on_the_line_is_refused_with_its_reason() {
     let mut l = Ledger::default();
     let r = apply_study_ops(
         &mut l,
@@ -212,18 +292,20 @@ fn an_entry_whose_quote_is_not_on_the_line_is_refused_and_counts_a_try() {
             op("entry", "build.run", "cargo run", &[]),
         ]),
         &shown(),
-        HydrationPhase::Docs,
+        files(),
         MODEL,
         NOW,
     );
     assert!(r.entries.is_empty());
     assert!(r.refused.iter().all(|(_, e)| *e == Refusal::NoEvidence));
+    // Each is said, for the follow-up pass or the log.
+    assert_eq!(r.reasons.len(), 5);
     assert_eq!(
-        r.tried,
-        BTreeSet::from(
-            ["stack.languages", "build.build", "build.test", "build.run"].map(String::from)
-        )
+        r.reasons[0],
+        "`stack.languages` \"Rust\": no evidence checked out (Cargo.toml:9 \"name = \"shop\"\" \
+         is not on a line you were shown). Copy a few words exactly from the line you cite."
     );
+    assert!(r.reasons[4].contains("(none was given)"), "{:?}", r.reasons);
     assert!(l.understanding.is_empty());
 
     // Within three lines it counts, and the line moves to the quote.
@@ -236,7 +318,7 @@ fn an_entry_whose_quote_is_not_on_the_line_is_refused_and_counts_a_try() {
             &[r#"Cargo.toml:4 "name = "shop"""#],
         )]),
         &shown(),
-        HydrationPhase::Docs,
+        files(),
         MODEL,
         NOW,
     );
@@ -281,14 +363,29 @@ fn a_part_needs_its_name_on_a_cited_line_and_its_values_on_theirs() {
             ),
             // A name no cited line holds.
             part("azure_web_app:shop-api", &[], &[bicep]),
+            // A provider raum does not know.
+            part("acme:shop-web", &[], &[bicep]),
         ]),
         &shown(),
-        HydrationPhase::Infra,
+        files(),
         MODEL,
         NOW,
     );
     assert_eq!(r.entries.len(), 1, "{r:?}");
-    assert_eq!(refusals(&r), [("deploy.targets", Refusal::NoEvidence)]);
+    assert_eq!(
+        refusals(&r),
+        [
+            ("deploy.targets", Refusal::NoEvidence),
+            ("deploy.targets", Refusal::Invalid)
+        ]
+    );
+    assert_eq!(
+        r.reasons,
+        [
+            "`deploy.targets` `azure_web_app:shop-api`: the name shop-api is on none of the cited lines. Cite the line that spells it out.",
+            "`deploy.targets` `acme:shop-web`: acme is not a provider on the list for this question; say it in the note and leave `title` null."
+        ]
+    );
     let entry = &l.understanding.entries[0];
     let p = entry.part.as_ref().unwrap();
     assert_eq!(
@@ -312,7 +409,7 @@ fn a_part_needs_its_name_on_a_cited_line_and_its_values_on_theirs() {
         &mut l,
         &ops(vec![part("fly:shop-web", &[], &["chat 1"])]),
         &shown(),
-        HydrationPhase::Chats,
+        chats(),
         MODEL,
         NOW,
     );
@@ -320,7 +417,7 @@ fn a_part_needs_its_name_on_a_cited_line_and_its_values_on_theirs() {
 }
 
 #[test]
-fn the_infra_pass_has_no_probe_op() {
+fn a_files_pass_has_no_probe_op() {
     let mut l = Ledger::default();
     let probe = DoppelOp {
         op: "probe".into(),
@@ -328,14 +425,7 @@ fn the_infra_pass_has_no_probe_op() {
         note: Some("is it up".into()),
         ..DoppelOp::default()
     };
-    let r = apply_study_ops(
-        &mut l,
-        &ops(vec![probe]),
-        &shown(),
-        HydrationPhase::Infra,
-        MODEL,
-        NOW,
-    );
+    let r = apply_study_ops(&mut l, &ops(vec![probe]), &shown(), files(), MODEL, NOW);
     assert_eq!(refusals(&r), [("probe", Refusal::NotHere)]);
     assert!(l.knowledge.probes.is_empty());
 }
@@ -361,124 +451,54 @@ fn survey() -> Survey {
     }
 }
 
-fn filled(model: &mut Understanding, kind: &str) {
-    model
-        .add(
-            EntryDraft {
-                slot: parse_slot(kind).unwrap(),
-                text: format!("{kind} is known"),
-                absent: false,
-                cites: vec![Cite::File {
-                    path: "README.md".into(),
-                    line: 1,
-                    quote: "x x x".into(),
-                    blob: "b".into(),
-                }],
-                part: None,
-            },
-            Origin::ObservedByCode,
-            NOW,
-        )
-        .unwrap();
-}
-
 #[test]
-fn gap_pass_targets_only_unclear_slots_with_unseen_material() {
-    let mut model = Understanding::default();
-    filled(&mut model, "product.what");
-    let seen = BTreeSet::from(["README.md".to_string()]);
-    let pass = next_gap_pass(&model, &survey(), &seen, &Hints::default()).unwrap();
-    assert!(!pass.gaps.is_empty() && pass.gaps.len() <= MAX_GAPS_PER_PASS);
-    for g in &pass.gaps {
-        assert!(
-            matches!(g.stage, LifeStage::Product | LifeStage::Deploy),
-            "{} has no material",
-            g.slot.kind()
-        );
-        assert_ne!(g.slot.kind(), "product.what", "filled");
-    }
-    // Stage order, and what was not shown yet first.
-    let stages: Vec<LifeStage> = pass.gaps.iter().map(|g| g.stage).collect();
-    let mut sorted = stages.clone();
-    sorted.sort();
-    assert_eq!(stages, sorted);
-    assert_eq!(pass.material[0].path, "fly.toml");
+fn the_follow_up_reads_only_what_the_caps_left_out_with_the_reasons() {
+    let first = FilesPass::first(
+        &survey(),
+        &BTreeSet::from([LifeStage::Product, LifeStage::Deploy]),
+    );
+    let paths: Vec<&str> = first.material.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(paths, ["README.md", "fly.toml"]);
+    assert_eq!(first.stages, [LifeStage::Product, LifeStage::Deploy]);
+    // Everything was shown: no follow-up.
+    let all = BTreeSet::from(["README.md".to_string(), "fly.toml".to_string()]);
+    assert_eq!(first.follow_up(&all, &[]), None);
+    // The caps left fly.toml out: one follow-up for it, with what code
+    // refused, and never a second.
+    let readme = BTreeSet::from(["README.md".to_string()]);
+    let reasons = vec!["`deploy.targets` \"Fly\": no evidence checked out".to_string()];
+    let next = first.follow_up(&readme, &reasons).unwrap();
+    assert!(next.follow_up);
+    assert_eq!(next.material.len(), 1);
+    assert_eq!(next.material[0].path, "fly.toml");
+    assert_eq!(next.refused, reasons);
+    assert_eq!(next.follow_up(&BTreeSet::new(), &[]), None);
 
-    // Nothing has material: nothing to look at again.
-    assert_eq!(
-        next_gap_pass(
-            &Understanding::default(),
-            &Survey::default(),
-            &seen,
-            &Hints::default()
+    // Its prompt says what was refused, and asks only for what these files
+    // add.
+    let ledger = Ledger::default();
+    let survey = survey();
+    let input = StudyInput {
+        project_name: "shop",
+        ledger: &ledger,
+        survey: &survey,
+        variables: &[],
+        chats: &[],
+        state: &ProjectState::default(),
+        ops: &[],
+        now_ms: NOW,
+    };
+    let p = build_study_prompt(HydrationPhase::Files, &input, Some(&next)).unwrap();
+    assert!(
+        p.prompt.contains(
+            "raum could not take these from the first reading. Write one again only if a file \
+             below shows it:\n- `deploy.targets` \"Fly\": no evidence checked out\n"
         ),
-        None
+        "{}",
+        p.prompt
     );
-}
-
-/// Run gap passes the way the study does, the model learning nothing.
-/// The study's first passes showed all of the material already.
-fn run_gap_passes(model: &mut Understanding, survey: &Survey) -> Vec<Vec<String>> {
-    let mut seen: BTreeSet<String> = survey
-        .material
-        .values()
-        .flatten()
-        .map(|m| m.path.clone())
-        .collect();
-    let mut passes = Vec::new();
-    while let Some(pass) = next_gap_pass(model, survey, &seen, &Hints::default()) {
-        for g in &pass.gaps {
-            let digest = survey.digests.get(&g.stage).cloned().unwrap_or_default();
-            model.note_try(&g.slot.kind(), &digest);
-        }
-        seen.extend(pass.material.iter().map(|m| m.path.clone()));
-        model.round.gap_passes += 1;
-        passes.push(pass.gaps.iter().map(|g| g.slot.kind()).collect());
-        assert!(passes.len() <= 10, "never converges");
-    }
-    passes
-}
-
-#[test]
-fn the_study_converges_within_three_gap_passes() {
-    let mut model = Understanding::default();
-    let passes = run_gap_passes(&mut model, &survey());
-    assert!(!passes.is_empty() && passes.len() <= usize::from(MAX_GAP_PASSES));
-    // A new study starts its round again; with every slot tried on this
-    // material, there is nothing left to look at.
-    model.round.gap_passes = 0;
-    let again = run_gap_passes(&mut model, &survey());
-    let asked: BTreeSet<&String> = passes.iter().flatten().collect();
-    assert!(
-        again.iter().flatten().all(|k| !asked.contains(k)),
-        "{again:?}"
-    );
-}
-
-#[test]
-fn a_slot_is_not_asked_twice_about_the_same_material() {
-    let mut model = Understanding::default();
-    let first = run_gap_passes(&mut model, &survey());
-    let asked: Vec<String> = first.into_iter().flatten().collect();
-    let mut unique = asked.clone();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(asked.len(), unique.len(), "{asked:?}");
-
-    // The deploy files changed: their slots may be asked about again.
-    model.round.gap_passes = 0;
-    let mut changed = survey();
-    changed
-        .digests
-        .insert(LifeStage::Deploy, "d-deploy-2".into());
-    let seen: BTreeSet<String> = ["README.md", "fly.toml"].map(String::from).into();
-    let pass = next_gap_pass(&model, &changed, &seen, &Hints::default()).unwrap();
-    assert!(
-        pass.gaps.iter().all(|g| g.stage == LifeStage::Deploy),
-        "{pass:?}"
-    );
-    let tries = &model.tries;
-    assert!(pass.gaps.iter().all(|g| tries.contains_key(&g.slot.kind())));
+    assert!(p.prompt.contains("the first reading had no room for"));
+    assert!(p.shown.files.contains_key("fly.toml") && !p.shown.files.contains_key("README.md"));
 }
 
 fn entry_citing(path: &str, line: u32, quote: &str, blob: &str, origin: Origin) -> Entry {
@@ -656,16 +676,17 @@ fn nothing_changed_runs_no_model() {
     ledger.understanding.restudy = f.restudy;
     ledger.knowledge.hydration.state = HydrationState::Done;
     ledger.knowledge.last_study_ms = NOW - 2 * DAY;
-    assert_eq!(directed_due(&ledger, NOW), None);
+    ledger.understanding.round.studied_ms = NOW - 2 * DAY;
+    assert_eq!(study_due(&ledger, NOW, false), None);
 
-    // Something to study again: a directed study, at most one a day.
+    // Something to study again: those stages, at most once a day.
     ledger.understanding.restudy = BTreeSet::from([LifeStage::Workflow]);
     assert!(matches!(
-        directed_due(&ledger, NOW),
-        Some(HydrationScope::Directed(s)) if s.stages() == BTreeSet::from([LifeStage::Workflow])
+        study_due(&ledger, NOW, false),
+        Some(HydrationScope::Changed(s)) if s.stages() == BTreeSet::from([LifeStage::Workflow])
     ));
     ledger.knowledge.last_study_ms = NOW - DAY / 2;
-    assert_eq!(directed_due(&ledger, NOW), None);
+    assert_eq!(study_due(&ledger, NOW, false), None);
 }
 
 #[test]
@@ -693,12 +714,7 @@ fn legacy_model_facts_are_shown_then_retired_developer_facts_kept_as_entries() {
             .unwrap();
     }
     // Before the overview the passes see them, as not checked.
-    let shown = crate::doppel::hydrate::render_model_for_study(
-        &ledger,
-        &Hints::default(),
-        &LifeStage::ALL,
-        false,
-    );
+    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
     assert!(shown.contains("# Noted before (not checked)\n"), "{shown}");
     for text in [
         "(deploy) Deployed to Fly.io as shop-web",
@@ -736,95 +752,81 @@ fn legacy_model_facts_are_shown_then_retired_developer_facts_kept_as_entries() {
         text: "left over".into(),
         ..KnownFact::default()
     });
-    let shown = crate::doppel::hydrate::render_model_for_study(
-        &ledger,
-        &Hints::default(),
-        &LifeStage::ALL,
-        false,
-    );
+    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
     assert!(!shown.contains("Noted before"), "{shown}");
 }
 
 #[test]
 fn study_job_text_is_exact() {
-    let gap = |kind: &str| Gap {
-        stage: parse_slot(kind).unwrap().stage,
-        slot: parse_slot(kind).unwrap(),
-        state: SlotState::Empty,
-        line: String::new(),
-    };
-    let pass = GapPass {
-        gaps: vec![gap("deploy.targets"), gap("observe.monitoring")],
-        stages: BTreeSet::from([LifeStage::Deploy, LifeStage::Observe]),
-        material: vec![Material {
-            path: "fly.toml".into(),
-            lines: vec![(1, "app = \"shop-web\"".into())],
-            whole: true,
-        }],
-    };
     let ledger = Ledger::default();
-    let survey = Survey::default();
+    let survey = survey();
     let input = StudyInput {
         project_name: "shop",
         ledger: &ledger,
         survey: &survey,
-        hints: &Hints::default(),
         variables: &[],
         chats: &[],
         state: &ProjectState::default(),
         ops: &[],
         now_ms: NOW,
     };
-    let p = build_study_prompt(HydrationPhase::Gaps, &input, Some(&pass)).unwrap();
+    // Files of the deploy stage changed: its questions, its material.
+    let pass = FilesPass::first(&survey, &BTreeSet::from([LifeStage::Deploy]));
+    let p = build_study_prompt(HydrationPhase::Files, &input, Some(&pass)).unwrap();
     assert!(
-        p.prompt.contains(
-            "# What is still unclear\n\
-- `deploy.targets`: where it runs: platform and the names of its apps, services or clusters (not found yet)\n\
-- `observe.monitoring`: monitoring or error tracking it reports to (not found yet)\n\
-The files below were picked for these slots. Answer only for them.\n"
-        ),
+        p.prompt
+            .contains("Files of this project changed since you last read them."),
         "{}",
         p.prompt
     );
     let providers: Vec<&str> = super::super::PROVIDERS
         .iter()
-        .filter(|p| pass.gaps.iter().any(|g| p.fits(g.slot)))
+        .filter(|p| super::super::stage_slots(LifeStage::Deploy).any(|s| s.part && p.fits(s)))
         .map(|p| p.key)
         .collect();
-    assert!(providers.contains(&"fly") && providers.contains(&"app_insights"));
+    assert!(providers.contains(&"fly") && !providers.contains(&"app_insights"));
     let job = format!(
         "\n# Your job\n\
-Return `reply: null` and `ops` containing only `entry`, `absent` and `forget` operations.\n\
-- `entry`: one thing the material above shows, for one slot listed below. Needs:\n  \
-- `kind`: the slot, as `stage.slot`;\n  \
+Answer every question below from the material. For each one write an `entry` with where it is written, or `absent` with the reason it does not apply here (a library is not deployed), or `unknown` with what you would need to see. Any question may be answered from any file you were shown. If a file names a service (Sentry, Application Insights) and you cannot tell which one, say so in `unknown` and cite the line.\n\
+Return `reply: null` and `ops` containing only `entry`, `absent`, `unknown` and `forget` operations.\n\
+- `entry`: one thing the material above shows, for one question listed below. Needs:\n  \
+- `kind`: the question, as `stage.question`;\n  \
 - `note`: one plain sentence with the project's real names;\n  \
 - `evidence`: where it is written, each as `path:line \"a few words copied exactly from that line\"`, or `chat N` for chat number N above. At least one. raum checks every quote against the file.\n  \
-- for a slot marked (part) only: `title` as `provider:name`, with a provider from the list below, and in `sources` each value the files spell out, as `key=value path:line`. Never guess a name or a value.\n\
-- `absent`: a slot the material shows does not apply here (a library is not deployed). Needs `kind`, `note` saying why, and `evidence` as above.\n\
+- for a question marked (part) only: `title` as `provider:name`, with a provider from the list below, and in `sources` each value the files spell out, as `key=value path:line`. Never guess a name or a value. A service that is not on the list goes in the note, with `title` null.\n\
+- `absent`: the question does not apply here (a library is not deployed). Needs `kind`, `note` saying why, and `evidence` as above.\n\
+- `unknown`: the material does not answer the question. Needs `kind` and `note` saying what you would need to see; `evidence` as above when a line points at it.\n\
 - `forget`: an entry under \"What you have noted\" that the material above shows is wrong. Needs `id`.\n\
-Slots:\n  \
-- `deploy.targets` (part): where it runs: platform and the names of its apps, services or clusters\n  \
-- `observe.monitoring` (part): monitoring or error tracking it reports to\n\
+Questions:\n{}\
 Providers: {}\n\
-At most 8 entries. Record names of variables and secret stores, never their values. Do not repeat what is already noted. Set every field you do not use to null. If the material shows nothing for a slot, leave the slot out: raum will look again or ask. Do not invent anything.\n",
+At most 40 entries. Record names of variables and secret stores, never their values. Set every field you do not use to null. Do not invent anything.\n",
+        super::super::stage_slots(LifeStage::Deploy)
+            .map(|s| {
+                let part = if s.part { " (part)" } else { "" };
+                format!("  - `{}`{part}: {}\n", s.kind(), s.asks)
+            })
+            .collect::<Vec<_>>()
+            .concat(),
         providers.join(", ")
     );
     assert!(p.prompt.ends_with(&job), "{}", p.prompt);
     // What it showed is what it can be held to.
-    assert_eq!(p.shown.files["fly.toml"][&1], "app = \"shop-web\"");
+    assert_eq!(p.shown.files["fly.toml"][&1], "x");
+    assert!(!p.shown.files.contains_key("README.md"));
 }
 
 #[test]
-fn a_study_goes_on_where_it_stopped_and_one_from_before_the_model_starts_over() {
-    use crate::doppel::hydrate::study_due;
+fn what_study_is_due() {
     let mut ledger = Ledger::default();
-    ledger.knowledge.hydration.state = HydrationState::Done;
-    ledger.knowledge.last_study_ms = NOW - DAY;
-    // Studied before the model existed: in full, once.
+    // Not studied yet at all: in full.
     assert_eq!(study_due(&ledger, NOW, false), Some(HydrationScope::Full));
     assert_eq!(study_due(&ledger, NOW, true), None);
+    // Done, but the files were never studied: in full, once.
+    ledger.knowledge.hydration.state = HydrationState::Done;
+    ledger.knowledge.last_study_ms = NOW - DAY;
+    assert_eq!(study_due(&ledger, NOW, false), Some(HydrationScope::Full));
 
-    // A full study begins: the code entries go in and its round starts.
+    // A study begins: the code entries go in, once.
     let mut s = survey();
     s.code_entries = vec![EntryDraft {
         slot: parse_slot("stack.languages").unwrap(),
@@ -838,72 +840,36 @@ fn a_study_goes_on_where_it_stopped_and_one_from_before_the_model_starts_over() 
         }],
         part: None,
     }];
-    ledger.understanding.round.gap_passes = 3;
-    ledger.understanding.round.converged_ms = 5;
-    ledger.understanding.begin_study(&s, true, NOW);
-    ledger.understanding.begin_study(&s, false, NOW);
+    ledger.understanding.begin_study(&s, NOW);
+    ledger.understanding.begin_study(&s, NOW);
     assert_eq!(ledger.understanding.entries.len(), 1, "added once");
     assert_eq!(
         ledger.understanding.entries[0].origin,
         Origin::ObservedByCode
     );
-    assert_eq!(
-        ledger.understanding.round,
-        super::super::StudyRound::default()
-    );
-    ledger.understanding.record_material(&s, &LifeStage::ALL);
 
-    // Its gap passes waited for budget: it goes on from its round.
-    let pass = next_gap_pass(
-        &ledger.understanding,
-        &s,
-        &BTreeSet::new(),
-        &Hints::default(),
-    )
-    .unwrap();
-    ledger.understanding.start_gap_pass(&pass, &s, false);
-    assert_eq!(ledger.understanding.round.gap_passes, 1);
-    assert!(
-        pass.gaps
-            .iter()
-            .all(|g| ledger.understanding.tries[&g.slot.kind()].passes == 1)
-    );
-    assert_eq!(study_due(&ledger, NOW, false), Some(HydrationScope::Resume));
-
-    // Converged: only the weekly refresh or a directed study from here.
-    ledger.understanding.converge(NOW);
+    // Studied: the weekly refresh of new chats, or the stages that changed.
+    ledger.understanding.round.studied_ms = NOW - DAY;
     assert_eq!(study_due(&ledger, NOW, false), None);
     ledger.understanding.restudy.insert(LifeStage::Deploy);
-    let Some(HydrationScope::Directed(stages)) = study_due(&ledger, NOW, false) else {
-        panic!("a directed study");
-    };
-    let directed = directed_pass(
-        &ledger.understanding,
-        &s,
-        &stages.stages(),
-        &Hints::default(),
-    );
-    ledger.understanding.start_gap_pass(&directed, &s, true);
-    assert!(ledger.understanding.restudy.is_empty());
-    assert_eq!(
-        ledger.understanding.round.gap_passes, 1,
-        "not part of the round"
-    );
-    assert_eq!(study_due(&ledger, NOW, false), None);
-    ledger.knowledge.last_study_ms = NOW - 8 * DAY;
     assert_eq!(
         study_due(&ledger, NOW, false),
-        Some(HydrationScope::Refresh)
+        Some(HydrationScope::Changed(StageSet::of(&[LifeStage::Deploy])))
     );
-    assert!(HydrationScope::Refresh.new_chats_only() && !HydrationScope::Full.new_chats_only());
-
-    // Not studied yet at all: as before.
-    let fresh = Ledger::default();
-    assert_eq!(study_due(&fresh, NOW, false), Some(HydrationScope::Full));
+    ledger.understanding.restudy.clear();
+    ledger.knowledge.last_study_ms = NOW - 8 * DAY;
+    let weekly = HydrationScope::Changed(StageSet::default());
+    assert_eq!(study_due(&ledger, NOW, false), Some(weekly));
+    assert_eq!(weekly.phases(), [HydrationPhase::Chats]);
+    assert!(weekly.new_chats_only() && !HydrationScope::Full.new_chats_only());
+    assert_eq!(
+        HydrationScope::Full.phases(),
+        [HydrationPhase::Files, HydrationPhase::Chats]
+    );
 }
 
 #[test]
-fn a_pass_folds_in_verified_entries_counts_refusals_as_tries_and_records_its_material() {
+fn a_pass_folds_in_verified_entries_and_records_its_material() {
     let mut ledger = Ledger::default();
     let s = Survey {
         digests: BTreeMap::from([
@@ -912,8 +878,14 @@ fn a_pass_folds_in_verified_entries_counts_refusals_as_tries_and_records_its_mat
         ]),
         ..Survey::default()
     };
+    // What an earlier study could not find; the new one answers again.
+    let test = parse_slot("build.test").unwrap();
+    ledger
+        .understanding
+        .note_unknown(test, "no test command", vec![], 1)
+        .unwrap();
     let report = ledger.fold_study_pass(
-        HydrationPhase::Docs,
+        files(),
         &ops(vec![
             op("entry", "stack.languages", "Written in Rust", &[RUST]),
             op(
@@ -925,34 +897,32 @@ fn a_pass_folds_in_verified_entries_counts_refusals_as_tries_and_records_its_mat
         ]),
         &shown(),
         &s,
-        pass_stages(HydrationPhase::Docs),
         NOW,
     );
     assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.reasons.len(), 1);
     assert_eq!(
         ledger.understanding.entries[0].origin,
         Origin::ModelFromProject
     );
-    assert_eq!(
-        ledger.understanding.tries["build.build"],
-        SlotTries {
-            passes: 1,
-            material: "d-build".into()
-        }
-    );
+    assert!(ledger.understanding.unknown.is_empty());
     assert_eq!(ledger.understanding.material["stack"], "d-stack");
     assert_eq!(ledger.understanding.material["release"], "");
-    assert!(!ledger.understanding.material.contains_key("deploy"));
+
+    // The follow-up keeps what the first pass said it could not find.
+    ledger
+        .understanding
+        .note_unknown(test, "no test command", vec![], 1)
+        .unwrap();
+    let follow_up = PassScope {
+        follow_up: true,
+        ..files()
+    };
+    ledger.fold_study_pass(follow_up, &ops(vec![]), &shown(), &s, NOW);
+    assert_eq!(ledger.understanding.unknown.len(), 1);
 
     // A chats pass shows no files: it records no material.
     let mut ledger = Ledger::default();
-    ledger.fold_study_pass(
-        HydrationPhase::Chats,
-        &ops(vec![]),
-        &Shown::default(),
-        &s,
-        pass_stages(HydrationPhase::Chats),
-        NOW,
-    );
+    ledger.fold_study_pass(chats(), &ops(vec![]), &Shown::default(), &s, NOW);
     assert!(ledger.understanding.material.is_empty());
 }

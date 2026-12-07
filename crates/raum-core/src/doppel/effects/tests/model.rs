@@ -171,7 +171,7 @@ fn fly_part(l: &mut Ledger) -> String {
 /// A ledger whose study converged, so a check question can open.
 fn converged() -> Ledger {
     let mut l = Ledger::default();
-    l.understanding.round.converged_ms = now() - 3_600_000;
+    l.understanding.round.studied_ms = now() - 3_600_000;
     l
 }
 

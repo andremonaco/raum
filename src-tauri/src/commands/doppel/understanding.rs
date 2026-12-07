@@ -1,6 +1,6 @@
 //! What doppel says and asks once it understands a project (plan 25
 //! §3.10, §3.11, §3.13): the overview with the one check question when a
-//! study converged (or from the files alone), later notes and gap
+//! study finished (or from the files alone), later notes and gap
 //! questions, the owner's answer and "leave out", the lookups an answer
 //! allowed, and the read-only settings view. Every check is built by code
 //! from parts the files verified; only a click allows one. Every word is
@@ -11,7 +11,6 @@ use std::path::Path;
 use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::operate::operate_sight;
 use raum_core::doppel::sources::{SourceState, SourceView, source_views};
-use raum_core::doppel::understanding::study::kept_hints;
 use raum_core::doppel::understanding::{
     CheckAnswer, OverviewContext, PartRef, SightInput, StageSight, UnderstandingView,
     answer_checks, finish_lookup, gap_question, later_note, leave_out, lookups_due,
@@ -118,7 +117,6 @@ pub(super) fn post_overview(
             return false;
         };
         let sources = source_views(cfg, &state, |watch| ledger.switched_off(watch), offset);
-        let hints = kept_hints(ledger);
         let before = ledger.clone();
         let text = prepare_overview(
             ledger,
@@ -126,7 +124,6 @@ pub(super) fn post_overview(
             &OverviewContext {
                 project,
                 failure,
-                hints: &hints,
                 sources: &sources,
                 observe_off: cfg.observe == Autonomy::Off,
                 offset_min: offset / 60,
@@ -198,14 +195,11 @@ pub(super) fn after_study(
     if !svc.ledger(slug).understanding.ready() {
         return;
     }
-    say(svc, slug, |ledger, _| {
-        let hints = kept_hints(ledger);
-        later_note(ledger, &hints)
-    });
+    say(svc, slug, |ledger, _| later_note(ledger));
     open_question(svc, slug, cfg.observe);
 }
 
-/// On a scheduled beat: an overview still owed (a study that converged or
+/// On a scheduled beat: an overview still owed (a study that finished or
 /// kept failing before the overview existed), then, once the project is
 /// ready, newly wanted checks and at most one gap question.
 pub(super) fn on_beat(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, project: &str) {
@@ -214,10 +208,7 @@ pub(super) fn on_beat(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, proje
         return;
     }
     open_question(svc, slug, cfg.observe);
-    say(svc, slug, |ledger, now| {
-        let hints = kept_hints(ledger);
-        gap_question(ledger, &hints, project, now)
-    });
+    say(svc, slug, |ledger, now| gap_question(ledger, project, now));
 }
 
 /// The project's settings view (plan 25 §3.15): read-only.
@@ -236,7 +227,6 @@ pub(super) fn view(svc: &DoppelService, slug: &str, cfg: &DoppelConfig) -> Under
     understanding_view(
         &ledger,
         &sights,
-        &kept_hints(&ledger),
         studying,
         now,
         watch::local_utc_offset() / 60,
@@ -249,7 +239,7 @@ const NOT_SAVED: &str = "That answer was not saved. Try again.";
 const NOT_OPEN: &str = "That question is no longer open.";
 
 /// Open the check question for `slug` when one is due: after its study
-/// converged, and later at most weekly, while observing is not off.
+/// finished, and later at most weekly, while observing is not off.
 /// Returns whether one was opened.
 pub(super) fn open_question(svc: &DoppelService, slug: &str, observe: Autonomy) -> bool {
     let mut opened = false;
@@ -402,7 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let svc = DoppelService::with_root(dir.path());
         svc.mutate("p", |ledger, now| {
-            ledger.understanding.round.converged_ms = now;
+            ledger.understanding.round.studied_ms = now;
             ledger
                 .understanding
                 .add(
@@ -522,7 +512,7 @@ mod tests {
         let (_dir, svc) = service_with_part();
         let cfg = DoppelConfig::default();
         svc.mutate("p", |ledger, _| {
-            ledger.understanding.round.converged_ms = 0;
+            ledger.understanding.round.studied_ms = 0;
             ledger.understanding.round.failed = 2;
             true
         });

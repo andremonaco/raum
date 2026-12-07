@@ -1293,14 +1293,11 @@ describe("getting to know the project", () => {
       "Waiting to study this project — the plan is nearly used.",
     );
     expect(line(hydration("waiting"))).toBe("Waiting to study this project.");
-    expect(line(hydration("running", { phase: "docs" }))).toBe(
-      "Studying this project — reading its docs…",
+    expect(line(hydration("running", { phase: "files" }))).toBe(
+      "Studying this project — reading its files…",
     );
     expect(line(hydration("running", { phase: "chats" }))).toBe(
       "Studying this project — reading its chats…",
-    );
-    expect(line(hydration("running", { phase: "infra" }))).toBe(
-      "Studying this project — looking at where it runs…",
     );
     expect(line(hydration("running"))).toBe("Studying this project…");
     expect(

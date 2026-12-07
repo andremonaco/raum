@@ -73,7 +73,7 @@ fn add_part(
 /// A ledger whose study converged.
 fn converged() -> Ledger {
     let mut l = Ledger::default();
-    l.understanding.round.converged_ms = NOW;
+    l.understanding.round.studied_ms = NOW;
     l
 }
 
@@ -544,7 +544,7 @@ fn one_open_question_and_later_ones_at_most_weekly() {
         None,
         "not before the study converged"
     );
-    l.understanding.round.converged_ms = NOW;
+    l.understanding.round.studied_ms = NOW;
     let q = open_check_question(&mut l, false, NOW).unwrap();
     assert!(q.first);
     model_part(&mut l, "heroku", "shop-api", &[]);

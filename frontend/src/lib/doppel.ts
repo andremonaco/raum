@@ -380,10 +380,10 @@ export type DoppelHydrationState = "pending" | "waiting" | "running" | "done" | 
 
 /** What a hydration run reads at the moment: the docs, the past chats of
  *  every harness, or where and how the project runs. */
-export type DoppelHydrationPhase = "docs" | "chats" | "infra" | "gaps";
+export type DoppelHydrationPhase = "files" | "chats";
 
-/** doppel getting to know a project: reading its docs, past chats and
- *  infrastructure files once, then refreshing. Mirror of `Knowledge.hydration`
+/** doppel getting to know a project: reading its files and past chats
+ *  once, then what changed. Mirror of `Knowledge.hydration`
  *  in `raum_core::doppel::knowledge`. */
 export interface DoppelHydration {
   state: DoppelHydrationState;
@@ -2662,10 +2662,8 @@ export const doppelHydration = (knowledge: Pick<DoppelKnowledge, "hydration">): 
   knowledge.hydration ?? NOT_STUDIED;
 
 const HYDRATION_PHASE: Record<DoppelHydrationPhase, string> = {
-  docs: "reading its docs",
+  files: "reading its files",
   chats: "reading its chats",
-  infra: "looking at where it runs",
-  gaps: "looking again at what is unclear",
 };
 
 /** A backend reason as a clause that can sit inside a sentence. */

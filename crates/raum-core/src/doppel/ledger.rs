@@ -262,7 +262,7 @@ impl Ledger {
                 }
                 // The project model is written by a study alone
                 // (`understanding::study::apply_study_ops`).
-                "entry" | "absent" => Err(Refusal::NotHere),
+                "entry" | "absent" | "unknown" => Err(Refusal::NotHere),
                 // Once the overview is shown, how the project works lives in
                 // the project model, which only a study writes: no look,
                 // chat turn or scout adds a fact about it.

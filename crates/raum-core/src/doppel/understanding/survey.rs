@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use super::{Cite, EntryDraft, LifeStage, Marker, parse_slot};
+use super::{Cite, EntryDraft, LifeStage, parse_slot};
 use crate::doppel::hydrate::{
     blank_env_lines, collect_manifests, depth, extension, file_name, is_config_file, is_docs_page,
     is_env_template, read_project_file, read_project_prefix, root_doc_rank,
@@ -57,6 +57,14 @@ const QUOTE_SLACK: u32 = 3;
 const HEAD_BYTES: u64 = 4 * 1024;
 /// Generated or vendored trees nobody wrote.
 const SKIP: &[&str] = &["node_modules/", "vendor/", "third_party/", "target/"];
+
+/// A marker word the survey found on a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    pub path: String,
+    pub line: u32,
+    pub word: &'static str,
+}
 
 /// What the survey found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -216,13 +224,12 @@ pub const MATERIAL: &[(LifeStage, &[&str])] = &[
     ),
 ];
 
-/// A word that marks a slot, and maybe a provider, in the files of some
-/// stages.
+/// A word that makes a file material of a stage and picks the excerpt
+/// windows of a long file. It only points the way: what the file says is
+/// for the study to read.
 #[derive(Debug)]
 pub struct MarkerRule {
     pub stage: LifeStage,
-    pub slot: &'static str,
-    pub provider: Option<&'static str>,
     /// Matched case-insensitively within a line.
     pub words: &'static [&'static str],
     /// The stages whose files are searched.
@@ -233,18 +240,10 @@ use LifeStage as L;
 
 const fn marker(
     stage: LifeStage,
-    slot: &'static str,
-    provider: Option<&'static str>,
     words: &'static [&'static str],
     scan: &'static [LifeStage],
 ) -> MarkerRule {
-    MarkerRule {
-        stage,
-        slot,
-        provider,
-        words,
-        scan,
-    }
+    MarkerRule { stage, words, scan }
 }
 
 const DEPLOY_FILES: &[LifeStage] = &[L::Deploy];
@@ -254,8 +253,6 @@ const WATCH_FILES: &[LifeStage] = &[L::Observe, L::Deploy];
 pub const MARKERS: &[MarkerRule] = &[
     marker(
         L::Stack,
-        "data",
-        None,
         &[
             "postgres",
             "mysql",
@@ -272,8 +269,6 @@ pub const MARKERS: &[MarkerRule] = &[
     ),
     marker(
         L::Release,
-        "process",
-        None,
         &[
             "softprops/action-gh-release",
             "release-plz",
@@ -287,8 +282,6 @@ pub const MARKERS: &[MarkerRule] = &[
     ),
     marker(
         L::Deploy,
-        "targets",
-        Some("azure_web_app"),
         &[
             "azure/webapps-deploy",
             "Microsoft.Web/sites",
@@ -297,66 +290,24 @@ pub const MARKERS: &[MarkerRule] = &[
         ],
         DEPLOY_FILES,
     ),
+    marker(L::Deploy, &["azure/functions-action"], DEPLOY_FILES),
     marker(
         L::Deploy,
-        "targets",
-        Some("azure_functions"),
-        &["azure/functions-action"],
-        DEPLOY_FILES,
-    ),
-    marker(
-        L::Deploy,
-        "targets",
-        Some("azure_container_app"),
         &["Microsoft.App/containerApps", "az containerapp"],
         DEPLOY_FILES,
     ),
     marker(
         L::Deploy,
-        "targets",
-        Some("fly"),
         &["superfly/flyctl-actions", "flyctl deploy"],
         DEPLOY_FILES,
     ),
-    marker(
-        L::Deploy,
-        "targets",
-        Some("kubernetes"),
-        &["kubectl apply", "helm upgrade"],
-        DEPLOY_FILES,
-    ),
-    marker(
-        L::Deploy,
-        "targets",
-        Some("cloudflare_workers"),
-        &["wrangler deploy"],
-        DEPLOY_FILES,
-    ),
-    marker(
-        L::Deploy,
-        "targets",
-        Some("cloud_run"),
-        &["gcloud run deploy"],
-        DEPLOY_FILES,
-    ),
-    marker(
-        L::Deploy,
-        "registry",
-        Some("acr"),
-        &[".azurecr.io"],
-        DEPLOY_FILES,
-    ),
-    marker(
-        L::Deploy,
-        "registry",
-        Some("ghcr"),
-        &["ghcr.io"],
-        DEPLOY_FILES,
-    ),
+    marker(L::Deploy, &["kubectl apply", "helm upgrade"], DEPLOY_FILES),
+    marker(L::Deploy, &["wrangler deploy"], DEPLOY_FILES),
+    marker(L::Deploy, &["gcloud run deploy"], DEPLOY_FILES),
+    marker(L::Deploy, &[".azurecr.io"], DEPLOY_FILES),
+    marker(L::Deploy, &["ghcr.io"], DEPLOY_FILES),
     marker(
         L::Observe,
-        "monitoring",
-        Some("app_insights"),
         &[
             "ApplicationInsights",
             "APPLICATIONINSIGHTS_CONNECTION_STRING",
@@ -368,8 +319,6 @@ pub const MARKERS: &[MarkerRule] = &[
     ),
     marker(
         L::Observe,
-        "logs",
-        Some("log_analytics"),
         &[
             "Microsoft.OperationalInsights/workspaces",
             "azurerm_log_analytics_workspace",
@@ -378,36 +327,18 @@ pub const MARKERS: &[MarkerRule] = &[
     ),
     marker(
         L::Observe,
-        "monitoring",
-        Some("sentry"),
         &["@sentry/", "sentry-sdk", "sentry_sdk"],
         &[L::Observe, L::Deploy, L::Stack, L::Build],
     ),
+    marker(L::Observe, &["dd-trace", "datadog"], WATCH_FILES),
+    marker(L::Observe, &["newrelic"], WATCH_FILES),
     marker(
         L::Observe,
-        "monitoring",
-        Some("datadog"),
-        &["dd-trace", "datadog"],
-        WATCH_FILES,
-    ),
-    marker(
-        L::Observe,
-        "monitoring",
-        Some("new_relic"),
-        &["newrelic"],
-        WATCH_FILES,
-    ),
-    marker(
-        L::Observe,
-        "alerts",
-        None,
         &["metricAlerts", "scheduledQueryRules", "azurerm_monitor_"],
         WATCH_FILES,
     ),
     marker(
         L::Security,
-        "secrets",
-        Some("key_vault"),
         &[
             "Microsoft.KeyVault/vaults",
             "azurerm_key_vault",
@@ -416,13 +347,7 @@ pub const MARKERS: &[MarkerRule] = &[
         &[L::Security, L::Deploy],
     ),
     // `secrets.X` in a workflow; GITHUB_TOKEN is every workflow's.
-    marker(
-        L::Security,
-        "secrets",
-        Some("github_secrets"),
-        &[SECRETS_WORD],
-        &[L::Workflow],
-    ),
+    marker(L::Security, &[SECRETS_WORD], &[L::Workflow]),
 ];
 
 const SECRETS_WORD: &str = "secrets.";
@@ -744,8 +669,6 @@ fn find_markers(
                     path: rel.to_string(),
                     line: u32::try_from(i + 1).unwrap_or(u32::MAX),
                     word,
-                    provider: rule.provider,
-                    slot: rule.slot,
                 },
             ));
             if out.len() >= MARKERS_PER_FILE {

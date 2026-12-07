@@ -6,11 +6,10 @@ use crate::doppel::sources::SourceStatus;
 use crate::doppel::understanding::testkit::{DAY, NOW, file, note, part, shop, sources};
 use crate::doppel::{WATCH_AUDIT, WATCH_CI, WATCH_ISSUES};
 
-fn ctx<'a>(sources: &'a [SourceView], hints: &'a Hints, observe_off: bool) -> OverviewContext<'a> {
+fn ctx(sources: &[SourceView], observe_off: bool) -> OverviewContext<'_> {
     OverviewContext {
         project: "shop",
         failure: None,
-        hints,
         sources,
         observe_off,
         offset_min: 0,
@@ -18,9 +17,8 @@ fn ctx<'a>(sources: &'a [SourceView], hints: &'a Hints, observe_off: bool) -> Ov
 }
 
 fn overview(l: &mut Ledger, sources: &[SourceView], observe_off: bool) -> String {
-    let hints = Hints::default();
     let due = overview_due(&l.understanding, false).expect("an overview is due");
-    prepare_overview(l, due, &ctx(sources, &hints, observe_off), NOW)
+    prepare_overview(l, due, &ctx(sources, observe_off), NOW)
 }
 
 fn fact(summary: &str) -> FactState {
@@ -65,7 +63,7 @@ fn overview_text_is_exact_for_a_full_fixture() {
          requests, dependency audits, dependency research, security alerts.\n\
          I cannot see: whether it builds and its tests pass (doppel never builds or runs \
          tests; CI shows it), how it is monitored.\n\
-         I could not find: how it is monitored; how secrets are kept. If you know, tell me in \
+         I could not find: how it is watched; how its secrets are kept. If you know, tell me in \
          a reply."
     );
     // The one question opened in the same change; the project is ready.
@@ -135,7 +133,7 @@ fn overview_with_no_checks_says_so_and_opens_no_question() {
         "A command-line tool for renaming photos",
         file("README.md", 1, "# rename"),
     );
-    l.understanding.round.converged_ms = NOW;
+    l.understanding.round.studied_ms = NOW;
     let text = overview(&mut l, &sources(), false);
     assert!(
         text.starts_with("I looked shop over. This is how I understand it.\n"),
@@ -185,7 +183,7 @@ fn the_overview_is_posted_once_and_again_only_on_study_again() {
         overview_due(&l.understanding, true),
         Some(OverviewDue::Studied)
     );
-    l.understanding.round.converged_ms = 0;
+    l.understanding.round.studied_ms = 0;
     assert_eq!(
         overview_due(&l.understanding, true),
         None,
@@ -196,7 +194,7 @@ fn the_overview_is_posted_once_and_again_only_on_study_again() {
 #[test]
 fn three_failed_studies_post_a_files_only_overview_and_make_the_project_ready() {
     let mut l = shop();
-    l.understanding.round.converged_ms = 0;
+    l.understanding.round.studied_ms = 0;
     l.understanding.round.listed.clear();
     l.understanding.round.failed = FAILED_STUDIES_BEFORE_FALLBACK - 1;
     assert_eq!(overview_due(&l.understanding, false), None);
@@ -206,9 +204,8 @@ fn three_failed_studies_post_a_files_only_overview_and_make_the_project_ready() 
         Some(OverviewDue::FilesOnly)
     );
 
-    let hints = Hints::default();
     let views = sources();
-    let mut c = ctx(&views, &hints, false);
+    let mut c = ctx(&views, false);
     c.failure = Some("the model did not answer");
     let text = prepare_overview(&mut l, OverviewDue::FilesOnly, &c, NOW);
     assert!(
@@ -224,18 +221,13 @@ fn three_failed_studies_post_a_files_only_overview_and_make_the_project_ready() 
     assert!(l.understanding.question.is_some());
     // Once a study converges after all, the owner gets the real overview.
     assert_eq!(overview_due(&l.understanding, false), None);
-    l.understanding.round.converged_ms = NOW + DAY;
+    l.understanding.round.studied_ms = NOW + DAY;
     assert_eq!(
         overview_due(&l.understanding, false),
         Some(OverviewDue::Studied)
     );
     l.understanding.question = None;
-    prepare_overview(
-        &mut l,
-        OverviewDue::Studied,
-        &ctx(&views, &hints, false),
-        NOW + DAY,
-    );
+    prepare_overview(&mut l, OverviewDue::Studied, &ctx(&views, false), NOW + DAY);
     assert!(!l.understanding.overview.files_only);
 }
 
@@ -257,12 +249,11 @@ fn the_overview_retires_model_topics() {
 
 #[test]
 fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
-    let hints = Hints::default();
     let mut l = shop();
     // Before the overview there is nothing to compare with.
-    assert_eq!(later_note(&mut l, &hints), None);
+    assert_eq!(later_note(&mut l), None);
     overview(&mut l, &sources(), false);
-    assert_eq!(later_note(&mut l, &hints), None, "nothing changed");
+    assert_eq!(later_note(&mut l), None, "nothing changed");
     // Another stage changes silently.
     note(
         &mut l,
@@ -270,7 +261,7 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         "Postgres on Neon",
         file("db/schema.sql", 1, "create table lamps"),
     );
-    assert_eq!(later_note(&mut l, &hints), None);
+    assert_eq!(later_note(&mut l), None);
     // How it is watched changed.
     part(
         &mut l,
@@ -281,10 +272,10 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         file("sentry.client.config.ts", 2, "Sentry.init"),
     );
     assert_eq!(
-        later_note(&mut l, &hints).as_deref(),
+        later_note(&mut l).as_deref(),
         Some("How it is watched changed: Sentry `shop-web`: Runs as shop-web.")
     );
-    assert_eq!(later_note(&mut l, &hints), None, "said once");
+    assert_eq!(later_note(&mut l), None, "said once");
     // Where it runs and releases at once: one row, two lines.
     note(
         &mut l,
@@ -308,7 +299,7 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         file(".github/workflows/release.yml", 3, "release-please"),
     );
     assert_eq!(
-        later_note(&mut l, &hints).as_deref(),
+        later_note(&mut l).as_deref(),
         Some(
             "Where it runs changed: Fly.io app `shop-web`: Runs as shop-web; production and \
              staging; `fly deploy` from the `deploy.yml` workflow.\n\
@@ -319,14 +310,13 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
 
 #[test]
 fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
-    let hints = Hints::default();
     let mut l = shop();
     // Before the overview: never.
-    assert_eq!(gap_question(&mut l, &hints, "shop", NOW), None);
+    assert_eq!(gap_question(&mut l, "shop", NOW), None);
     overview(&mut l, &sources(), false);
-    let asks = "I still do not know how it is monitored for shop. If you tell me, I will note it.";
+    let asks = "I still do not know how it is watched for shop. If you tell me, I will note it.";
     // Not on the day of the overview, and not for a project nobody relies on.
-    assert_eq!(gap_question(&mut l, &hints, "shop", NOW + 2 * DAY), None);
+    assert_eq!(gap_question(&mut l, "shop", NOW + 2 * DAY), None);
     // Something runs for others: a deployment seen lately.
     l.situation.commitments.push(Commitment {
         id: "service:production".into(),
@@ -336,27 +326,27 @@ fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
         ..Commitment::default()
     });
     assert_eq!(
-        gap_question(&mut l, &hints, "shop", NOW + DAY / 2),
+        gap_question(&mut l, "shop", NOW + DAY / 2),
         None,
         "same day"
     );
     assert_eq!(
-        gap_question(&mut l, &hints, "shop", NOW + 2 * DAY).as_deref(),
+        gap_question(&mut l, "shop", NOW + 2 * DAY).as_deref(),
         Some(asks)
     );
-    // At most one a month, and never the same slot within three.
-    assert_eq!(gap_question(&mut l, &hints, "shop", NOW + 10 * DAY), None);
-    assert_eq!(gap_question(&mut l, &hints, "shop", NOW + 40 * DAY), None);
+    // At most one a month, and never the same gap within three.
+    assert_eq!(gap_question(&mut l, "shop", NOW + 10 * DAY), None);
+    assert_eq!(gap_question(&mut l, "shop", NOW + 40 * DAY), None);
     // Only gaps of where it runs, how it is watched and releases: the
     // missing secrets are never asked about.
     l.situation.commitments[0].support = Support::Confirmed { at_ms: NOW };
     assert_eq!(
-        gap_question(&mut l, &hints, "shop", NOW + 93 * DAY).as_deref(),
+        gap_question(&mut l, "shop", NOW + 93 * DAY).as_deref(),
         Some(asks)
     );
     assert_eq!(
         l.understanding.gap_asked.keys().collect::<Vec<_>>(),
-        vec!["observe.monitoring"]
+        vec!["observe"]
     );
 
     // The owner said nobody uses it: no question; a release people rely on
@@ -371,7 +361,7 @@ fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
         support: Support::Declined { at_ms: NOW },
         ..Commitment::default()
     });
-    assert_eq!(gap_question(&mut l, &hints, "shop", NOW + 2 * DAY), None);
+    assert_eq!(gap_question(&mut l, "shop", NOW + 2 * DAY), None);
     l.situation.commitments.push(Commitment {
         id: RELEASE_ID.into(),
         kind: CommitmentKind::Release,
@@ -381,7 +371,7 @@ fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
         ..Commitment::default()
     });
     assert_eq!(
-        gap_question(&mut l, &hints, "shop", NOW + 2 * DAY).as_deref(),
+        gap_question(&mut l, "shop", NOW + 2 * DAY).as_deref(),
         Some(asks)
     );
 }
@@ -408,9 +398,8 @@ fn listed_says_what_a_study_read() {
 fn the_settings_view_renders_cites_gaps_and_reasons() {
     let mut l = shop();
     overview(&mut l, &sources(), false);
-    let hints = Hints::default();
     let sights = crate::doppel::understanding::testkit::sights(&l, &sources(), false);
-    let view = understanding_view(&l, &sights, &hints, None, NOW, 0);
+    let view = understanding_view(&l, &sights, None, NOW, 0);
     assert_eq!(view.overview_ms, Some(NOW));
     assert!(view.question.is_some());
     let deploy = view.stages.iter().find(|s| s.stage == "deploy").unwrap();
@@ -432,7 +421,7 @@ fn the_settings_view_renders_cites_gaps_and_reasons() {
         Some("doppel never builds or runs tests; CI shows it")
     );
     let observe = view.stages.iter().find(|s| s.stage == "observe").unwrap();
-    assert_eq!(observe.gaps, vec!["I could not find how it is monitored."]);
+    assert_eq!(observe.gaps, vec!["I could not find how it is watched."]);
     let json = serde_json::to_value(&view).unwrap();
     assert!(json["stages"][0]["entries"][0]["slotLabel"].is_string());
     assert!(json.get("overviewMs").is_some());

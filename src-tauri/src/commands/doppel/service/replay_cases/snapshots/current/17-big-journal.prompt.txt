@@ -7,15 +7,15 @@ acme-api — {{root}}
 
 # How this project works
 doppel is still reading this project; much below is not known yet.
-- What it is: what it is: not found; who uses it: not found
-- Built with: what it is built with: not found; how its parts fit together: not found
-- Building and testing: how to build it: not found; how to test it: not found
-- How work flows: how changes get merged: not found; what its CI checks: not found
-- Releases: how it is versioned: not found; how a release is made: not found
-- Where it runs: where it runs: not found; how it gets deployed: not found
-- How it is watched: how it is monitored: not found
-- Dependencies: its package managers: not found; how dependencies are kept up: not found
-- Security: how secrets are kept: not found (names only)
+- What it is: not found
+- Built with: not found
+- Building and testing: not found
+- How work flows: not found
+- Releases: not found
+- Where it runs: not found
+- How it is watched: not found
+- Dependencies: not found
+- Security: not found (names only)
 
 
 # To decide — every id below needs one decision in `dispositions`
@@ -361,7 +361,9 @@ Do not raise again anything turned down or called wrong here, nor a close variat
 - acme-claude-21 [claude] finished its last turn in {{root}}
   task: Work on the webhook signature check: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The ch […]
 - acme-claude-22 [claude] finished its last turn in {{root}}
-  task: Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour a […]
+  task: Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is
+- acme-claude-23 [claude] finished its last turn in {{root}}
+  task: Work on the OpenAPI schema: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole […]
 
 # Your job
 Answer with `dispositions` and `ops`. Set every op field you do not use to null.
