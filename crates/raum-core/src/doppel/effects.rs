@@ -196,14 +196,6 @@ pub enum Effect {
         text: String,
         pauses: bool,
     },
-    /// They do not want releases checked against these steps. A take-back.
-    /// `learned_from` and `approved` are copied by code from the recipe,
-    /// never from the model. No effect approves a recipe.
-    DeclineRecipe {
-        recipe_id: String,
-        learned_from: String,
-        approved: bool,
-    },
 }
 
 impl Effect {
@@ -227,7 +219,6 @@ impl Effect {
             Self::LeaveOut { .. } => "leave_out",
             Self::Note { .. } => "note",
             Self::Wrong { .. } => "wrong",
-            Self::DeclineRecipe { .. } => "decline_recipe",
         }
     }
 

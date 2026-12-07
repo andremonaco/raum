@@ -18,7 +18,6 @@ use crate::doppel::situation::{
     Change, Commitment, EvidenceKind, FOCUS_ID, Focus, FocusEvidence, PromiseRefusal,
 };
 use crate::doppel::understanding::checks::{CheckItem, leave_out};
-use crate::doppel::understanding::recipe::{Recipe, decline, restore};
 use crate::doppel::understanding::{Entry, MAX_PER_SLOT, Slot, parse_slot};
 use crate::usage::time::local_day_label;
 
@@ -38,8 +37,6 @@ pub const EXCERPT_CHARS: usize = 160;
 pub const QUESTION_ANSWERED: &str = "That question was answered since; nothing was left out.";
 /// Saying a note is wrong that is gone already.
 pub const NOTE_GONE: &str = "That note is gone already; nothing was forgotten.";
-/// A declined recipe that was answered, declined or replaced since.
-pub const RECIPE_CHANGED: &str = "Those release steps changed since; nothing was declined.";
 
 /// How the owner names what slot `kind` asks about ("how it is monitored").
 #[must_use]
@@ -337,13 +334,6 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 Err(_) => refuse(e, CHANGED_SINCE, now_ms),
             }
         }
-        // Only ever a take-back: `recipe::decline`, never an approval.
-        Effect::DeclineRecipe { recipe_id, .. } => {
-            match decline(&mut ledger.understanding, &recipe_id, now_ms) {
-                Ok(change) => take_change(e, change, now_ms),
-                Err(_) => refuse(e, RECIPE_CHANGED, now_ms),
-            }
-        }
         Effect::Ask { .. } | Effect::WebOff { .. } | Effect::Learned { .. } => {}
     }
 }
@@ -532,19 +522,6 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
             match before {
                 Some(before) if ledger.understanding.entry(entry_id).is_none() => {
                     ledger.restore_entry(before).is_ok()
-                }
-                _ => false,
-            }
-        }
-        // The developer's own Undo click puts back the steps as they were:
-        // an approval only as their earlier Allow click left it, a proposal
-        // as a proposal (`recipe::restore`).
-        Effect::DeclineRecipe { .. } => {
-            let before: Option<Recipe> = parse(e.before.as_ref());
-            let after: Option<Recipe> = parse(e.after.as_ref());
-            match (before, after) {
-                (Some(before), Some(after)) => {
-                    restore(&mut ledger.understanding, &before, &after).is_ok()
                 }
                 _ => false,
             }

@@ -1182,16 +1182,12 @@ fn direction_and_model_effects_need_a_project() {
             id: Some("c1".into()),
             ..op("leave_out")
         },
-        DoppelOp {
-            id: Some("r1a2b3c".into()),
-            ..op("decline_recipe")
-        },
     ];
     // Four effects a message at most: the model kinds in a second one.
     let r = ingest(ops, &g);
     assert_eq!(states(&r), vec![EffectState::Refused; 4]);
     let m = ingest(model, &g);
-    assert_eq!(states(&m), vec![EffectState::Refused; 4]);
+    assert_eq!(states(&m), vec![EffectState::Refused; 3]);
     assert!(
         m.effects
             .iter()

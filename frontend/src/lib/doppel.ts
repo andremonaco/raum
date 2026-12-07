@@ -557,9 +557,6 @@ export interface DoppelView {
   situationQuestion?: DoppelSituationQuestion;
   /** doppel's one open question which read-only checks it may run. */
   checkQuestion?: DoppelCheckQuestion;
-  /** Release steps doppel saw, asking whether to check later releases
-   *  against them (Allow / Not this one). */
-  recipeQuestion?: DoppelRecipeQuestion;
   /** A DOPPEL.md or `.raum.toml` instructions nobody approved as they are
    *  now, one per path (Allow / Not this one; plan 70 A6). */
   textApprovals?: DoppelTextApproval[];
@@ -699,24 +696,6 @@ export interface DoppelSituation {
   last?: DoppelSelection & { atMs: number };
 }
 
-/** Release steps doppel saw once and proposes to check later releases
- *  against (plan 25 §3.18). The text is code-made. */
-export interface DoppelRecipeQuestion {
-  id: string;
-  text: string;
-  askedMs: number;
-}
-
-/** The user's Allow or Not this one under proposed release steps. Only a
- *  click calls it. Rejects with why it could not be taken. */
-export async function doppelRecipeAnswer(
-  projectSlug: string,
-  recipeId: string,
-  allow: boolean,
-): Promise<void> {
-  await invoke("doppel_recipe_answer", { projectSlug, recipeId, allow });
-}
-
 /** doppel asks whether it may follow a DOPPEL.md or `.raum.toml`
  *  instructions as they are now (plan 70 A6). The text is code-made;
  *  `preview` is what "Show the file" expands (redacted, at most 6000
@@ -765,7 +744,7 @@ export const doppelProjectPicture = (slug: string) =>
 
 // ── What doppel owes (plan 40) ───────────────────────────────────────────
 
-/** `publish`: the learning plan's; `recipe`: plan 25's; `respond` to
+/** `publish`: the learning plan's; `respond` to
  *  `operate`: the work kinds (plan 60). An older or newer kind the backend
  *  does not know arrives as `other`. */
 export type DoppelDutyKind =
@@ -774,7 +753,6 @@ export type DoppelDutyKind =
   | "fix"
   | "decision"
   | "publish"
-  | "recipe"
   | "respond"
   | "maintain"
   | "tidy"
@@ -1017,8 +995,6 @@ export interface DoppelStageView {
   now: string[];
   sights: DoppelSight[];
   gaps: string[];
-  /** Releases: the steps the owner approved, as code last saw them hold. */
-  recipe?: { learnedFrom: string; steps: string[] };
 }
 
 /** One check of doppel's question, built by code from the project's files. */
@@ -2918,7 +2894,6 @@ function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
     (view.checkQuestion ? 1 : 0) +
-    (view.recipeQuestion ? 1 : 0) +
     (view.textApprovals?.length ?? 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
@@ -3331,7 +3306,6 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "card"; item: DoppelItem }
   | { kind: "closed"; item: DoppelItem }
   | { kind: "checks"; question: DoppelCheckQuestion }
-  | { kind: "recipe_question"; question: DoppelRecipeQuestion }
   | { kind: "text_approval"; approval: DoppelTextApproval }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
@@ -3421,16 +3395,6 @@ export function doppelTimeline(
         atMs: question.askedMs,
         slug,
         question,
-      });
-    }
-    const recipe = view.recipeQuestion;
-    if (recipe) {
-      entries.push({
-        kind: "recipe_question",
-        key: `${slug}:r:${recipe.id}`,
-        atMs: recipe.askedMs,
-        slug,
-        question: recipe,
       });
     }
     const checks = view.checkQuestion;

@@ -7,7 +7,8 @@
 //! | Stage   | Watch             | Source                                          |
 //! |---------|-------------------|-------------------------------------------------|
 //! | review  | `pull_requests`   | `gh pr list` — review requested / changes asked |
-//! | ship    | `ci`              | `gh run list` on the default branch             |
+//! | ship    | `ci`              | `gh run list` on the default branch and the     |
+//! |         |                   | newest release's tag                            |
 //! | ship    | `dependabot_prs`  | `gh pr list --author app/dependabot`            |
 //! | ship    | `security_alerts` | `gh api repos/{owner}/{repo}/dependabot/alerts` |
 //! | ship    | `audit`           | `cargo audit` / `npm audit`, when installed     |
@@ -483,20 +484,67 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
     )
     .await;
     let runs = gh_json(out)?;
-    let facts = parse_ci_runs(&runs, &branch);
+    let mut facts = parse_ci_runs(&runs, &branch);
+    // A workflow with no finished run in the window (a nightly one in a
+    // busy repository) is unknown: its last failure stands.
+    let mut judged = ci_judged(&runs, &facts, branch_key);
+    // The newest release's tag too, under keys of its own. Unread, what it
+    // reported before stands.
+    if let Some(tag) = newest_release_tag(root).await {
+        let out = gh::run(
+            root,
+            &[
+                "run",
+                "list",
+                "--branch",
+                &tag,
+                "--limit",
+                "20",
+                "--json",
+                "workflowName,status,conclusion,url,headSha",
+            ],
+        )
+        .await;
+        if let Ok(tag_runs) = gh_json(out) {
+            let mut tag_facts = parse_release_runs(&tag_runs, &tag);
+            tag_facts.truncate(MAX_FACTS_PER_WATCH.saturating_sub(facts.len()));
+            judged.extend(ci_judged(&tag_runs, &tag_facts, release_key));
+            facts.extend(tag_facts);
+        }
+    }
     Ok(Some(Polled {
-        // A workflow with no finished run in the window (a nightly one in
-        // a busy repository) is unknown: its last failure stands.
-        judged: Some(ci_judged(&runs, &facts)),
+        judged: Some(judged),
         facts,
         ..Polled::default()
     }))
 }
 
-/// `ci:<workflow>` for every workflow whose state `runs` shows: its newest
+/// The newest published release's tag (not a draft or a prerelease).
+async fn newest_release_tag(root: &Path) -> Option<String> {
+    let out = gh::run(
+        root,
+        &["release", "view", "--json", "tagName", "-q", ".tagName"],
+    )
+    .await;
+    let tag = gh_ok(out).ok()?.stdout.trim().to_string();
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// A workflow's fact key on the default branch.
+fn branch_key(workflow: &str) -> String {
+    format!("{WATCH_CI}:{workflow}")
+}
+
+/// A workflow's fact key on the newest release's tag, whichever tag that
+/// is: a later release whose run passes clears it.
+fn release_key(workflow: &str) -> String {
+    format!("{WATCH_CI}:{workflow}@release")
+}
+
+/// The `key` of every workflow whose state `runs` shows: its newest
 /// finished run is there, and it either passed or is among the reported
 /// `facts` (a failure past the per-watch cap is not known to be over).
-fn ci_judged(runs: &Value, facts: &[Fact]) -> Vec<String> {
+fn ci_judged(runs: &Value, facts: &[Fact], key: fn(&str) -> String) -> Vec<String> {
     let mut seen: Vec<&str> = Vec::new();
     let mut keys = Vec::new();
     for run in runs.as_array().into_iter().flatten() {
@@ -508,7 +556,7 @@ fn ci_judged(runs: &Value, facts: &[Fact]) -> Vec<String> {
             continue;
         }
         seen.push(workflow);
-        let key = format!("{WATCH_CI}:{workflow}");
+        let key = key(workflow);
         let failing = matches!(
             str_at(run, &["conclusion"]),
             "failure" | "timed_out" | "startup_failure"
@@ -1167,6 +1215,15 @@ pub fn parse_security_alerts(json: &Value) -> Vec<Fact> {
 /// The newest run of each workflow on the default branch; failing ones
 /// become facts. `gh run list` is newest-first.
 pub fn parse_ci_runs(json: &Value, branch: &str) -> Vec<Fact> {
+    failing_runs(json, branch_key, &format!("on `{branch}`"))
+}
+
+/// The same for the runs on the newest release's tag.
+pub fn parse_release_runs(json: &Value, tag: &str) -> Vec<Fact> {
+    failing_runs(json, release_key, &format!("on release `{tag}`"))
+}
+
+fn failing_runs(json: &Value, key: fn(&str) -> String, on: &str) -> Vec<Fact> {
     let mut seen: Vec<&str> = Vec::new();
     let mut facts = Vec::new();
     for run in json.as_array().into_iter().flatten() {
@@ -1186,9 +1243,9 @@ pub fn parse_ci_runs(json: &Value, branch: &str) -> Vec<Fact> {
         {
             let sha: String = str_at(run, &["headSha"]).chars().take(7).collect();
             facts.push(Fact {
-                key: format!("{WATCH_CI}:{workflow}"),
+                key: key(workflow),
                 watch: WATCH_CI.to_string(),
-                summary: format!("workflow `{workflow}` is failing on `{branch}`"),
+                summary: format!("workflow `{workflow}` is failing {on}"),
                 detail: format!("at {sha}\n{}", str_at(run, &["url"])),
                 since_ms: 0,
             });
@@ -1853,6 +1910,35 @@ mod tests {
         assert_eq!(facts[0].detail, "at abcdef1\nu1");
     }
 
+    /// Step 1.10: a workflow that failed on the newest release is reported
+    /// apart from the default branch, and a later release that passes
+    /// clears it.
+    #[test]
+    fn ci_reports_a_workflow_that_failed_on_the_newest_release() {
+        let broke = json!([
+            { "workflowName": "release", "status": "completed", "conclusion": "failure",
+              "url": "u9", "headSha": "1234567abc" },
+            { "workflowName": "ci", "status": "completed", "conclusion": "success" }
+        ]);
+        let facts = parse_release_runs(&broke, "v1.3.0");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].key, "ci:release@release");
+        assert_eq!(
+            facts[0].summary,
+            "workflow `release` is failing on release `v1.3.0`"
+        );
+        assert_eq!(facts[0].detail, "at 1234567\nu9");
+        assert_eq!(
+            ci_judged(&broke, &facts, release_key),
+            ["ci:release@release", "ci:ci@release"]
+        );
+        let fixed = json!([
+            { "workflowName": "release", "status": "completed", "conclusion": "success" }
+        ]);
+        assert!(parse_release_runs(&fixed, "v1.3.1").is_empty());
+        assert_eq!(ci_judged(&fixed, &[], release_key), ["ci:release@release"]);
+    }
+
     #[test]
     fn ci_judges_only_the_workflows_its_window_shows() {
         let runs = json!([
@@ -1862,17 +1948,17 @@ mod tests {
         ]);
         let facts = parse_ci_runs(&runs, "main");
         assert_eq!(
-            ci_judged(&runs, &facts),
+            ci_judged(&runs, &facts, branch_key),
             vec!["ci:ci".to_string(), "ci:lint".to_string()],
             "deploy has no finished run here; nightly is not in the window at all"
         );
         // A failure that was not reported (past the cap) is not judged over.
-        assert_eq!(ci_judged(&runs, &[]), vec!["ci:ci".to_string()]);
+        assert_eq!(ci_judged(&runs, &[], branch_key), vec!["ci:ci".to_string()]);
         let mut report = WatchReport::default();
         report.record_poll(
             WATCH_CI,
             Polled {
-                judged: Some(ci_judged(&runs, &facts)),
+                judged: Some(ci_judged(&runs, &facts, branch_key)),
                 facts,
                 ..Polled::default()
             },

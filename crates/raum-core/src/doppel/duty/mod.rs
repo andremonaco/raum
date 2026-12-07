@@ -99,9 +99,6 @@ pub enum DutyKind {
     Fix,
     /// What an investigation decided, and who acts on it.
     Decision,
-    /// A release followed against the steps the owner approved (plan 25
-    /// §3.18): code only, no model step, free.
-    Recipe,
     /// A GitHub issue waiting for an answer, followed to a decision.
     Respond,
     /// A dependency update that is not a plain merge, followed to a
@@ -124,12 +121,11 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Verify,
         Self::Condition,
         Self::Fix,
         Self::Decision,
-        Self::Recipe,
         Self::Respond,
         Self::Maintain,
         Self::Tidy,
@@ -145,7 +141,6 @@ impl DutyKind {
             Self::Condition => "condition",
             Self::Fix => "fix",
             Self::Decision => "decision",
-            Self::Recipe => "recipe",
             Self::Respond => "respond",
             Self::Maintain => "maintain",
             Self::Tidy => "tidy",
@@ -420,7 +415,7 @@ impl Duty {
             return Vec::new();
         }
         match self.kind {
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => {
                 vec![ACTION_DONE, ACTION_DROP]
             }
             DutyKind::Respond
@@ -447,7 +442,7 @@ impl Duty {
             | DutyKind::Tidy
             | DutyKind::Evolve
             | DutyKind::Operate => work::settle_refusal(self).unwrap_or(NOT_OFFERED),
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => NOT_OFFERED,
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => NOT_OFFERED,
         }
     }
 
@@ -837,8 +832,6 @@ pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
     }
     let title = after.title.trim().trim_end_matches('.');
     let text = match after.result.as_deref().map(str::trim) {
-        // A release that broke a recipe: its line says it all (exact).
-        Some(result) if after.kind == DutyKind::Recipe && !result.is_empty() => result.to_string(),
         Some(result) if !result.is_empty() => format!("{title}. {result}"),
         _ => format!("{title}."),
     };

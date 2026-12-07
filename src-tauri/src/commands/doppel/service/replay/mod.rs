@@ -47,7 +47,7 @@ use raum_core::config::DoppelConfig;
 use raum_core::doppel::authority::{self, no_config, shown_sources, source_key, split_window};
 use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
-    offered_commitments, offered_entries, offered_recipes, open_checks, today_line, watch_choices,
+    offered_commitments, offered_entries, open_checks, today_line, watch_choices,
 };
 use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::{
@@ -118,7 +118,6 @@ const OP_KINDS: &[&str] = &[
     "note",
     "wrong",
     "leave_out",
-    "decline_recipe",
     "question",
 ];
 /// The decisions a look gives an input (plan 20 §3.4); scored on the
@@ -650,14 +649,13 @@ fn render_ingest(case: &ReplayCase) -> String {
     let watches = watch_choices(Vec::new());
     let offered = offered_commitments(&case.ledger.situation, 0);
     // As the chat turn fills them: nothing of the model under @all.
-    let (entries, checks, recipes) = if message.scope == MessageScope::Project {
+    let (entries, checks) = if message.scope == MessageScope::Project {
         (
             offered_entries(&case.ledger.understanding, &message.text),
             open_checks(&case.ledger.understanding),
-            offered_recipes(&case.ledger.understanding),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new())
     };
     build_ingest_prompt(&IngestInput {
         project_name: &case.project,
@@ -673,7 +671,6 @@ fn render_ingest(case: &ReplayCase) -> String {
         offered: &offered,
         entries: &entries,
         checks: &checks,
-        recipes: &recipes,
     })
 }
 
@@ -1268,7 +1265,7 @@ fn write_outputs(out: &Path, runs: &[Run], arms: &[String]) -> std::io::Result<S
 fn replay_cases_load_and_expectations_name_real_inputs() {
     let root = Path::new("/replay/root");
     let paths = case_paths();
-    assert_eq!(paths.len(), 29, "the replay set has 29 cases");
+    assert_eq!(paths.len(), 28, "the replay set has 28 cases");
     for path in paths {
         let case = load_case(&path, root).unwrap_or_else(|e| panic!("{e}"));
         let name = &case.name;
@@ -1587,7 +1584,7 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     // Rendered as production reads the message: the ingest prompt and
     // schema, under the ingestion's own system prompt; no look sections.
     for name in [
-        "20-", "21-", "22-", "23-", "24-", "25-", "26-", "27-", "28-", "29-",
+        "20-", "21-", "22-", "23-", "24-", "25-", "26-", "27-", "28-",
     ] {
         let path = case_paths()
             .into_iter()

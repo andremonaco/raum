@@ -106,14 +106,6 @@ const Stage: Component<{ stage: DoppelStageView }> = (p) => {
             .join("; ")}
         </p>
       </Show>
-      <Show when={p.stage.recipe}>
-        {(r) => (
-          <p class="text-[13px] text-muted-foreground" data-testid="doppel-understanding-recipe">
-            Releases are checked against the steps you approved from {r().learnedFrom}:{" "}
-            {r().steps.join("; ")}
-          </p>
-        )}
-      </Show>
       <Show when={p.stage.gaps.length > 0}>
         <p class="text-[13px] text-muted-foreground" data-testid="doppel-understanding-gaps">
           Not found yet: {p.stage.gaps.join("; ")}

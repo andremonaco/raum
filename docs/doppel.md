@@ -190,7 +190,7 @@ its title.
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
 | build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
-| ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
+| ship    | Failing CI on the default branch and on the newest release's tag, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
 
 ## The face
@@ -865,28 +865,6 @@ a note takes it out again, and only while it is still as you left it. A
 message never allows a check: a part you name gets checks only through the
 next question, answered with a click.
 
-**How a release went, checked next time.** After the overview, when a
-release on GitHub went well (published, not a draft or a prerelease, at
-least one workflow ran on its tag, every one of them passed, all of it
-within a day), code writes down the steps it saw and asks in the chat, with
-**Allow** and **Not this one** under it: "I saw how v1.2.0 was released:
-tagged v1.2.0; Release passed in 14 min (run 812); published with 4 assets,
-32 min after the tag. Shall I check the next release against these steps
-and tell you which one does not happen?" Only that click approves the
-steps; no model writes or changes them, and a message can only decline
-them. Approved, they become your own note under how it is released, and
-the next release of the same tag shape is followed against them in order
-(two `gh` calls, at most every 20 minutes, no model, nothing spent): each
-step may take twice as long after the tag as it did then, at least 15
-minutes and at most a day. When every step held, one quiet line says so
-("v1.3.0 was released the usual way."); when one failed or did not happen
-in time, you are told once which one ("v1.3.0: Release did not pass. Last
-time (v1.2.0) it passed in 14 min."), and that release is yours to look at.
-It is never called done on a timeout. A release that held every step but
-one renamed workflow proposes updated steps the same way; the old ones stay
-until you allow the new. After **Not this one** no steps are proposed for
-90 days. The settings view lists the approved steps under Releases.
-
 **Staying current.** Once a day code compares the files the notes cite with
 what is there now. A quote that moved is followed (within 20 lines), one
 that is gone marks its note stale, and a note whose files are all gone is
@@ -1228,7 +1206,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
-| `ci`              | ship    | Workflows whose newest finished run on the default branch failed | `gh run list` |
+| `ci`              | ship    | Workflows whose newest finished run on the default branch, or on the newest release's tag, failed | `gh run list`, `gh release view` |
 | `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
 | `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |

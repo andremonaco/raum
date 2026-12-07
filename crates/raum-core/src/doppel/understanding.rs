@@ -29,7 +29,6 @@ use super::situation::{Change, DAY_MS, clean_label, clean_text, clip, hex6};
 
 pub mod checks;
 pub mod overview;
-pub mod recipe;
 pub mod state;
 pub mod study;
 pub mod survey;
@@ -42,8 +41,8 @@ pub use checks::{
     open_check_question, status_check, wanted_checks,
 };
 pub use overview::{
-    OverviewContext, OverviewDue, OverviewInput, RecipeView, UnderstandingView, gap_question,
-    later_note, listed, overview_due, overview_text, prepare_overview, understanding_view,
+    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, gap_question, later_note,
+    listed, overview_due, overview_text, prepare_overview, understanding_view,
 };
 pub use state::{
     NowLine, OperateSight, Sight, SightInput, SightStatus, StageSight, no_log_reader,
@@ -793,16 +792,6 @@ pub struct Understanding {
     /// did.
     #[serde(skip_serializing_if = "SeenHints::is_empty")]
     pub seen: SeenHints,
-    /// How a release is made, as code observed it (plan 25 §3.18): at most
-    /// [`recipe::MAX_RECIPES`]. Only the owner's click approves one.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub recipes: Vec<recipe::Recipe>,
-    /// The last tag the recipes are done with: learned from, followed to
-    /// the end, or judged.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub recipe_tag: String,
-    /// The last time a release was read for them.
-    pub recipe_read_ms: u64,
 }
 
 /// What a pass, the survey or the owner wants to note.
@@ -1103,22 +1092,6 @@ impl Understanding {
     /// The first overview was shown: elective work may start.
     pub fn ready(&self) -> bool {
         self.overview.shown_ms > 0
-    }
-
-    /// The release recipe the owner approved, if it can be followed.
-    pub fn approved_recipe(&self) -> Option<&recipe::Recipe> {
-        self.recipes.iter().find(|r| {
-            r.stage == LifeStage::Release
-                && r.status == recipe::RecipeStatus::Approved
-                && r.followable()
-        })
-    }
-
-    /// The recipe waiting for the owner's click, if any.
-    pub fn proposed_recipe(&self) -> Option<&recipe::Recipe> {
-        self.recipes
-            .iter()
-            .find(|r| r.status == recipe::RecipeStatus::Proposed)
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -1642,15 +1615,6 @@ impl Understanding {
                 let line = self.joined(stage, hints, Voice::Prompt);
                 if stage == LifeStage::Security {
                     format!("- {}: {line} (names only)", stage.label())
-                } else if stage == LifeStage::Release
-                    && let Some(r) = self.approved_recipe()
-                {
-                    // Before the line, so clipping never cuts it.
-                    format!(
-                        "- {} (checked against the steps you approved from {}): {line}",
-                        stage.label(),
-                        r.learned_from
-                    )
                 } else {
                     format!("- {}: {line}", stage.label())
                 }

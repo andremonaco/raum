@@ -18,7 +18,6 @@ use crate::doppel::model::{
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation};
 use crate::doppel::trust::Capability;
-use crate::doppel::understanding::recipe::RecipeStatus;
 use crate::doppel::understanding::{
     MAX_ENTRY_CHARS, Part, ScopeFrom, ScopeValue, Understanding, parse_slot,
 };
@@ -51,7 +50,7 @@ pub fn not_in_message(value: &str) -> String {
 pub const WEB_MODE: &str = "web";
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 13] = [
+const RECOGNISED: [&str; 12] = [
     "instruction",
     "unrule",
     "task",
@@ -64,7 +63,6 @@ const RECOGNISED: [&str; 13] = [
     "note",
     "wrong",
     "leave_out",
-    "decline_recipe",
 ];
 
 /// Over [`PASTED_CHARS`] characters, over [`PASTED_LINES`] lines, or a code
@@ -658,29 +656,6 @@ fn effects_of(
                 label: item.label.clone(),
             })]
         }
-        "decline_recipe" => {
-            let id = op.id.as_deref().map(str::trim).unwrap_or_default();
-            if project_only {
-                return Some(vec![refused(
-                    Effect::DeclineRecipe {
-                        recipe_id: id.to_string(),
-                        learned_from: String::new(),
-                        approved: false,
-                    },
-                    ONE_PROJECT,
-                )]);
-            }
-            let recipe = f
-                .understanding
-                .recipes
-                .iter()
-                .find(|r| r.id == id && r.live())?;
-            vec![new(Effect::DeclineRecipe {
-                recipe_id: recipe.id.clone(),
-                learned_from: recipe.learned_from.clone(),
-                approved: recipe.status == RecipeStatus::Approved,
-            })]
-        }
         _ => Vec::new(),
     })
 }
@@ -703,8 +678,7 @@ pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     match e {
         Effect::Start { .. } | Effect::Wrong { .. } => true,
         Effect::Instruction { global_hint, .. } => *global_hint || unsure,
-        Effect::DeclineRecipe { .. }
-        | Effect::Note { .. }
+        Effect::Note { .. }
         | Effect::Unrule { .. }
         | Effect::Unfocus { .. }
         | Effect::Focus { .. }
