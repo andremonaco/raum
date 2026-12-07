@@ -34,7 +34,7 @@ use rustix::fs::{self, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::knowledge::{HISTORY_TOPICS, INFRA_FILES, Knowledge, KnownFact, is_model_topic};
+use super::knowledge::{HISTORY_TOPICS, Knowledge, KnownFact, is_model_topic};
 use super::model::Ledger;
 use super::prompt::render_knowledge;
 use super::secrets::{is_secret_path, redact_text};
@@ -55,23 +55,9 @@ pub const RETRY_AFTER_MS: u64 = DAY_MS;
 
 /// Files larger than this are not read at all.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
-/// Documentation files read per hydration.
-const MAX_DOC_FILES: usize = 24;
-/// Characters kept of one root-level document (AGENTS.md, README, …) and of
-/// one file under `docs/`.
-const MAX_ROOT_DOC_CHARS: usize = 8_000;
-const MAX_DOC_CHARS: usize = 4_000;
-/// Characters of documentation read in total.
-const MAX_DOCS_CHARS: usize = 48_000;
-/// A document clipped below this is not worth its heading.
+/// Material clipped below this is not worth its heading.
 const MIN_DOC_CHARS: usize = 400;
 const MAX_MANIFESTS: usize = 30;
-/// Infrastructure files excerpted, characters per file and in total.
-const MAX_INFRA_FILES: usize = 12;
-const MAX_INFRA_FILE_CHARS: usize = 3_000;
-const MAX_INFRA_CHARS: usize = 20_000;
-/// Files listed per infrastructure directory.
-const MAX_INFRA_LISTED: usize = 10;
 const MAX_VARIABLE_FILES: usize = 16;
 const MAX_VARIABLES: usize = 150;
 /// Whole-prompt budgets, each well inside [`super::prompt::MAX_PROMPT_CHARS`].
@@ -171,9 +157,10 @@ pub struct Hydration {
     pub phase: Option<HydrationPhase>,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
-    /// Agent sessions and documents the last hydration read.
+    /// Agent sessions and files the last study's passes were shown.
     pub sessions_read: u32,
-    pub docs_read: u32,
+    #[serde(alias = "docsRead")]
+    pub files_read: u32,
     /// Why it is waiting or failed; on `done`, which pass did not work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -307,7 +294,7 @@ impl Hydration {
         self.reason = None;
         self.started_at_ms = now_ms;
         self.sessions_read = 0;
-        self.docs_read = 0;
+        self.files_read = 0;
     }
 
     pub fn enter(&mut self, phase: HydrationPhase) {
@@ -346,16 +333,6 @@ pub fn finish_hydration(knowledge: &mut Knowledge, tally: &PassTally, now_ms: u6
 
 // ---- reading the project -----------------------------------------------------
 
-/// One document or infrastructure file, as read by raum: redacted, clipped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DocExcerpt {
-    /// Relative to the project root.
-    pub path: String,
-    pub text: String,
-    /// Only part of it is here (headings and first paragraphs, or the head).
-    pub clipped: bool,
-}
-
 /// A configuration variable the project expects. The name only: a value is
 /// never read out of the file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -363,39 +340,6 @@ pub struct VariableName {
     pub name: String,
     /// Where it was seen (`.env.example`, `.github/workflows/ci.yml secret`).
     pub source: String,
-}
-
-/// Everything a hydration reads out of the repository itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectReading {
-    pub docs: Vec<DocExcerpt>,
-    /// Build manifests present (`Cargo.toml`, `frontend/package.json`).
-    pub manifests: Vec<String>,
-    /// Which of [`INFRA_FILES`] the project has.
-    pub infra_paths: Vec<String>,
-    pub infra: Vec<DocExcerpt>,
-    pub variables: Vec<VariableName>,
-}
-
-/// Read the repository: docs, manifests, infrastructure, variable names.
-/// `tracked` is `git ls-files` relative to `root`; empty outside a git
-/// repository, when a fixed set of likely files that exist is read instead.
-pub fn read_project(root: &Path, tracked: &[String]) -> ProjectReading {
-    let fallback;
-    let tracked = if tracked.is_empty() {
-        fallback = fallback_tracked(root);
-        &fallback
-    } else {
-        tracked
-    };
-    let (infra_paths, infra) = collect_infra(root, tracked);
-    ProjectReading {
-        docs: collect_docs(root, tracked),
-        manifests: collect_manifests(tracked),
-        infra_paths,
-        infra,
-        variables: collect_variable_names(root, tracked),
-    }
 }
 
 /// Without `git ls-files`: the files at the root and directly inside the
@@ -555,130 +499,6 @@ pub(crate) fn is_docs_page(rel: &str) -> bool {
         && !name.starts_with("license")
 }
 
-/// The project's own documentation, root-level first (AGENTS.md, CLAUDE.md,
-/// README, ARCHITECTURE, CONTRIBUTING, DOPPEL.md), then `docs/` by shallow
-/// depth. Redacted, then clipped — headings and the first paragraph under
-/// each are what survive a cut — within a per-file and a total budget.
-pub fn collect_docs(root: &Path, tracked: &[String]) -> Vec<DocExcerpt> {
-    let mut root_docs: Vec<(usize, &String)> = tracked
-        .iter()
-        .filter_map(|rel| Some((root_doc_rank(rel)?, rel)))
-        .collect();
-    root_docs.sort();
-    let mut pages: Vec<&String> = tracked.iter().filter(|rel| is_docs_page(rel)).collect();
-    pages.sort_by_key(|rel| (depth(rel), rel.to_ascii_lowercase()));
-
-    let candidates = root_docs
-        .into_iter()
-        .map(|(_, rel)| (rel, MAX_ROOT_DOC_CHARS))
-        .chain(pages.into_iter().map(|rel| (rel, MAX_DOC_CHARS)));
-    let mut out = Vec::new();
-    let mut left = MAX_DOCS_CHARS;
-    for (rel, cap) in candidates {
-        if out.len() >= MAX_DOC_FILES || left < MIN_DOC_CHARS {
-            break;
-        }
-        let Some(text) = read_text(root, rel) else {
-            continue;
-        };
-        let text = redact_text(&text);
-        let (text, clipped) = clip_markdown(text.trim(), cap.min(left));
-        if text.is_empty() {
-            continue;
-        }
-        left = left.saturating_sub(text.chars().count());
-        out.push(DocExcerpt {
-            path: rel.clone(),
-            text,
-            clipped,
-        });
-    }
-    out
-}
-
-/// Keep a Markdown document within `max` characters. Whole when it fits;
-/// otherwise its outline: every heading with the first paragraph under it
-/// — and the block after that paragraph when it ends in a colon ("Run:"
-/// followed by the commands) — in order. Section texts are dropped from
-/// the end first, then headings, when even the outline is too long.
-pub fn clip_markdown(text: &str, max: usize) -> (String, bool) {
-    if text.chars().count() <= max {
-        return (text.to_string(), false);
-    }
-    const MAX_SECTION: usize = 500;
-    // (heading, opening text) per section; the part before the first
-    // heading has none.
-    let mut sections: Vec<(Option<String>, String)> = vec![(None, String::new())];
-    let mut fenced = false;
-    // Still reading the section's opening paragraph (or the block it
-    // introduces).
-    let mut taking = true;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-        if !fenced && is_heading(trimmed) {
-            sections.push((Some(trimmed.to_string()), String::new()));
-            taking = true;
-            continue;
-        }
-        let Some((_, body)) = sections.last_mut() else {
-            continue;
-        };
-        if fence {
-            fenced = !fenced;
-            if taking {
-                body.push_str(trimmed);
-                body.push('\n');
-                // A closed code block ends the opening text.
-                taking = fenced;
-            }
-        } else if fenced {
-            if taking {
-                body.push_str(line.trim_end());
-                body.push('\n');
-            }
-        } else if trimmed.is_empty() {
-            let so_far = body.trim_end();
-            if !so_far.is_empty() && !so_far.ends_with(':') {
-                taking = false;
-            }
-        } else if taking {
-            body.push_str(trimmed);
-            body.push('\n');
-        }
-    }
-    let headings: usize = sections
-        .iter()
-        .filter_map(|(h, _)| h.as_ref())
-        .map(|h| chars(h) + 1)
-        .sum();
-    let mut left = max.saturating_sub(headings);
-    let mut out = String::new();
-    for (heading, body) in &sections {
-        if let Some(heading) = heading {
-            if chars(&out) + chars(heading) + 1 > max {
-                break;
-            }
-            out.push_str(heading);
-            out.push('\n');
-        }
-        let body = clip_head(body.trim_end(), MAX_SECTION);
-        let cost = chars(&body) + 2;
-        if !body.is_empty() && cost <= left {
-            left -= cost;
-            out.push_str(&body);
-            out.push_str("\n\n");
-        }
-    }
-    (out.trim_end().to_string(), true)
-}
-
-/// An ATX heading (`## Setup`).
-fn is_heading(line: &str) -> bool {
-    let rest = line.trim_start_matches('#');
-    rest.len() < line.len() && line.len() - rest.len() <= 6 && rest.starts_with(' ')
-}
-
 /// Build manifests present, root first: they say what the project is built
 /// with and which task runner holds its commands.
 pub fn collect_manifests(tracked: &[String]) -> Vec<String> {
@@ -714,102 +534,16 @@ pub fn collect_manifests(tracked: &[String]) -> Vec<String> {
     out.into_iter().take(MAX_MANIFESTS).cloned().collect()
 }
 
-/// Which of [`INFRA_FILES`] the project has, and excerpts of them: the
-/// files themselves, and for a directory (`.github/workflows/`, `k8s/`)
-/// its files — deployment workflows first. Credential files are skipped.
-pub fn collect_infra(root: &Path, tracked: &[String]) -> (Vec<String>, Vec<DocExcerpt>) {
-    let mut present = Vec::new();
-    let mut files: Vec<(usize, &String)> = Vec::new();
-    for entry in INFRA_FILES {
-        match entry.strip_suffix('/') {
-            Some(dir) => {
-                let prefix = format!("{dir}/");
-                let mut inside: Vec<&String> = tracked
-                    .iter()
-                    .filter(|rel| rel.starts_with(&prefix))
-                    .collect();
-                if inside.is_empty() {
-                    continue;
-                }
-                present.push((*entry).to_string());
-                // Deployment first: it says where the project runs.
-                inside.sort_by_key(|rel| {
-                    let name = file_name(rel);
-                    let deploys = ["deploy", "release", "publish", "prod", "cd."]
-                        .iter()
-                        .any(|w| name.contains(w));
-                    (!deploys, depth(rel), (*rel).clone())
-                });
-                files.extend(
-                    inside
-                        .into_iter()
-                        .filter(|rel| is_config_file(rel))
-                        .take(MAX_INFRA_LISTED)
-                        .map(|rel| (1, rel)),
-                );
-            }
-            None => {
-                if let Some(rel) = tracked.iter().find(|rel| rel.as_str() == *entry) {
-                    present.push((*entry).to_string());
-                    files.push((0, rel));
-                }
-            }
-        }
-    }
-    // Top-level files (`fly.toml`, `Dockerfile`) before directory contents.
-    files.sort_by_key(|(rank, _)| *rank);
-    let mut excerpts = Vec::new();
-    let mut left = MAX_INFRA_CHARS;
-    for (_, rel) in files {
-        if excerpts.len() >= MAX_INFRA_FILES || left < MIN_DOC_CHARS {
-            break;
-        }
-        let Some(text) = read_text(root, rel) else {
-            continue;
-        };
-        // A Kubernetes Secret is credentials whatever its file is called.
-        if text.lines().any(|line| {
-            line.trim()
-                .trim_start_matches("- ")
-                .replace(['"', '\''], "")
-                .eq_ignore_ascii_case("kind: Secret")
-        }) {
-            continue;
-        }
-        let text = blank_env_values(&redact_text(text.trim()));
-        let cap = MAX_INFRA_FILE_CHARS.min(left);
-        let clipped = text.chars().count() > cap;
-        let text = clip_head(&text, cap);
-        left = left.saturating_sub(text.chars().count());
-        excerpts.push(DocExcerpt {
-            path: rel.clone(),
-            text,
-            clipped,
-        });
-    }
-    (present, excerpts)
-}
-
-/// Environment variable assignments with their values left out: `KEY: v`,
-/// `KEY=v`, `KEY = "v"`, `- KEY=v`, `ENV KEY v`, the `value:` under a
-/// `name: KEY`, and a block value (`KEY: |`) with the lines it spans.
-/// Infrastructure files set the deployment's environment, and redaction
-/// only catches values under credential-like names (`ADMIN_PW` is not one);
-/// the names are what doppel needs. References (`$X`, `${{ secrets.X }}`,
-/// `{{ .Values.x }}`) say where a value comes from, not what it is, and
-/// stay.
-fn blank_env_values(text: &str) -> String {
-    blank_env(text, false).join("\n")
-}
-
-/// [`blank_env_values`] line for line: a block value's lines become `…` at
-/// their indent (blank ones stay blank) instead of being dropped, so every
-/// line keeps its number.
+/// Environment variable assignments with their values left out, line for
+/// line: `KEY: v`, `KEY=v`, `KEY = "v"`, `- KEY=v`, `ENV KEY v`, the
+/// `value:` under a `name: KEY`, and a block value (`KEY: |`), whose lines
+/// become `…` at their indent (blank ones stay blank), so every line keeps
+/// its number. Infrastructure files set the deployment's environment, and
+/// redaction only catches values under credential-like names (`ADMIN_PW` is
+/// not one); the names are what doppel needs. References (`$X`,
+/// `${{ secrets.X }}`, `{{ .Values.x }}`) say where a value comes from, not
+/// what it is, and stay.
 pub(crate) fn blank_env_lines(text: &str) -> Vec<String> {
-    blank_env(text, true)
-}
-
-fn blank_env(text: &str, keep_lines: bool) -> Vec<String> {
     const BLANK: &str = "…";
     let indent = |line: &str| line.len() - line.trim_start().len();
     let keeps = |value: &str| {
@@ -824,13 +558,11 @@ fn blank_env(text: &str, keep_lines: bool) -> Vec<String> {
         if let Some(at) = block {
             let blank = line.trim().is_empty();
             if blank || indent(line) > at {
-                if keep_lines {
-                    out.push(if blank {
-                        String::new()
-                    } else {
-                        format!("{}{BLANK}", &line[..indent(line)])
-                    });
-                }
+                out.push(if blank {
+                    String::new()
+                } else {
+                    format!("{}{BLANK}", &line[..indent(line)])
+                });
                 continue;
             }
             block = None;
@@ -1168,8 +900,8 @@ skipped, a pull request waiting",
     ),
 ];
 
-/// What a study pass is built from: the survey, today's readers and what
-/// the model holds.
+/// What a study pass is built from: the survey, the variable names, the
+/// sessions and what the model holds.
 #[derive(Debug, Clone, Copy)]
 pub struct StudyInput<'a> {
     pub project_name: &'a str,
@@ -1683,18 +1415,17 @@ fn day(at_ms: u64) -> String {
 
 // ---- telling the user ------------------------------------------------------------
 
-/// What a hydration read, for the summary.
+/// What a study's passes were shown, for the summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HydrationRead {
-    /// Sessions read per harness, in [`super::HARNESSES`] order.
+    /// Sessions shown per harness, in [`super::HARNESSES`] order.
     pub sessions: Vec<(AgentKind, u32)>,
-    pub docs: u32,
-    /// Infrastructure files excerpted.
-    pub infra_files: u32,
+    /// Files shown, each once however many passes showed it.
+    pub files: u32,
 }
 
 impl HydrationRead {
-    pub fn of(sessions: &[SessionDigest], docs: usize, infra_files: usize) -> Self {
+    pub fn of(sessions: &[SessionDigest], files: usize) -> Self {
         let mut counts: Vec<(AgentKind, u32)> = Vec::new();
         for kind in super::HARNESSES.iter().map(|h| h.kind()) {
             let n = sessions.iter().filter(|s| s.harness == kind).count();
@@ -1704,8 +1435,7 @@ impl HydrationRead {
         }
         Self {
             sessions: counts,
-            docs: u32::try_from(docs).unwrap_or(u32::MAX),
-            infra_files: u32::try_from(infra_files).unwrap_or(u32::MAX),
+            files: u32::try_from(files).unwrap_or(u32::MAX),
         }
     }
 
@@ -1897,7 +1627,7 @@ mod tests {
             started_at_ms: 1,
             finished_at_ms: 0,
             sessions_read: 31,
-            docs_read: 12,
+            files_read: 12,
             reason: None,
         };
         assert_eq!(
@@ -1908,108 +1638,15 @@ mod tests {
                 "startedAtMs": 1,
                 "finishedAtMs": 0,
                 "sessionsRead": 31,
-                "docsRead": 12,
+                "filesRead": 12,
             })
         );
         let back: Hydration = serde_json::from_str(r#"{"state":"failed","reason":"x"}"#).unwrap();
         assert_eq!(back.state, HydrationState::Failed);
         assert_eq!(back.reason.as_deref(), Some("x"));
-    }
-
-    #[test]
-    fn a_long_document_keeps_its_outline() {
-        let doc = format!(
-            "# Shop\n\nA web shop for plants.\n\n{}\n\n## Commands\n\nRun these:\n\n```sh\ntask test\n# not a heading\n```\n\nAfter the block.\n\n## Deploy\n\nPushed to Fly by CI.\nStill the first paragraph.\n\nSecond paragraph {}.\n",
-            "filler ".repeat(200),
-            "more ".repeat(300)
-        );
-        let (out, clipped) = clip_markdown(&doc, 600);
-        assert!(clipped);
-        assert!(out.chars().count() <= 600, "{}", out.chars().count());
-        assert!(out.contains("# Shop\nA web shop for plants."));
-        assert!(out.contains("## Commands\nRun these:\n```sh\ntask test\n# not a heading\n```"));
-        assert!(!out.contains("After the block"));
-        assert!(out.contains("## Deploy\nPushed to Fly by CI.\nStill the first paragraph."));
-        assert!(!out.contains("Second paragraph"));
-        assert!(!out.contains("filler"));
-        // Short documents are left alone.
-        assert_eq!(
-            clip_markdown("# A\n\nb", 100),
-            ("# A\n\nb".to_string(), false)
-        );
-    }
-
-    #[test]
-    fn docs_are_read_root_first_then_shallow_docs_and_never_secrets() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        write(
-            root,
-            "README.md",
-            &format!("# Shop\n\nSell plants. Token {TOKEN}.\n"),
-        );
-        write(
-            root,
-            "AGENTS.md",
-            "# Agents\n\nRun `task check` before pushing.\n",
-        );
-        write(root, "docs/deploy.md", "# Deploy\n\nfly deploy.\n");
-        write(
-            root,
-            "docs/guides/deep/setup.md",
-            "# Setup\n\nbrew install.\n",
-        );
-        write(root, "docs/CHANGELOG.md", "# Changes\n");
-        write(root, "src/notes.md", "# Not documentation\n");
-        write(
-            root,
-            "docs/big.md",
-            &"x".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1),
-        );
-        let files = tracked(&[
-            "src/notes.md",
-            "docs/guides/deep/setup.md",
-            "docs/deploy.md",
-            "docs/big.md",
-            "docs/CHANGELOG.md",
-            "README.md",
-            "AGENTS.md",
-        ]);
-        let docs = collect_docs(root, &files);
-        let paths: Vec<&str> = docs.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "AGENTS.md",
-                "README.md",
-                "docs/deploy.md",
-                "docs/guides/deep/setup.md"
-            ]
-        );
-        assert!(docs.iter().all(|d| !d.text.contains("Zq8Xw7")));
-        assert!(docs[1].text.contains("[redacted]"));
-
-        // A symlink could point anywhere — a key, another repo — and is
-        // not followed.
-        #[cfg(unix)]
-        {
-            let outside = tempfile::tempdir().unwrap();
-            write(
-                outside.path(),
-                "secret.md",
-                "# Secret\n\noutside the repo\n",
-            );
-            std::os::unix::fs::symlink(outside.path().join("secret.md"), root.join("CLAUDE.md"))
-                .unwrap();
-            let docs = collect_docs(root, &tracked(&["CLAUDE.md"]));
-            assert!(docs.is_empty());
-        }
-
-        // Outside a git repository the root and docs/ are listed instead.
-        let reading = read_project(root, &[]);
-        let paths: Vec<&str> = reading.docs.iter().map(|d| d.path.as_str()).collect();
-        assert!(paths.starts_with(&["AGENTS.md", "README.md"]), "{paths:?}");
-        assert!(paths.contains(&"docs/deploy.md"));
+        // Stored before the count was of files.
+        let old: Hydration = serde_json::from_str(r#"{"state":"done","docsRead":4}"#).unwrap();
+        assert_eq!(old.files_read, 4);
     }
 
     #[test]
@@ -2029,47 +1666,18 @@ mod tests {
         assert!(read_text(root, "docs/linked/notes.md").is_none());
         assert!(read_text(root, "docs/../docs/inside.md").is_none());
         assert!(read_text(root, ".env").is_none());
-        assert!(
-            read_project(root, &tracked(&["docs/linked/notes.md"]))
-                .docs
-                .is_empty()
-        );
 
         let other_project = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), other_project.path().join("docs")).unwrap();
-        assert!(read_project(other_project.path(), &[]).docs.is_empty());
+        assert!(read_text(other_project.path(), "docs/notes.md").is_none());
     }
 
+    /// What the infra pass is shown keeps the shape of the deployment, not
+    /// the values it sets: no environment value under a name redaction does
+    /// not know, no Kubernetes Secret, no block value read as a variable
+    /// name, and no quote a file can close.
     #[test]
-    fn many_docs_stay_within_their_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut files = Vec::new();
-        for n in 0..40 {
-            let rel = format!("docs/page{n:02}.md");
-            write(
-                root,
-                &rel,
-                &format!("# Page {n}\n\n{}\n", "word ".repeat(2_000)),
-            );
-            files.push(rel);
-        }
-        let docs = collect_docs(root, &files);
-        assert!(docs.len() <= MAX_DOC_FILES);
-        let total: usize = docs.iter().map(|d| d.text.chars().count()).sum();
-        assert!(total <= MAX_DOCS_CHARS, "{total}");
-        assert!(
-            docs.iter()
-                .all(|d| d.clipped && d.text.chars().count() <= MAX_DOC_CHARS)
-        );
-    }
-
-    /// Infrastructure excerpts keep the shape of the deployment, not the
-    /// values it sets: no environment value under a name redaction does not
-    /// know, no Kubernetes Secret, no block value read as a variable name,
-    /// and no quote a file can close.
-    #[test]
-    fn infra_excerpts_leave_out_environment_values_and_secrets() {
+    fn infra_material_leaves_out_environment_values_and_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let compose = "services:\n  web:\n    image: shop\n    environment:\n      ADMIN_PW: hunter2\n      \
@@ -2102,37 +1710,12 @@ mod tests {
             "k8s/app.yaml",
             "k8s/db.yaml",
         ]);
-        let (_, excerpts) = collect_infra(root, &files);
-        let all: String = excerpts.iter().map(|e| e.text.as_str()).collect();
-        for value in [
-            "hunter2",
-            "abcd1234efgh",
-            "s3cret",
-            "hunter3",
-            "abc123",
-            "ABCD-1234",
-            "hunter4",
-        ] {
-            assert!(!all.contains(value), "{value} leaked:\n{all}");
-        }
-        assert!(!excerpts.iter().any(|e| e.path == "k8s/db.yaml"));
-        for kept in [
-            "FROM rust:1.90",
-            "RUN cargo build",
-            "FROM_ENV: ${FROM_ENV}",
-            "primary_region",
-            "ADMIN_PW",
-            "name: LICENSE",
-        ] {
-            assert!(all.contains(kept), "{kept} missing:\n{all}");
-        }
-
         // The variable names: the block value's text is not one.
         let names: Vec<String> = compose_environment_keys(compose);
         assert_eq!(names, ["ADMIN_PW", "API_SIGNING", "FROM_ENV", "DB_PASS"]);
 
-        // The study shows the same files, numbered, values blanked, and the
-        // Dockerfile's backticks cannot close the quote around it.
+        // The files numbered, values blanked, and the Dockerfile's backticks
+        // cannot close the quote around it.
         let survey = super::super::understanding::survey::survey(root, &ls(&files));
         let prompt = prompt_of(HydrationPhase::Infra, &Ledger::default(), &survey);
         let fence = fence_for("```");
@@ -2144,17 +1727,28 @@ mod tests {
             "s3cret",
             "hunter3",
             "abc123",
+            "ABCD-1234",
             "hunter4",
         ] {
             assert!(!prompt.contains(value), "{value} leaked:\n{prompt}");
         }
         assert!(!prompt.contains("## k8s/db.yaml"), "{prompt}");
+        for kept in [
+            "FROM rust:1.90",
+            "RUN cargo build",
+            "FROM_ENV: ${FROM_ENV}",
+            "primary_region",
+            "ADMIN_PW",
+            "name: LICENSE",
+        ] {
+            assert!(prompt.contains(kept), "{kept} missing:\n{prompt}");
+        }
     }
 
-    /// The survey's line-for-line blanking hides what the excerpts hide and
-    /// keeps every line where it was.
+    /// The survey's line-for-line blanking hides every value and keeps
+    /// every line where it was.
     #[test]
-    fn blank_env_lines_keeps_line_numbers_and_hides_the_same_values() {
+    fn blank_env_lines_keeps_line_numbers_and_hides_the_values() {
         let text = "services:\n  web:\n    environment:\n      ADMIN_PW: hunter2\n      \
             API_SIGNING: >-\n        abcd1234efgh\n\n        more5678text\n      \
             FROM_ENV: ${FROM_ENV}\n      - DB_PASS=s3cret\n  - name: LICENSE\n    value: ABCD-1234\n\
@@ -2170,16 +1764,12 @@ mod tests {
             "ABCD-1234",
         ] {
             assert!(!joined.contains(value), "{value} leaked:\n{joined}");
-            assert!(!blank_env_values(text).contains(value));
         }
         assert_eq!(lines[3], "      ADMIN_PW: …");
         assert_eq!(lines[5], "        …");
         assert_eq!(lines[6], "");
         assert_eq!(lines[8], "      FROM_ENV: ${FROM_ENV}");
         assert_eq!(lines[12], "after: yes");
-        // The excerpt form drops the block's lines instead.
-        let values = blank_env_values(text);
-        assert_eq!(values.lines().count(), text.lines().count() - 3);
     }
 
     #[test]
@@ -2252,13 +1842,12 @@ mod tests {
 
         // What the infra pass sees: names, the infra files (redacted), and
         // never a credential file.
-        let reading = read_project(root, &files);
         let survey = super::super::understanding::survey::survey(root, &ls(&files));
         let prompt = study_prompt(
             HydrationPhase::Infra,
             &Ledger::default(),
             &survey,
-            &reading.variables,
+            &vars,
             &[],
             &ProjectState::default(),
             &[],
@@ -2271,38 +1860,6 @@ mod tests {
         for value in ["do-not-read", "hunter2", "sk_live"] {
             assert!(!prompt.contains(value), "{value} leaked into the prompt");
         }
-    }
-
-    #[test]
-    fn infra_files_are_listed_and_deployment_comes_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        write(root, "Dockerfile", "FROM rust:1.90\n");
-        write(root, ".github/workflows/ci.yml", "name: ci\n");
-        write(root, ".github/workflows/release.yml", "name: release\n");
-        write(root, ".github/workflows/README.md", "docs\n");
-        write(root, "k8s/secrets.yaml", "apiVersion: v1\nkind: Secret\n");
-        write(root, "k8s/app.yaml", "kind: Deployment\n");
-        let files = tracked(&[
-            ".github/workflows/README.md",
-            ".github/workflows/ci.yml",
-            ".github/workflows/release.yml",
-            "Dockerfile",
-            "k8s/app.yaml",
-            "k8s/secrets.yaml",
-        ]);
-        let (present, excerpts) = collect_infra(root, &files);
-        assert_eq!(present, ["Dockerfile", "k8s/", ".github/workflows/"]);
-        let paths: Vec<&str> = excerpts.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "Dockerfile",
-                "k8s/app.yaml",
-                ".github/workflows/release.yml",
-                ".github/workflows/ci.yml",
-            ]
-        );
     }
 
     #[test]
@@ -2687,10 +2244,9 @@ mod tests {
                 s(AgentKind::Codex),
             ],
             4,
-            2,
         );
         assert_eq!(read.session_count(), 3);
-        assert_eq!(read.docs, 4);
+        assert_eq!(read.files, 4);
         assert!(read.sessions.contains(&(AgentKind::Codex, 2)));
         assert!(read.sessions.contains(&(AgentKind::ClaudeCode, 1)));
     }

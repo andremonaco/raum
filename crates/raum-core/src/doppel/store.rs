@@ -2888,7 +2888,7 @@ mod tests {
                     started_at_ms: 40,
                     finished_at_ms: 0,
                     sessions_read: 31,
-                    docs_read: 12,
+                    files_read: 12,
                     reason: None,
                 },
                 ..Knowledge::default()

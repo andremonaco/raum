@@ -390,19 +390,17 @@ fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
 fn listed_says_what_a_study_read() {
     let read = HydrationRead {
         sessions: vec![(AgentKind::ClaudeCode, 25), (AgentKind::Codex, 15)],
-        docs: 12,
-        infra_files: 9,
+        files: 21,
     };
     assert_eq!(
         listed(&read),
-        "12 docs, 40 chats (25 Claude Code, 15 Codex) and 9 infrastructure files"
+        "21 files and 40 chats (25 Claude Code, 15 Codex)"
     );
     let read = HydrationRead {
         sessions: vec![(AgentKind::Codex, 1)],
-        docs: 1,
-        infra_files: 0,
+        files: 1,
     };
-    assert_eq!(listed(&read), "1 doc and 1 chat (Codex)");
+    assert_eq!(listed(&read), "1 file and 1 chat (Codex)");
     assert_eq!(listed(&HydrationRead::default()), "");
 }
 

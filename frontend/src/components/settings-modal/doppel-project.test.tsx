@@ -571,12 +571,12 @@ describe("<DoppelProjectKnowledge> setup", () => {
         hydration("done", {
           finishedAtMs: Date.now() - 2 * 3_600_000,
           sessionsRead: 31,
-          docsRead: 4,
+          filesRead: 4,
         }),
       ),
     );
     const line = screen.getByTestId("doppel-hydration");
-    expect(line.textContent).toBe("Studied 2h ago · 31 chats · 4 docs");
+    expect(line.textContent).toBe("Studied 2h ago · 31 chats · 4 files");
     expect(line.getAttribute("data-state")).toBe("done");
     const again = screen.getByText("study the project again") as HTMLButtonElement;
     expect(again.disabled).toBe(false);

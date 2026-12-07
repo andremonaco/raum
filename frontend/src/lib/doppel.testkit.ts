@@ -18,7 +18,7 @@ export const doppelHydrationFixture = (
   startedAtMs: 0,
   finishedAtMs: 0,
   sessionsRead: 0,
-  docsRead: 0,
+  filesRead: 0,
   ...over,
 });
 

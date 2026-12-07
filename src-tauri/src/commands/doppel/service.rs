@@ -65,9 +65,9 @@ use raum_core::doppel::{
     build_scout_prompt,
 };
 use raum_core::doppel::{
-    HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally,
-    ProjectReading, ProjectState, StudyInput, StudyPrompt, build_study_prompt, collect_state,
-    finish_hydration, read_project, study_due,
+    HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally, ProjectState,
+    StudyInput, StudyPrompt, VariableName, build_study_prompt, collect_state,
+    collect_variable_names, finish_hydration, study_due,
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
 use raum_core::doppel::{Probe, WATCH_OPERATIONS, validate_probe};
@@ -2715,10 +2715,6 @@ impl DoppelService {
             .await
             .unwrap_or_default(),
         );
-        let docs_read = match plan.scope {
-            HydrationScope::Full => evidence.reading.docs.len(),
-            _ => 0,
-        };
         let (svc, owned, ev, full) = (
             self.clone(),
             slug.to_string(),
@@ -2728,7 +2724,6 @@ impl DoppelService {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
                 ledger.knowledge.hydration.begin(now);
-                ledger.knowledge.hydration.docs_read = u32::try_from(docs_read).unwrap_or(u32::MAX);
                 // What code read without a model goes in at once.
                 ledger.understanding.begin_study(&ev.survey, full, now);
                 true
@@ -2852,7 +2847,10 @@ impl DoppelService {
                 }
                 let detail = match phase {
                     HydrationPhase::Docs => {
-                        format!("reading {}", count(docs_read, "doc", "docs"))
+                        format!(
+                            "reading {}",
+                            count(prompt.shown.files.len(), "file", "files")
+                        )
                     }
                     HydrationPhase::Chats => {
                         format!("reading {}", count(prompt.chats_taken, "chat", "chats"))
@@ -2913,19 +2911,18 @@ impl DoppelService {
             }
         }
 
-        // What a full study read, in the owner's words, for its overview.
-        let listed = full.then(|| {
-            let chats = &evidence.chats[..chats_read.min(evidence.chats.len())];
-            listed(&HydrationRead::of(
-                chats,
-                docs_read,
-                evidence.reading.infra.len(),
-            ))
-        });
+        // What the passes were shown, for the project's settings and, after
+        // a full study, its overview.
+        let chats = &evidence.chats[..chats_read.min(evidence.chats.len())];
+        let read = HydrationRead::of(chats, shown_so_far.len());
+        let listed = full.then(|| listed(&read));
         let (svc, owned, final_tally) = (self.clone(), slug.to_string(), tally.clone());
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
                 finish_hydration(&mut ledger.knowledge, &final_tally, now);
+                let hydration = &mut ledger.knowledge.hydration;
+                hydration.sessions_read = read.session_count();
+                hydration.files_read = read.files;
                 let round = &mut ledger.understanding.round;
                 round.failed = if final_tally.ran > 0 && final_tally.succeeded == 0 {
                     round.failed.saturating_add(1)
@@ -4706,8 +4703,8 @@ struct HydrationPlan {
 struct HydrationEvidence {
     /// The material per stage, numbered and redacted (plan 25 §3.6).
     survey: Survey,
-    /// Today's readers: the variable names the infra pass is shown.
-    reading: ProjectReading,
+    /// The variable names the infra pass is shown.
+    variables: Vec<VariableName>,
     /// Sessions for the chats pass, newest first.
     chats: Vec<SessionDigest>,
     /// Operations commands of every recent session, most frequent first.
@@ -4740,7 +4737,7 @@ fn collect_hydration(
         listing = listing_without_git(root);
     }
     let survey = survey::survey(root, &listing);
-    let reading = read_project(root, &survey.tracked);
+    let variables = collect_variable_names(root, &survey.tracked);
     let sessions = project_sessions(&cwds, home, SessionLimits::default());
     // How it is operated shows across every recent session, not only the
     // ones since the last hydration.
@@ -4771,7 +4768,7 @@ fn collect_hydration(
     );
     HydrationEvidence {
         survey,
-        reading,
+        variables,
         chats,
         ops,
         state,
@@ -4800,7 +4797,7 @@ fn study_pass_prompt(
             ledger,
             survey: &ev.survey,
             hints: &hints,
-            variables: &ev.reading.variables,
+            variables: &ev.variables,
             chats: &ev.chats,
             state: &ev.state,
             ops: &ev.ops,
@@ -8801,10 +8798,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=nope\n").unwrap();
         let home = tempfile::tempdir().unwrap();
         let evidence = collect_hydration(repo.path(), home.path(), 0, "");
-        assert_eq!(evidence.reading.docs.len(), 1);
-        assert_eq!(evidence.reading.docs[0].path, "README.md");
-        assert_eq!(evidence.reading.infra_paths, ["fly.toml"]);
-        // The survey reads the same files, with no blob ids to compare.
+        // The survey reads the files there, with no blob ids to compare.
         let material: Vec<&str> = evidence
             .survey
             .material
@@ -9200,7 +9194,6 @@ mod tests {
                 .map(|d| (d.slot.kind(), &d.text))
                 .collect::<Vec<_>>(),
             evidence
-                .reading
                 .variables
                 .iter()
                 .map(|v| &v.name)

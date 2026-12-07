@@ -1342,10 +1342,10 @@ describe("getting to know the project", () => {
           startedAtMs: NOW - 3 * 3_600_000,
           finishedAtMs: NOW - 2 * 3_600_000,
           sessionsRead: 31,
-          docsRead: 4,
+          filesRead: 4,
         }),
       ),
-    ).toBe("Studied 2h ago · 31 chats · 4 docs");
+    ).toBe("Studied 2h ago · 31 chats · 4 files");
     expect(line(hydration("failed", { reason: "no harness is installed" }))).toBe(
       "Could not study this project — no harness is installed. It will try again.",
     );
@@ -1354,18 +1354,18 @@ describe("getting to know the project", () => {
 
   it("says when it last studied, how much it read, and what it could not", () => {
     expect(
-      line(hydration("done", { finishedAtMs: NOW - 20_000, sessionsRead: 1, docsRead: 1 })),
-    ).toBe("Studied just now · 1 chat · 1 doc");
+      line(hydration("done", { finishedAtMs: NOW - 20_000, sessionsRead: 1, filesRead: 1 })),
+    ).toBe("Studied just now · 1 chat · 1 file");
     expect(
       line(
         hydration("done", {
           finishedAtMs: NOW - 3 * 86_400_000,
           sessionsRead: 0,
-          docsRead: 2,
+          filesRead: 2,
           reason: "OpenCode sessions could not be read",
         }),
       ),
-    ).toBe("Studied 3d ago · 0 chats · 2 docs · OpenCode sessions could not be read");
+    ).toBe("Studied 3d ago · 0 chats · 2 files · OpenCode sessions could not be read");
   });
 
   it("reads an older backend that does not say as not studied yet", () => {

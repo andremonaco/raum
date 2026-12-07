@@ -59,12 +59,12 @@ pub fn overview_due(u: &Understanding, study_again: bool) -> Option<OverviewDue>
     (!shown && u.round.failed >= FAILED_STUDIES_BEFORE_FALLBACK).then_some(OverviewDue::FilesOnly)
 }
 
-/// What a study read, in the owner's words: "12 docs, 40 chats (25 Claude
-/// Code, 15 Codex) and 9 infrastructure files". Empty when it read nothing.
+/// What a study's passes were shown, in the owner's words: "21 files and
+/// 40 chats (25 Claude Code, 15 Codex)". Empty when it read nothing.
 pub fn listed(read: &HydrationRead) -> String {
     let mut parts = Vec::new();
-    if read.docs > 0 {
-        parts.push(count(read.docs, "doc", "docs"));
+    if read.files > 0 {
+        parts.push(count(read.files, "file", "files"));
     }
     let chats = read.session_count();
     if chats > 0 {
@@ -79,13 +79,6 @@ pub fn listed(read: &HydrationRead) -> String {
             "{} ({})",
             count(chats, "chat", "chats"),
             each.join(", ")
-        ));
-    }
-    if read.infra_files > 0 {
-        parts.push(count(
-            read.infra_files,
-            "infrastructure file",
-            "infrastructure files",
         ));
     }
     match parts.as_slice() {

@@ -877,8 +877,9 @@ name of a deployed app, and a value such as a resource group, must be on a
 cited line too, so the model cannot invent one.
 
 **The overview.** When the first study is done, doppel posts its overview
-of the project in the chat, once: what it read ("I read 3 docs, 12 chats
-(Claude Code) and 2 infrastructure files"), one line for each of the nine
+of the project in the chat, once: what its passes were shown ("I read 5
+files and 12 chats (Claude Code)", each file counted once), one line for
+each of the nine
 areas, what is true right now, what it can see, what it cannot see and why,
 and what it could not find ("If you know, tell me in a reply."). When it
 found running parts it can check, the [one question](#observing-the-running-system)

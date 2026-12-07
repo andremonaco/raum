@@ -396,9 +396,9 @@ export interface DoppelHydration {
   phase?: DoppelHydrationPhase;
   startedAtMs: number;
   finishedAtMs: number;
-  /** Past sessions read, across every harness. */
+  /** Past sessions and project files the last study's passes were shown. */
   sessionsRead: number;
-  docsRead: number;
+  filesRead: number;
   /** Why it waits or failed; on `done`, what it could not read, if anything. */
   reason?: string;
 }
@@ -2823,7 +2823,7 @@ const NOT_STUDIED: DoppelHydration = {
   startedAtMs: 0,
   finishedAtMs: 0,
   sessionsRead: 0,
-  docsRead: 0,
+  filesRead: 0,
 };
 
 /** How far doppel got in getting to know the project; an older backend that
@@ -2866,7 +2866,12 @@ export function doppelHydrationLine(
       const at = h.finishedAtMs || h.startedAtMs;
       const age = doppelAge(at, now);
       const when = at > 0 ? `Studied ${age === "now" ? "just now" : `${age} ago`}` : "Studied";
-      return [when, count(h.sessionsRead, "chat", "chats"), count(h.docsRead, "doc", "docs"), why]
+      return [
+        when,
+        count(h.sessionsRead, "chat", "chats"),
+        count(h.filesRead, "file", "files"),
+        why,
+      ]
         .filter(Boolean)
         .join(" · ");
     }

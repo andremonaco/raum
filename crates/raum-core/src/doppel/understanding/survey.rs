@@ -87,8 +87,9 @@ pub struct Material {
     pub whole: bool,
 }
 
-/// The path rules per stage, in reading order (plan 25 §3.6), after what
-/// today's readers pick (docs, manifests, [`INFRA_FILES`], env templates).
+/// The path rules per stage, in reading order (plan 25 §3.6), after the
+/// fixed picks (root docs and `docs/` pages, manifests, [`INFRA_FILES`],
+/// env templates).
 /// A pattern is an exact name (at most two directories deep), a directory
 /// prefix (`infra/`), a `*` pattern on the name (`*.bicep`, `README*`) or,
 /// with a `/` inside, on the whole path. A leading `/` means at the root.
@@ -536,7 +537,7 @@ fn stage_paths(tracked: &[String]) -> Vec<(LifeStage, String)> {
         }
     };
     for stage in LifeStage::ALL {
-        // What today's readers already pick.
+        // The fixed picks first.
         match stage {
             LifeStage::Product => {
                 let mut docs: Vec<(usize, &String)> = tracked
@@ -896,9 +897,10 @@ pub fn survey(root: &Path, ls_files_stage: &str) -> Survey {
     survey
 }
 
-/// Outside git: the files today's readers look at, as a listing without
-/// blob ids (`-`), so the survey reads them all the same. The freshness
-/// check, which needs blob ids, does not run on it.
+/// Outside git: the files at the root and in the directories hydration
+/// looks at, as a listing without blob ids (`-`), so the survey reads them
+/// all the same. The freshness check, which needs blob ids, does not run on
+/// it.
 pub fn listing_without_git(root: &Path) -> String {
     crate::doppel::hydrate::fallback_tracked(root)
         .into_iter()
