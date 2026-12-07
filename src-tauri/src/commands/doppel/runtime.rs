@@ -14,9 +14,7 @@ use raum_core::doppel::runtime::{
     RuntimeGap, caught_up, closed_gap,
 };
 use raum_core::doppel::sources::{SourceState, SourceStatus, routine_status};
-use raum_core::doppel::{
-    ActivityKind, ConventionState, DoppelStore, DutyFilter, DutyKind, Ledger, ThreadRole,
-};
+use raum_core::doppel::{ActivityKind, DoppelStore, DutyFilter, DutyKind, Ledger, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
@@ -335,28 +333,17 @@ pub(super) fn catch_up<R: Runtime>(
     }
 }
 
-/// What raum still owes on a fix or a line after a start. Quitting kills a
-/// review in flight (the gate loads it as interrupted, and only the
-/// publisher asks for a new one), a push may have reached the remote with
-/// no pull request after it, and a fix's session keeps running in tmux and
-/// may have finished while raum was closed: its turn's end was never seen.
-/// Nothing else calls the publisher for those.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Owed {
-    /// Publish it as at a turn's end: review, hold or push.
-    Publish(PublishKind),
-    /// A line the developer allowed whose commit the quit cut off: make its
-    /// worktree and commit again (a failure says why, once, and closes it).
-    Apply(String),
-}
-
-/// What `ledger` owes, at a start at `started_ms`. A fix is owed when its
-/// card is live, raum publishes it (it has a destination and a worktree)
-/// and it was neither handed over nor turned down, and its session is not
-/// `busy` (working, or waiting on the developer mid-task: its turn's end
-/// will come). A line is owed when it was allowed and committed but not
-/// pushed; one allowed before this start without a commit is applied again.
-pub(super) fn owed(ledger: &Ledger, started_ms: u64, busy: impl Fn(&str) -> bool) -> Vec<Owed> {
+/// The fixes raum still has to publish after a start, as at a turn's end
+/// (review, hold or push). Quitting kills a review in flight (the gate
+/// loads it as interrupted, and only the publisher asks for a new one), a
+/// push may have reached the remote with no pull request after it, and a
+/// fix's session keeps running in tmux and may have finished while raum was
+/// closed: its turn's end was never seen. Nothing else calls the publisher
+/// for those. A fix is owed when its card is live, raum publishes it (it
+/// has a destination and a worktree) and it was neither handed over nor
+/// turned down, and its session is not `busy` (working, or waiting on the
+/// developer mid-task: its turn's end will come).
+pub(super) fn owed(ledger: &Ledger, busy: impl Fn(&str) -> bool) -> Vec<PublishKind> {
     let fixes = ledger.items.iter().filter(|i| {
         i.status.is_live()
             && i.fix_destination.is_some()
@@ -365,24 +352,7 @@ pub(super) fn owed(ledger: &Ledger, started_ms: u64, busy: impl Fn(&str) -> bool
             && !i.fix_declined
             && i.fix_session.as_deref().is_none_or(|s| !busy(s))
     });
-    let mut out: Vec<Owed> = fixes
-        .map(|i| Owed::Publish(PublishKind::Fix(i.id.clone())))
-        .collect();
-    for c in &ledger.conventions {
-        if c.handed_over || c.pushed.is_some() {
-            continue;
-        }
-        let live = matches!(c.state, ConventionState::Accepted | ConventionState::Opened);
-        if live && c.destination.is_some() && c.worktree.is_some() {
-            out.push(Owed::Publish(PublishKind::Convention(c.id.clone())));
-        } else if c.state == ConventionState::Accepted
-            && c.branch.is_none()
-            && c.answered_at_ms < started_ms
-        {
-            out.push(Owed::Apply(c.id.clone()));
-        }
-    }
-    out
+    fixes.map(|i| PublishKind::Fix(i.id.clone())).collect()
 }
 
 /// After a start, once the agent sessions' states are known again (the
@@ -391,11 +361,7 @@ pub(super) fn owed(ledger: &Ledger, started_ms: u64, busy: impl Fn(&str) -> bool
 /// remote is finished with its pull request (the publisher's checks are
 /// idempotent), and a fix whose session finished while raum was closed goes
 /// to review.
-pub(super) async fn resume_publishing<R: Runtime>(
-    svc: &DoppelService,
-    app: &AppHandle<R>,
-    started_ms: u64,
-) {
+pub(super) async fn resume_publishing<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) {
     use raum_core::agent::AgentState;
     let Some(state) = app.try_state::<crate::state::AppHandleState>() else {
         return;
@@ -429,16 +395,13 @@ pub(super) async fn resume_publishing<R: Runtime>(
         .collect();
     let mut work = Vec::new();
     for slug in projects {
-        for o in owed(&svc.ledger(&slug), started_ms, busy) {
-            work.push((slug.clone(), o));
+        for kind in owed(&svc.ledger(&slug), busy) {
+            work.push((slug.clone(), kind));
         }
     }
-    for (slug, o) in work {
-        info!(project = %slug, ?o, "doppel: owed after the start");
-        match o {
-            Owed::Publish(kind) => super::publish::publish_and_tell(app, svc, &slug, kind).await,
-            Owed::Apply(id) => super::convention::apply(app, svc, &slug, &id).await,
-        }
+    for (slug, kind) in work {
+        info!(project = %slug, ?kind, "doppel: owed after the start");
+        super::publish::publish_and_tell(app, svc, &slug, kind).await;
     }
 }
 

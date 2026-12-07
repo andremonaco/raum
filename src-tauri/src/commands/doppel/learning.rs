@@ -11,10 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use raum_core::agent::AgentKind;
-use raum_core::config::TrackedSession;
 use raum_core::doppel::effects::VerdictKind;
-use raum_core::doppel::harness::{HeadlessHarness, harness_for};
-use raum_core::doppel::instructions::{InstructionTarget, instruction_target};
 use raum_core::doppel::learning::{self, Shown};
 use raum_core::doppel::{
     Actor, DoppelStore, Episode, EpisodeKind, HeadlessMode, HeadlessOutput, HeadlessSpec, Ledger,
@@ -22,7 +19,7 @@ use raum_core::doppel::{
     ReflectInput, RunOutcome, RunRecord, SaidLine, ThreadRole, build_reflect_prompt,
     default_observer_model, headless_spec, reflect_ops_schema,
 };
-use raum_core::doppel::{Cited, ConventionState, ThreadMessage, redact_text};
+use raum_core::doppel::{Cited, ThreadMessage, redact_text};
 use raum_core::harness::ModelOverride;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
@@ -38,10 +35,6 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// agents, and their clicks.
 const REFLECT_PROMPTS_MS: u64 = 30 * DAY_MS;
 const REFLECT_CLICKS_MS: u64 = 60 * DAY_MS;
-/// How far back typed prompts say which agents the developer uses here.
-const IN_USE_MS: u64 = 60 * DAY_MS;
-/// Typed prompts read for that, at most.
-const IN_USE_PROMPTS: usize = 500;
 /// Rows counted per kind to tell whether a reflection is due: more than
 /// the most the rule asks for.
 const DUE_COUNTED: usize = 16;
@@ -147,50 +140,6 @@ pub(super) fn learning_counts(
     learning::counts(ledger, u32::try_from(deleted).unwrap_or(u32::MAX), receipts)
 }
 
-/// How many typed prompts are read to count the sessions after a merge.
-const SESSIONS_AFTER_PROMPTS: usize = 2_000;
-
-/// Count, for each line merged in the last two weeks, the sessions the
-/// developer typed in since (code only; plan 70 L7).
-pub(super) fn count_sessions_after(svc: &DoppelService, slug: &str, now: u64) {
-    for (id, merged_at) in learning::counting_sessions(&svc.ledger(slug), now) {
-        let prompts = svc
-            .store()
-            .typed_prompts_since(slug, merged_at, SESSIONS_AFTER_PROMPTS);
-        let sessions = learning::sessions_after(&prompts, merged_at);
-        svc.mutate(slug, |ledger, _| {
-            learning::note_sessions_after(ledger, &id, sessions)
-        });
-    }
-}
-
-/// Before a reflection (plan 70 L7): count the sessions since each recent
-/// merge, and mark a merged line that is gone from the default branch
-/// again as taken out. Blocking (git).
-pub(super) fn prove_conventions(svc: &DoppelService, slug: &str, root: &Path, now: u64) {
-    count_sessions_after(svc, slug, now);
-    let merged: Vec<_> = svc
-        .ledger(slug)
-        .conventions
-        .into_iter()
-        .filter(|c| c.state == ConventionState::Merged)
-        .collect();
-    if merged.is_empty() {
-        return;
-    }
-    let default = crate::commands::github::review_gate::default_branch(&root.to_string_lossy());
-    for c in merged {
-        let base = c
-            .destination
-            .as_ref()
-            .map_or(default.as_str(), |d| d.base.as_str());
-        if super::convention::line_gone(root, base, &c.target, &c.line) == Some(true) {
-            info!(project = slug, convention = %c.id, "doppel: a line written down was taken out");
-            svc.mutate(slug, |ledger, _| learning::mark_reverted(ledger, &c.id));
-        }
-    }
-}
-
 /// Post the weekly message when it is due ([`learning::WEEKLY_MS`] after
 /// the last) and something changed; code only. Returns whether one was
 /// posted.
@@ -198,7 +147,6 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
     if now.saturating_sub(svc.ledger(slug).last_weekly_ms) < learning::WEEKLY_MS {
         return false;
     }
-    count_sessions_after(svc, slug, now);
     let ledger = svc.ledger(slug);
     let since = ledger
         .last_weekly_ms
@@ -246,49 +194,10 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
             role: ThreadRole::Doppel,
             text: entry.text,
             lesson_ids: entry.lesson_ids,
-            convention_ids: entry.convention_ids,
             ..ThreadMessage::default()
         },
     );
     true
-}
-
-/// The developer's answer to the proposed line `id`, from its question's
-/// Allow or Not this one (never from a model): kept as a click, and the
-/// sentence the chat shows.
-pub(super) fn answer_convention(
-    svc: &DoppelService,
-    slug: &str,
-    id: &str,
-    allow: bool,
-) -> Result<(String, raum_core::doppel::Convention), String> {
-    let mut answered = None;
-    svc.mutate(slug, |ledger, now| {
-        answered = Some(learning::answer_convention(ledger, id, allow, now));
-        matches!(answered, Some(Ok(_)))
-    });
-    let convention = match answered {
-        Some(Ok(c)) => c,
-        Some(Err(_)) | None => {
-            return Err("That line is no longer waiting for an answer.".to_string());
-        }
-    };
-    clicked(
-        svc,
-        slug,
-        &format!("C{}", convention.id),
-        &convention.line,
-        if allow { "allow" } else { "deny" },
-    );
-    let said = if allow {
-        format!(
-            "I'll add it to {} and open a pull request once it is checked.",
-            convention.target
-        )
-    } else {
-        "I won't ask about this line again.".to_string()
-    };
-    Ok((said, convention))
 }
 
 /// Keep `episode`. A failure is logged and never stands in the way of what
@@ -404,49 +313,8 @@ pub(super) fn reflect_input(
         prompts,
         said: messages,
         episodes,
-        target: None,
     };
     (shown, said)
-}
-
-/// The agents the developer uses in `slug`: the harness of every session of
-/// the project raum keeps, and of every prompt they typed in the last 60
-/// days; the project's default harness when there is neither.
-pub(super) fn harnesses_in_use(
-    store: &DoppelStore,
-    slug: &str,
-    sessions: &[TrackedSession],
-    default: Option<AgentKind>,
-    now: u64,
-) -> Vec<&'static dyn HeadlessHarness> {
-    let mut kinds: Vec<AgentKind> = Vec::new();
-    let typed = store.typed_prompts_since(slug, now.saturating_sub(IN_USE_MS), IN_USE_PROMPTS);
-    let from_sessions = sessions
-        .iter()
-        .filter(|s| s.project_slug.as_deref() == Some(slug))
-        .map(|s| s.kind);
-    for kind in from_sessions.chain(typed.iter().filter_map(|p| p.harness)) {
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
-        }
-    }
-    if kinds.is_empty() {
-        kinds.extend(default);
-    }
-    kinds.into_iter().filter_map(harness_for).collect()
-}
-
-/// Where a line the developer keeps telling their agents in `slug` would be
-/// written down (`instructions::instruction_target`).
-pub(super) fn target_for(
-    store: &DoppelStore,
-    slug: &str,
-    root: &Path,
-    sessions: &[TrackedSession],
-    default: Option<AgentKind>,
-    now: u64,
-) -> InstructionTarget {
-    instruction_target(root, &harnesses_in_use(store, slug, sessions, default, now))
 }
 
 /// Whether a reflection on `slug` is due (`learning::reflection_due`):
@@ -532,31 +400,14 @@ pub(super) fn plan_reflect<R: Runtime>(
         .cloned()
         .or_else(|| default_observer_model(harness));
     let now = now_ms();
-    prove_conventions(svc, slug, &project.root_path, now);
     let ledger = svc.ledger(slug);
-    let (mut shown, said) = reflect_input(svc.store(), slug, &ledger, now);
-    let sessions: Vec<TrackedSession> = state
-        .config_store
-        .lock()
-        .ok()
-        .and_then(|store| store.read_sessions().ok())
-        .map(|s| s.sessions)
-        .unwrap_or_default();
-    shown.target = Some(target_for(
-        svc.store(),
-        slug,
-        &project.root_path,
-        &sessions,
-        project.agent_defaults.default,
-        now,
-    ));
+    let (shown, said) = reflect_input(svc.store(), slug, &ledger, now);
     let prompt = build_reflect_prompt(&ReflectInput {
         project: &project.name,
         ledger: &ledger,
         prompts: &shown.prompts,
         said: &said,
         episodes: &shown.episodes,
-        target: shown.target.as_ref(),
         now_ms: now,
         offset_min: local_utc_offset() / 60,
     });

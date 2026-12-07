@@ -376,12 +376,12 @@ mod catch_up {
     }
 }
 
-/// What the quit left owed on fixes and lines (the publisher's own steps are
+/// What the quit left owed on fixes (the publisher's own steps are
 /// tested in `publish_tests.rs`, including a cut-off review and push).
 mod owed_after_a_start {
     use super::*;
     use raum_core::doppel::publish::Destination;
-    use raum_core::doppel::{Convention, DoppelItem, ItemStatus};
+    use raum_core::doppel::{DoppelItem, ItemStatus};
 
     fn dest() -> Destination {
         Destination {
@@ -400,24 +400,6 @@ mod owed_after_a_start {
             fix_branch: Some(format!("doppel/fix-{id}")),
             fix_session: Some(session.into()),
             ..DoppelItem::default()
-        }
-    }
-
-    fn line(id: &str, state: ConventionState) -> Convention {
-        Convention {
-            id: id.into(),
-            state,
-            answered_at_ms: NOW - HOUR,
-            ..Convention::default()
-        }
-    }
-
-    fn committed(id: &str, state: ConventionState) -> Convention {
-        Convention {
-            branch: Some(format!("doppel/convention-{id}")),
-            worktree: Some(format!("/wt/c{id}")),
-            destination: Some(dest()),
-            ..line(id, state)
         }
     }
 
@@ -457,47 +439,8 @@ mod owed_after_a_start {
         };
         let busy = |s: &str| matches!(s, "s-work" | "s-wait");
         assert_eq!(
-            owed(&ledger, NOW, busy),
-            [
-                Owed::Publish(PublishKind::Fix("a1".into())),
-                Owed::Publish(PublishKind::Fix("a2".into())),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_allowed_line_cut_off_is_published_or_made_again() {
-        let ledger = Ledger {
-            conventions: vec![
-                // Committed, its review or push cut off.
-                committed("c1", ConventionState::Accepted),
-                // Allowed before this start, its commit never made.
-                line("c2", ConventionState::Accepted),
-                // Allowed after this start: `apply` is running for it now.
-                Convention {
-                    answered_at_ms: NOW + 1,
-                    ..line("c3", ConventionState::Accepted)
-                },
-                // Pushed, handed over, or not allowed.
-                Convention {
-                    pushed: Some("abc".into()),
-                    ..committed("c4", ConventionState::Opened)
-                },
-                Convention {
-                    handed_over: true,
-                    ..committed("c5", ConventionState::Failed)
-                },
-                line("c6", ConventionState::Proposed),
-                committed("c7", ConventionState::Merged),
-            ],
-            ..Ledger::default()
-        };
-        assert_eq!(
-            owed(&ledger, NOW, |_| false),
-            [
-                Owed::Publish(PublishKind::Convention("c1".into())),
-                Owed::Apply("c2".into()),
-            ]
+            owed(&ledger, busy),
+            [PublishKind::Fix("a1".into()), PublishKind::Fix("a2".into()),]
         );
     }
 

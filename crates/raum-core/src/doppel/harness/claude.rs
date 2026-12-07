@@ -249,23 +249,6 @@ impl HeadlessHarness for ClaudeCode {
             run.flags_for(self)
         )
     }
-
-    /// `CLAUDE.md` and `.claude/CLAUDE.md`; by default `AGENTS.md` (and
-    /// `.claude/AGENTS.md`) only where a project has no `CLAUDE.md` (its
-    /// `instructionFiles` setting, "claude-md-or-agents-md", as Claude Code
-    /// 2.1.337 describes it). `CLAUDE.local.md` is the developer's private
-    /// file and never a place to write to.
-    fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
-        &[
-            &["CLAUDE.md", ".claude/CLAUDE.md"],
-            &["AGENTS.md", ".claude/AGENTS.md"],
-        ]
-    }
-
-    /// `@path` anywhere in a `CLAUDE.md` pulls that file in.
-    fn instruction_import(&self) -> Option<&'static str> {
-        Some("@")
-    }
 }
 
 /// A shipping gate reviewer's flags: edits in the checkout, the

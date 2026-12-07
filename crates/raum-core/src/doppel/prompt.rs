@@ -339,9 +339,6 @@ pub struct ReflectInput<'a> {
     pub said: &'a [SaidLine],
     /// Their clicks on what doppel showed, oldest first (`E<id>`).
     pub episodes: &'a [crate::doppel::Episode],
-    /// The instruction file a line would be written to; `None` leaves
-    /// lines for it out of the run.
-    pub target: Option<&'a crate::doppel::instructions::InstructionTarget>,
     pub now_ms: u64,
     /// The local offset from UTC, for the times shown.
     pub offset_min: i32,
@@ -366,19 +363,9 @@ const REFLECT_TEXT_CHARS: usize = 240;
 const REFLECT_ANSWERED_CHARS: usize = 120;
 const REFLECT_TITLE_CHARS: usize = 160;
 const REFLECT_RULE_CHARS: usize = 240;
-/// The instruction file's text a reflection is shown, at most.
-pub const REFLECT_TARGET_CHARS: usize = 6000;
 
 /// The ops a reflection may return.
-pub const REFLECT_OPS: [&str; 7] = [
-    "lesson",
-    "confirm",
-    "contradict",
-    "narrow",
-    "unlesson",
-    "convention",
-    "recur",
-];
+pub const REFLECT_OPS: [&str; 5] = ["lesson", "confirm", "contradict", "narrow", "unlesson"];
 
 /// The reflection's output schema: [`REFLECT_OPS`] only.
 #[must_use]
@@ -574,41 +561,6 @@ lessons one at a time, each citing the ids it rests on. Proposing nothing is a c
         }
     }
 
-    if let Some(target) = i.target {
-        p.push_str("\n# Lines already proposed for the instruction file\n");
-        if ledger.conventions.is_empty() {
-            p.push_str("(none yet)\n");
-        }
-        for c in &ledger.conventions {
-            use crate::doppel::ConventionState as S;
-            let state = match c.state {
-                S::Proposed | S::Accepted | S::Opened => "proposed",
-                S::Merged => "added",
-                S::Declined => "declined",
-                S::Reverted => "taken out",
-                S::Failed => "could not be added",
-            };
-            let _ = writeln!(
-                p,
-                "- C{} [{state}] {}",
-                c.id,
-                one_line(&redact_text(&c.line), REFLECT_TEXT_CHARS)
-            );
-        }
-        let _ = writeln!(
-            p,
-            "\n# The project's instruction file ({})",
-            one_line(&target.path, 120)
-        );
-        let text = target.text.trim();
-        if text.is_empty() {
-            p.push_str("(there is none yet)\n");
-        } else {
-            p.push_str(&redact_text(&clip_chars(text, REFLECT_TARGET_CHARS)));
-            p.push('\n');
-        }
-    }
-
     p.push_str(
         "\n# Your job\n\
 Return `reply` (null) and `ops`. Allowed `op` values:\n\
@@ -624,16 +576,6 @@ sessions.\n\
 `evidence`.\n\
 - `unlesson`: drop a lesson nothing supports any more. `id`.\n",
     );
-    if i.target.is_some() {
-        p.push_str(
-            "- `convention`: the developer gave their agents the same instruction at least three \
-times, in\n  at least two sessions, and the instruction file above does not say it. `note`: the \
-line to\n  add, in their words, one imperative sentence. `evidence`: those ids. `mode`: \
-`project` or\n  `developer`.\n\
-- `recur`: the developer typed again something a line marked \"added\" already says. `id`: the\n  \
-line (C…). `evidence`: the new ids.\n",
-        );
-    }
     p.push_str(
         "\nWhen the developer tells you a lesson is wrong, in any words, `contradict` it or `narrow` it in\n\
 this run, citing what they said: their answer outranks every count.\n\
@@ -2908,7 +2850,6 @@ decision, not yours."
             prompts: &[],
             said: &[],
             episodes: &[],
-            target: None,
             now_ms: NEW_YEAR_MS,
             offset_min: 0,
         });
@@ -3034,7 +2975,6 @@ was said at the time shown.\n\
             prompts: &[],
             said: &said,
             episodes: &[],
-            target: None,
             now_ms: 0,
             offset_min: 0,
         });

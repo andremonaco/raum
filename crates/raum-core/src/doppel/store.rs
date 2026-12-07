@@ -219,7 +219,7 @@ const MIGRATIONS: &[&str] = &[
     //
     // Duties: `body` holds the whole record as JSON; the other columns index
     // it and are rewritten from it on every write. Episodes are cited by id
-    // by lessons and conventions; typed prompts are cited by journal seq,
+    // by lessons; typed prompts are cited by journal seq,
     // messages to doppel by thread seq.
     //
     // No JSON is read in the search triggers: every JSON read is behind

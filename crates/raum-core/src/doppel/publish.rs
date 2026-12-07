@@ -195,92 +195,10 @@ pub fn hold_question(
     )
 }
 
-/// The question a held line for the instruction file asks: its commit
-/// grew past the line the developer allowed (a reviewer's edit on top, or
-/// more than one file).
-#[must_use]
-pub fn convention_hold_question(
-    line: &str,
-    paths: &[String],
-    sha: &str,
-    branch: &str,
-    repo: &str,
-) -> String {
-    let listed = match paths.len() {
-        0 => String::new(),
-        n if n <= 10 => format!(" ({})", paths.join(", ")),
-        n => format!(" ({} and {} more)", paths[..10].join(", "), n - 10),
-    };
-    format!(
-        "The commit for the line \"{}\" now changes more than that line{listed}. Push commit {} to \
-         `{branch}` on {repo} and open the pull request?",
-        clip_line(line, 60),
-        short_sha(sha)
-    )
-}
-
-/// The pull request title of a line for the instruction file.
-#[must_use]
-pub fn convention_title(line: &str) -> String {
-    format!("Write down for agents: {}", clip_line(line, 60))
-}
-
-/// The pull request body of a line for the instruction file: the line, the
-/// developer's own words with their dates, and who proposed it. Redacted.
-#[must_use]
-pub fn convention_pr_body(line: &str, quotes: &[(String, String)]) -> String {
-    use std::fmt::Write as _;
-    let mut body = format!("{}\n\n", line.trim());
-    let _ = write!(
-        body,
-        "You gave your agents this instruction {} times:\n\n",
-        quotes.len()
-    );
-    for (day, quote) in quotes {
-        let _ = writeln!(body, "- {day}: \"{}\"", quote.trim());
-    }
-    body.push_str("\nProposed by doppel from your own prompts; you allowed it in the chat.");
-    redact_text(&body)
-}
-
-/// The commit message of a line for the instruction file: subject, how
-/// often it was asked for, and the trailer that names it.
-#[must_use]
-pub fn convention_commit_message(
-    line: &str,
-    times: usize,
-    days: &[String],
-    id: &str,
-) -> [String; 3] {
-    [
-        format!("docs: {}", clip_line(line, 60)),
-        format!("Asked for {times} times: {}.", days.join(", ")),
-        format!("Doppel-Convention: {id}"),
-    ]
-}
-
-/// `line` on one line, at most `max` characters (an ellipsis when cut).
-fn clip_line(line: &str, max: usize) -> String {
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
-        return line;
-    }
-    let mut out: String = line.chars().take(max - 1).collect();
-    out.push('…');
-    out
-}
-
 /// What the card says when raum leaves a committed fix to the developer.
 #[must_use]
 pub fn handed_over(branch: &str, worktree: &str, reason: &str) -> String {
     format!("The fix is committed on `{branch}` in {worktree}. {reason}")
-}
-
-/// What the chat says when raum leaves a committed line for the instruction
-/// file to the developer.
-#[must_use]
-pub fn convention_handed_over(branch: &str, worktree: &str, reason: &str) -> String {
-    format!("The line is committed on `{branch}` in {worktree}. {reason}")
 }
 
 /// The developer typed into the fix session (or another session sent to it).

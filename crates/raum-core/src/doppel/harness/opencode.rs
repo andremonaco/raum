@@ -190,14 +190,6 @@ impl HeadlessHarness for OpenCode {
             run.prompt_with_contract()
         )
     }
-
-    /// The first of `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md` that exists
-    /// (OpenCode's own lookup; `CLAUDE.md` unless
-    /// `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT` is set). Files its config's
-    /// `instructions` names come on top and are not counted.
-    fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
-        &[&["AGENTS.md"], &["CLAUDE.md"], &["CONTEXT.md"]]
-    }
 }
 
 /// The raum-owned agent of a review-gate `role`, the same permissions the

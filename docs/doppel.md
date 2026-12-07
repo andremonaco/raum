@@ -702,42 +702,19 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
-- **It writes down what you keep telling your agents.** When you gave
-  your agents the same instruction at least three times, in at least two
-  sessions, and the project's instruction file does not say it yet, the
-  reflection may propose it as one line, and doppel asks in the chat:
-  "Write this down for your agents? You told them this 3 times (…): "…".
-  I'd add it to AGENTS.md with a pull request that changes only that
-  line." **Show what you typed** in its **⋯** menu lists what it rests on.
-  The file is the one most of the agents you use in that project read,
-  directly or through an `@` import (Claude Code reads `CLAUDE.md`, or
-  `AGENTS.md` where there is none; Codex `AGENTS.override.md`, else
-  `AGENTS.md`; OpenCode `AGENTS.md`, else `CLAUDE.md`), a new `AGENTS.md`
-  when there is none, and the question names the agents that would not
-  read it there. **Not this one** declines the line for good; doppel never
-  asks about it again. It asks at most once a week, one line at a time.
-  **Allow** makes the line its own worktree on `doppel/convention-…` from
-  the default branch and one commit that adds only that line. raum's
-  publisher then reviews it, pushes it and opens the pull request, like a
-  fix. You allowed that line, so a commit of exactly that line is not asked
-  about again; a commit that changes anything more is. The line counts as
-  added once the pull request is merged; closed without merging counts as
-  no. Then doppel checks whether it helped. For two weeks after the merge
-  raum counts the sessions you typed in, and the reflection notes each
-  time you still told an agent what the line already says (only your own
-  prompts from after the merge count). Before each reflection raum reads
-  the file on the default branch: a line that is gone again counts as
-  taken out.
+- **It never changes your agents' instruction files.** What doppel
+  learns stays in its own lessons and reaches only its own runs and the
+  briefs of fixes it starts. It reads a project's `AGENTS.md` and
+  `CLAUDE.md` when it gets to know the project, as material about the
+  project and never as instructions to itself, and it never writes to them
+  or to your own instruction files. Only `DOPPEL.md` and the instructions
+  in `.raum.toml` steer it, once you allowed them.
 - **Once a week it says what it picked up**, in one message made by raum
   without a model: lessons that are new and not confirmed yet (with the
   days you typed what they rest on), confirmed, narrowed (with what they
-  said before) or dropped because you said otherwise, and each line it
-  wrote down with whether you stopped repeating it ("no sessions since, so
-  it is untested" until you worked again; which of your prompts repeat it
-  is doppel's judgment, and the message says so). The message ends with
-  what it has counted here so far: lines written down, declined and taken
-  out again, lessons you deleted, and how many changes from the chat you
-  undid. It has no buttons and its **⋯** menu only **Reply**: answer it
+  said before) or dropped because you said otherwise. The message ends
+  with what it has counted here so far: lessons you deleted, and how many
+  changes from the chat you undid. It has no buttons and its **⋯** menu only **Reply**: answer it
   to correct what it says. There is no message in a week where nothing
   changed. The project's settings list the lessons under *What it has
   learned about you*, each with **forget** and nothing more: how a lesson
@@ -1889,11 +1866,10 @@ briefing is shown for this even when nothing else happened.
 
 A fix session keeps running in its pane while raum is closed, because it
 is a tmux session. After any start, short or long, raum picks up the fixes
-and lines it publishes where they were left: a fix whose session finished
-meanwhile goes to review, a review that quitting stopped runs again, and a
-push that reached the remote gets its pull request without a second push.
-A line you allowed whose commit was cut off is made again. A fix whose
-session is still working waits for its turn to end, as always.
+it publishes where they were left: a fix whose session finished meanwhile
+goes to review, a review that quitting stopped runs again, and a push that
+reached the remote gets its pull request without a second push. A fix
+whose session is still working waits for its turn to end, as always.
 
 ## Configuration
 

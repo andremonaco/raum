@@ -14,12 +14,10 @@ use std::fmt::Write as _;
 
 use super::duty::Actor;
 use super::effects::{EffectState, SaidVerdict};
-use super::instructions::{self, InstructionTarget};
 use super::ledger::{OpOutcome, clip, title_key};
 use super::model::{
-    Cited, Convention, ConventionState, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind,
-    JournalEntry, Ledger, Lesson, LessonChange, LessonScope, LessonState, Refusal, ThreadMessage,
-    ThreadRole,
+    Cited, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind, JournalEntry, Ledger, Lesson,
+    LessonChange, LessonScope, LessonState, Refusal, ThreadMessage, ThreadRole,
 };
 use super::origin::{Origin, PromptAuthor};
 use super::prompt::{REFLECT_SAID_SHOWN, SaidLine};
@@ -44,19 +42,8 @@ pub const LESSONS_SHOWN: usize = 10;
 pub const MAX_LESSON_CHARS: usize = 200;
 /// Changes a lesson remembers, newest last.
 pub const MAX_HISTORY: usize = 12;
-/// Lines proposed for instruction files kept per project.
-pub const MAX_CONVENTIONS: usize = 50;
-/// What a line for the instruction file needs: said this often, in this
-/// many sessions, and at most one new proposal a week.
-pub const CONVENTION_MIN_EPISODES: usize = 3;
-pub const CONVENTION_MIN_SESSIONS: usize = 2;
-pub const CONVENTION_GAP_MS: u64 = 7 * DAY_MS;
-/// How long before and after a line was written down its repeats count.
-pub const RECURRENCE_WINDOW_MS: u64 = 14 * DAY_MS;
 /// How often doppel says what it picked up.
 pub const WEEKLY_MS: u64 = 7 * DAY_MS;
-/// A line for the instruction file, at most.
-pub const MAX_CONVENTION_CHARS: usize = 200;
 
 /// What a new lesson cites, at least, and what makes one confirmed.
 const LESSON_MIN_CITED: usize = 2;
@@ -82,9 +69,6 @@ pub struct Shown {
     pub said: Vec<ThreadMessage>,
     /// How the developer handled doppel's reports (`E<id>`).
     pub episodes: Vec<Episode>,
-    /// The instruction file a line would be written to, as the run saw it.
-    /// `None`: no line may be proposed.
-    pub target: Option<InstructionTarget>,
 }
 
 /// One cited thing, as code checked it against what was shown.
@@ -151,10 +135,6 @@ pub struct LearningReport {
     pub changed: Vec<(String, LessonState)>,
     /// Lessons dropped.
     pub dropped: Vec<String>,
-    /// A line proposed for the instruction file (from L4a on).
-    pub proposed: Option<String>,
-    /// Lines written down that the developer typed again (from L7 on).
-    pub recurred: Vec<(String, Vec<Cited>)>,
     /// Ops code refused.
     pub rejected: u32,
     /// What became of each op, in order.
@@ -164,10 +144,7 @@ pub struct LearningReport {
 impl LearningReport {
     #[must_use]
     pub fn changed_anything(&self) -> bool {
-        !self.changed.is_empty()
-            || !self.dropped.is_empty()
-            || self.proposed.is_some()
-            || !self.recurred.is_empty()
+        !self.changed.is_empty() || !self.dropped.is_empty()
     }
 }
 
@@ -192,7 +169,6 @@ pub fn apply_learning_ops(
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(|id| id.trim_start_matches(['L', 'l']).to_string());
-        let mut recurred: Option<(String, Vec<Cited>)> = None;
         let result = if id.as_ref().is_some_and(|id| touched.contains(id)) {
             Err(Refusal::Duplicate)
         } else {
@@ -206,26 +182,12 @@ pub fn apply_learning_ops(
                         narrow(ledger, id.as_deref(), op.note.as_deref(), &evidence, now_ms)
                     }
                     "unlesson" => unlesson(ledger, id.as_deref()),
-                    "convention" => {
-                        propose_convention(ledger, op, &evidence, shown.target.as_ref(), now_ms)
-                    }
-                    "recur" => recur(ledger, op.id.as_deref(), &evidence).map(|(cid, added)| {
-                        recurred = Some((cid.clone(), added));
-                        cid
-                    }),
                     // Every other op is a look's.
                     _ => Err(Refusal::NotHere),
                 },
             }
         };
         match &result {
-            Ok(id) if kind == "convention" => report.proposed = Some(id.clone()),
-            Ok(_) if kind == "recur" => {
-                if let Some(id) = &id {
-                    touched.insert(id.clone());
-                }
-                report.recurred.extend(recurred);
-            }
             Ok(id) => {
                 touched.insert(id.clone());
                 match ledger.lessons.iter().find(|l| &l.id == id) {
@@ -512,386 +474,12 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
     Ok(id)
 }
 
-/// `convention`: a line for the project's instruction file, proposed in the
-/// chat (code asks; nothing is written before the developer's Allow). Only
-/// on the developer's own words: at least [`CONVENTION_MIN_EPISODES`] typed
-/// prompts or messages from [`CONVENTION_MIN_SESSIONS`] sessions, a line the
-/// file does not say yet, never one they said no to, one open proposal at a
-/// time and at most one a week.
-fn propose_convention(
-    ledger: &mut Ledger,
-    op: &DoppelOp,
-    evidence: &[Checked],
-    target: Option<&InstructionTarget>,
-    now_ms: u64,
-) -> Result<String, Refusal> {
-    let target = target.ok_or(Refusal::NotHere)?;
-    let line = convention_line(op.note.as_deref());
-    if line.is_empty() {
-        return Err(Refusal::Invalid);
-    }
-    let scope = match op.mode.as_deref().map(str::trim) {
-        Some("project") => LessonScope::Project,
-        Some("developer") => LessonScope::Developer,
-        _ => return Err(Refusal::Invalid),
-    };
-    let sessions: HashSet<&str> = evidence.iter().map(|c| c.session.as_str()).collect();
-    if evidence.len() < CONVENTION_MIN_EPISODES
-        || sessions.len() < CONVENTION_MIN_SESSIONS
-        || !evidence.iter().all(|c| c.typed)
-    {
-        return Err(Refusal::NoEvidence);
-    }
-    if instructions::already_written(&target.text, &line) {
-        return Err(Refusal::Duplicate);
-    }
-    let key = instructions::normalized(&line);
-    if let Some(same) = ledger
-        .conventions
-        .iter()
-        .find(|c| instructions::normalized(&c.line) == key)
-    {
-        return Err(if same.state == ConventionState::Declined {
-            Refusal::TurnedDown
-        } else {
-            Refusal::Duplicate
-        });
-    }
-    let open = ledger.conventions.iter().any(|c| {
-        matches!(
-            c.state,
-            ConventionState::Proposed | ConventionState::Accepted
-        ) || now_ms.saturating_sub(c.created_at_ms) < CONVENTION_GAP_MS
-    });
-    if open {
-        return Err(Refusal::Full);
-    }
-    let mut cited: Vec<&Checked> = evidence.iter().collect();
-    cited.sort_by_key(|c| c.at_ms);
-    let since = now_ms.saturating_sub(RECURRENCE_WINDOW_MS);
-    let convention = Convention {
-        id: ledger.fresh_id(&line, now_ms),
-        line,
-        scope,
-        target: target.path.clone(),
-        evidence: cited.iter().map(|c| c.cited).collect(),
-        evidence_at_ms: cited.iter().map(|c| c.at_ms).collect(),
-        unseen_by: target.unseen_by.clone(),
-        state: ConventionState::Proposed,
-        repeats_before: u32::try_from(cited.iter().filter(|c| c.at_ms >= since).count())
-            .unwrap_or(u32::MAX),
-        created_at_ms: now_ms,
-        ..Convention::default()
-    };
-    let id = convention.id.clone();
-    ledger.conventions.push(convention);
-    trim_conventions(ledger);
-    Ok(id)
-}
-
-/// A proposed line as it is kept: one line, redacted, no leading bullet, at
-/// most [`MAX_CONVENTION_CHARS`].
-fn convention_line(note: Option<&str>) -> String {
-    clip(
-        &instructions::one_line(&redact_text(note.unwrap_or_default())),
-        MAX_CONVENTION_CHARS,
-    )
-}
-
-/// At most [`MAX_CONVENTIONS`]: the closed ones go first, oldest first
-/// (failed, then taken out, then declined, so a line the developer said no
-/// to is remembered longest).
-fn trim_conventions(ledger: &mut Ledger) {
-    for state in [
-        ConventionState::Failed,
-        ConventionState::Reverted,
-        ConventionState::Declined,
-    ] {
-        while ledger.conventions.len() > MAX_CONVENTIONS {
-            let Some(at) = ledger.conventions.iter().position(|c| c.state == state) else {
-                break;
-            };
-            ledger.conventions.remove(at);
-        }
-    }
-}
-
-/// The question under a proposed line (plan 70 §3.1), exact.
-#[must_use]
-pub fn convention_question(c: &Convention, now_ms: u64, offset_min: i32) -> String {
-    use crate::usage::time::short_day_label;
-    let mut days: Vec<String> = Vec::new();
-    for at in &c.evidence_at_ms {
-        let day = short_day_label(
-            i64::try_from(*at).unwrap_or(i64::MAX),
-            i64::try_from(now_ms).unwrap_or(i64::MAX),
-            offset_min,
-        );
-        if !days.contains(&day) {
-            days.push(day);
-        }
-    }
-    let line = c.line.trim();
-    let line = line.strip_suffix('.').unwrap_or(line);
-    let mut q = format!(
-        "Write this down for your agents? You told them this {} times ({}): \"{line}\". I'd add \
-         it to {} with a pull request that changes only that line.",
-        c.evidence.len(),
-        days.join(", "),
-        c.target
-    );
-    if !c.unseen_by.is_empty() {
-        let names: Vec<&str> = c
-            .unseen_by
-            .iter()
-            .map(|k| crate::session_ref::kind_label(*k))
-            .collect();
-        let _ = write!(q, " {} won't read it there.", names.join(" and "));
-    }
-    q
-}
-
-/// The proposed line waiting for the developer's answer, if any.
-#[must_use]
-pub fn proposed_convention(ledger: &Ledger) -> Option<&Convention> {
-    ledger
-        .conventions
-        .iter()
-        .find(|c| c.state == ConventionState::Proposed)
-}
-
-/// The developer's answer to the proposed line `id`: Allow accepts it (the
-/// commit is made next), Not this one declines it for good. `Err` when
-/// there is no such proposal waiting.
-pub fn answer_convention(
-    ledger: &mut Ledger,
-    id: &str,
-    allow: bool,
-    now_ms: u64,
-) -> Result<Convention, Refusal> {
-    let id = convention_id(id);
-    let c = ledger
-        .conventions
-        .iter_mut()
-        .find(|c| c.id == id)
-        .ok_or(Refusal::NotFound)?;
-    if c.state != ConventionState::Proposed {
-        return Err(Refusal::WrongState);
-    }
-    c.state = if allow {
-        ConventionState::Accepted
-    } else {
-        ConventionState::Declined
-    };
-    c.answered_at_ms = now_ms;
-    Ok(c.clone())
-}
-
-/// A convention's id as written: `C<id>`, or the bare 6 hex characters
-/// (which may themselves start with `c`).
-fn convention_id(raw: &str) -> &str {
-    let raw = raw.trim();
-    if let Some(id) = raw.strip_prefix('C') {
-        return id;
-    }
-    match raw.strip_prefix('c') {
-        Some(id) if raw.len() == 7 => id,
-        _ => raw,
-    }
-}
-
-/// `recur`: the developer typed again what a line already in the file says.
-/// Only for a line that was merged, only their own typed prompts, and only
-/// ones from the [`RECURRENCE_WINDOW_MS`] after the merge (the same window
-/// `sessions_after` counts); what is already counted is not counted twice.
-/// The line's id and the prompts it adds.
-fn recur(
-    ledger: &mut Ledger,
-    raw_id: Option<&str>,
-    evidence: &[Checked],
-) -> Result<(String, Vec<Cited>), Refusal> {
-    let id = convention_id(raw_id.ok_or(Refusal::Invalid)?);
-    let c = ledger
-        .conventions
-        .iter_mut()
-        .find(|c| c.id == id)
-        .ok_or(Refusal::NotFound)?;
-    if c.state != ConventionState::Merged || c.merged_at_ms == 0 {
-        return Err(Refusal::WrongState);
-    }
-    if evidence.is_empty()
-        || !evidence
-            .iter()
-            .all(|e| matches!(e.cited, Cited::Prompt(_)) && e.typed)
-    {
-        return Err(Refusal::NoEvidence);
-    }
-    let end = c.merged_at_ms + RECURRENCE_WINDOW_MS;
-    if !evidence
-        .iter()
-        .all(|e| e.at_ms > c.merged_at_ms && e.at_ms <= end)
-    {
-        return Err(Refusal::NoEvidence);
-    }
-    let added: Vec<Cited> = evidence
-        .iter()
-        .map(|e| e.cited)
-        .filter(|cited| !c.repeats_after.contains(cited))
-        .collect();
-    if added.is_empty() {
-        return Err(Refusal::Duplicate);
-    }
-    c.repeats_after.extend(added.iter().copied());
-    Ok((c.id.clone(), added))
-}
-
-/// How many sessions the developer typed a prompt in during the
-/// [`RECURRENCE_WINDOW_MS`] after `merged_at_ms`: how many chances they had
-/// to repeat a line, the weekly message's denominator. Prompts nobody can
-/// say the developer typed are not counted.
-#[must_use]
-pub fn sessions_after(prompts: &[JournalEntry], merged_at_ms: u64) -> u32 {
-    if merged_at_ms == 0 {
-        return 0;
-    }
-    let end = merged_at_ms + RECURRENCE_WINDOW_MS;
-    let sessions: HashSet<&str> = prompts
-        .iter()
-        .filter(|p| {
-            p.prompt_author() == Some(PromptAuthor::Typed)
-                && p.at_ms > merged_at_ms
-                && p.at_ms <= end
-        })
-        .map(|p| p.session.as_str())
-        .collect();
-    u32::try_from(sessions.len()).unwrap_or(u32::MAX)
-}
-
-/// The merged lines whose `sessions_after` may still grow (merged less than
-/// [`RECURRENCE_WINDOW_MS`] plus a day ago), with when they were merged.
-#[must_use]
-pub fn counting_sessions(ledger: &Ledger, now_ms: u64) -> Vec<(String, u64)> {
-    ledger
-        .conventions
-        .iter()
-        .filter(|c| {
-            c.state == ConventionState::Merged
-                && c.merged_at_ms > 0
-                && now_ms <= c.merged_at_ms + RECURRENCE_WINDOW_MS + DAY_MS
-        })
-        .map(|c| (c.id.clone(), c.merged_at_ms))
-        .collect()
-}
-
-/// Set a merged line's `sessions_after` (code counts it; it only grows).
-pub fn note_sessions_after(ledger: &mut Ledger, id: &str, sessions: u32) -> bool {
-    ledger
-        .conventions
-        .iter_mut()
-        .find(|c| c.id == id && c.state == ConventionState::Merged)
-        .is_some_and(|c| {
-            let grew = sessions > c.sessions_after;
-            c.sessions_after = c.sessions_after.max(sessions);
-            grew
-        })
-}
-
-/// A merged line found gone from the default branch: `Reverted`. Only a
-/// `Merged` one changes.
-pub fn mark_reverted(ledger: &mut Ledger, id: &str) -> bool {
-    ledger
-        .conventions
-        .iter_mut()
-        .find(|c| c.id == id && c.state == ConventionState::Merged)
-        .is_some_and(|c| {
-            c.state = ConventionState::Reverted;
-            true
-        })
-}
-
-/// The branches of lines raum committed whose pull request is still to
-/// come or still open (one `gh` lookup each per beat), newest first, at
-/// most `max`.
-#[must_use]
-pub fn awaited_convention_branches(ledger: &Ledger, max: usize) -> Vec<String> {
-    let mut waiting: Vec<&Convention> = ledger
-        .conventions
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.state,
-                ConventionState::Accepted | ConventionState::Opened | ConventionState::Failed
-            ) && c.branch.is_some()
-                && c.pr.as_ref().is_none_or(|pr| pr.state == "open")
-        })
-        .collect();
-    waiting.sort_by_key(|c| std::cmp::Reverse(c.answered_at_ms));
-    waiting
-        .into_iter()
-        .filter_map(|c| c.branch.clone())
-        .take(max)
-        .collect()
-}
-
-/// Take note of the pull requests on the branches of lines raum committed:
-/// merged is `Merged` (the line is in the file the agents read), closed
-/// without merging is `Declined` (never proposed again), an open one seen
-/// for a line left to the developer is `Opened`. Returns what to tell them.
-pub fn note_convention_prs(
-    ledger: &mut Ledger,
-    prs: &[(String, super::model::FixPr)],
-    now_ms: u64,
-) -> Vec<String> {
-    let mut told = Vec::new();
-    for (branch, pr) in prs {
-        let Some(c) = ledger.conventions.iter_mut().find(|c| {
-            c.branch.as_deref() == Some(branch.as_str())
-                && matches!(
-                    c.state,
-                    ConventionState::Accepted | ConventionState::Opened | ConventionState::Failed
-                )
-        }) else {
-            continue;
-        };
-        if c.pr.as_ref() == Some(pr) {
-            continue;
-        }
-        c.pr = Some(pr.clone());
-        match pr.state.as_str() {
-            "merged" => {
-                c.state = ConventionState::Merged;
-                c.merged_at_ms = now_ms;
-                told.push(format!(
-                    "Pull request #{} was merged: your agents now read \"{}\" in {}.",
-                    pr.number, c.line, c.target
-                ));
-            }
-            "closed" => {
-                c.state = ConventionState::Declined;
-                told.push(format!(
-                    "Pull request #{} with the line \"{}\" was closed without merging. I won't \
-                     propose it again.",
-                    pr.number, c.line
-                ));
-            }
-            _ => c.state = ConventionState::Opened,
-        }
-    }
-    told
-}
-
-/// What doppel learned and wrote down in a project so far, counted by code
+/// What doppel learned in a project so far, counted by code
 /// (plan 70 §3.1): the weekly message's last lines. Not shown in the
 /// project's settings, whose rows are a name and a control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LearningCounts {
-    /// Lines proposed for the instruction file.
-    pub proposed: u32,
-    /// Merged and not taken out.
-    pub added: u32,
-    pub declined: u32,
-    pub reverted: u32,
     /// Lessons the developer deleted (their Forget clicks).
     pub deleted: u32,
     /// Lessons held now and deleted.
@@ -905,22 +493,8 @@ pub struct LearningCounts {
 /// `(applied, undone)` changes from the chat, which live in the store.
 #[must_use]
 pub fn counts(ledger: &Ledger, deleted: u32, receipts: (u32, u32)) -> LearningCounts {
-    let lines = |state: ConventionState| {
-        u32::try_from(
-            ledger
-                .conventions
-                .iter()
-                .filter(|c| c.state == state)
-                .count(),
-        )
-        .unwrap_or(u32::MAX)
-    };
     let held = u32::try_from(ledger.lessons.len()).unwrap_or(u32::MAX);
     LearningCounts {
-        proposed: u32::try_from(ledger.conventions.len()).unwrap_or(u32::MAX),
-        added: lines(ConventionState::Merged),
-        declined: lines(ConventionState::Declined),
-        reverted: lines(ConventionState::Reverted),
         deleted,
         created: held.saturating_add(deleted),
         undone: receipts.1,
@@ -935,15 +509,13 @@ pub struct WeeklyEntry {
     pub text: String,
     /// The lessons it names, in the order of its menu.
     pub lesson_ids: Vec<String>,
-    pub convention_ids: Vec<String>,
 }
 
 /// One lesson's text in the weekly message, at most this long.
 const WEEKLY_LESSON_CHARS: usize = 160;
 
 /// The weekly message for the week since `since_ms`, or `None` when no
-/// lesson was learned, confirmed, narrowed or dropped and no line was
-/// added. `when` gives the time of a cited row (`None` when it aged out);
+/// lesson was learned, confirmed, narrowed or dropped. `when` gives the time of a cited row (`None` when it aged out);
 /// `day` formats a time as the chat says a day.
 #[must_use]
 pub fn weekly_entry(
@@ -1049,36 +621,7 @@ pub fn weekly_entry(
             _ => {}
         }
     }
-    let mut convention_ids = Vec::new();
-    let mut added_this_week = false;
-    for c in &ledger.conventions {
-        if c.state != ConventionState::Merged
-            || c.merged_at_ms == 0
-            || c.merged_at_ms + RECURRENCE_WINDOW_MS < since_ms
-        {
-            continue;
-        }
-        added_this_week |= c.merged_at_ms >= since_ms;
-        let head = format!(
-            "- \"{}\" is in {} since {}",
-            c.line.trim().trim_end_matches('.'),
-            c.target,
-            day(c.merged_at_ms)
-        );
-        lines.push(if c.sessions_after == 0 {
-            format!("{head}; no sessions since, so it is untested.")
-        } else {
-            format!(
-                "{head}. Since then you typed it again {} times in {} sessions; in the two weeks \
-                 before, {} times. Which of your prompts repeat it is doppel's judgment.",
-                c.repeats_after.len(),
-                c.sessions_after,
-                c.repeats_before
-            )
-        });
-        convention_ids.push(c.id.clone());
-    }
-    if lesson_ids.is_empty() && !added_this_week {
+    if lesson_ids.is_empty() {
         return None;
     }
     let mut out = String::from("What I picked up this week:\n");
@@ -1088,19 +631,12 @@ pub fn weekly_entry(
     }
     let _ = write!(
         out,
-        "So far here: {} lines written down, {} you said no to, {} taken out again;\n{} lessons \
-         you deleted; {} of {} changes you undid.",
-        counts.added,
-        counts.declined,
-        counts.reverted,
-        counts.deleted,
-        counts.undone,
-        counts.receipts
+        "So far here: {} lessons you deleted; {} of {} changes you undid.",
+        counts.deleted, counts.undone, counts.receipts
     );
     Some(WeeklyEntry {
         text: out,
         lesson_ids,
-        convention_ids,
     })
 }
 

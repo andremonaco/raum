@@ -29,7 +29,7 @@ use raum_core::doppel::publish::{
     self as rules, Destination, GitDirSnapshot, HeldReason, git_dir_snapshot, held_paths,
     secret_shaped_paths, short_sha,
 };
-use raum_core::doppel::{Convention, ConventionState, DutyFilter, FixPr, ItemStatus, ThreadRole};
+use raum_core::doppel::{DutyFilter, ItemStatus, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
@@ -89,33 +89,24 @@ pub(crate) trait PublishEnv: Send + Sync {
     ) -> impl Future<Output = Result<u64, String>> + Send;
 }
 
-/// What raum publishes: the fix of a card, or a line for the project's
-/// instruction file the developer allowed (plan 70 §3.1, L4b).
+/// What raum publishes: the fix of a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PublishKind {
     /// The card's id.
     Fix(String),
-    /// The convention's id (without the `C`).
-    Convention(String),
 }
 
 impl PublishKind {
-    /// What a held push names (`<item id>` or `C<convention id>`), and the
-    /// lock key.
+    /// What a held push names (`<item id>`), and the lock key.
     pub(crate) fn target(&self) -> String {
         match self {
             Self::Fix(id) => id.clone(),
-            Self::Convention(id) => format!("C{id}"),
         }
     }
 
-    /// The kind a held push's target names. Item ids are lowercase hex, so
-    /// a leading `C` is a convention.
+    /// The kind a held push's target names.
     fn from_target(target: &str) -> Self {
-        match target.strip_prefix('C') {
-            Some(id) => Self::Convention(id.to_string()),
-            None => Self::Fix(target.to_string()),
-        }
+        Self::Fix(target.to_string())
     }
 }
 
@@ -125,7 +116,7 @@ struct Subject {
     kind: PublishKind,
     /// The card, for a fix: what its posts and held push hang on.
     item_id: Option<String>,
-    /// The card's title, or the pull request title of a line.
+    /// The card's title.
     title: String,
     destination: Option<Destination>,
     worktree: Option<String>,
@@ -139,10 +130,6 @@ struct Subject {
     outside_input: bool,
     why: String,
     evidence: Vec<String>,
-    /// A line: the file and the line the developer allowed, and the pull
-    /// request body.
-    approved: Option<(String, String)>,
-    body: Option<String>,
 }
 
 impl Subject {
@@ -169,30 +156,6 @@ impl Subject {
                     outside_input: item.outside_input || item.research_is_outside(),
                     why: item.why.clone(),
                     evidence: item.evidence.clone(),
-                    approved: None,
-                    body: None,
-                })
-            }
-            PublishKind::Convention(id) => {
-                let c = ledger.conventions.iter().find(|c| &c.id == id)?;
-                Some(Self {
-                    kind: kind.clone(),
-                    item_id: None,
-                    title: rules::convention_title(&c.line),
-                    destination: c.destination.clone(),
-                    worktree: c.worktree.clone(),
-                    branch: c.branch.clone().unwrap_or_default(),
-                    handed_over: c.handed_over,
-                    taken_over: false,
-                    live: matches!(c.state, ConventionState::Accepted | ConventionState::Opened),
-                    pushed: c.pushed.clone(),
-                    review_rounds: c.review_rounds,
-                    snapshot: c.git_snapshot.clone(),
-                    outside_input: false,
-                    why: String::new(),
-                    evidence: Vec::new(),
-                    approved: Some((c.target.clone(), c.line.clone())),
-                    body: Some(super::convention::pr_body(svc, slug, c)),
                 })
             }
         }
@@ -208,7 +171,7 @@ impl Subject {
         &self,
         svc: &DoppelService,
         slug: &str,
-        f: impl FnOnce(&mut bool, &mut u32, &mut Option<String>, &mut Option<&mut Convention>) -> bool,
+        f: impl FnOnce(&mut bool, &mut u32, &mut Option<String>) -> bool,
     ) {
         svc.mutate(slug, |ledger, now| match &self.kind {
             PublishKind::Fix(id) => ledger.item_mut(id).is_some_and(|i| {
@@ -216,32 +179,17 @@ impl Subject {
                     &mut i.fix_handed_over,
                     &mut i.fix_review_rounds,
                     &mut i.fix_pushed,
-                    &mut None,
                 );
                 if changed {
                     i.updated_at_ms = now;
                 }
                 changed
             }),
-            PublishKind::Convention(id) => ledger
-                .conventions
-                .iter_mut()
-                .find(|c| &c.id == id)
-                .is_some_and(|c| {
-                    let (mut handed, mut rounds, mut pushed) =
-                        (c.handed_over, c.review_rounds, c.pushed.clone());
-                    let mut other = Some(&mut *c);
-                    let changed = f(&mut handed, &mut rounds, &mut pushed, &mut other);
-                    c.handed_over = handed;
-                    c.review_rounds = rounds;
-                    c.pushed = pushed;
-                    changed
-                }),
         });
     }
 }
 
-/// One publish at a time per card or line: a turn's end and a review's end
+/// One publish at a time per card: a turn's end and a review's end
 /// can arrive together.
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -257,7 +205,7 @@ fn lock_for(slug: &str, target: &str) -> Arc<tokio::sync::Mutex<()>> {
 // ---- triggers -------------------------------------------------------------
 
 /// A review of a doppel branch finished (or could not start): publish the
-/// fix or the line it was for. From the review gate; returns at once.
+/// fix it was for. From the review gate; returns at once.
 pub(crate) fn after_review<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &str) {
     let (app, path, branch) = (app.clone(), path.to_string(), branch.to_string());
     tauri::async_runtime::spawn(async move {
@@ -336,7 +284,7 @@ pub(crate) async fn publish_fix(
     publish(svc, env, slug, &PublishKind::Fix(item_id.to_string())).await
 }
 
-/// Publish a fix or a line: steps 1–8 of plan 70's publisher, all code. See
+/// Publish a fix: steps 1–8 of plan 70's publisher, all code. See
 /// [`PublishOutcome`].
 pub(crate) async fn publish(
     svc: &DoppelService,
@@ -415,7 +363,7 @@ pub(crate) async fn publish(
                 if subject.review_rounds >= MAX_REVIEW_ROUNDS {
                     return hand_over(svc, slug, &subject, rules::REVIEW_ROUNDS);
                 }
-                subject.update(svc, slug, |_, rounds, _, _| {
+                subject.update(svc, slug, |_, rounds, _| {
                     *rounds += 1;
                     true
                 });
@@ -449,10 +397,7 @@ pub(crate) async fn publish(
 }
 
 /// Why the commit waits for a click, and the paths that say so; `None` when
-/// what it changes could not be read. A line for the instruction file is
-/// not held for changing what agents read when its commit is exactly the
-/// line the developer allowed (`insert_line` of the file as it was, in that
-/// file only); anything more is held for it.
+/// what it changes could not be read.
 fn holds(
     common: &str,
     merge_base: &str,
@@ -480,17 +425,7 @@ fn holds(
             &range,
         ],
     )?;
-    let mut held = held_paths(&changed);
-    if let Some((path, line)) = &subject.approved {
-        if exactly_the_line(common, merge_base, head, &changed, path, line) {
-            held.retain(|(_, why)| *why != HeldReason::AgentInstructions);
-        } else if !held
-            .iter()
-            .any(|(p, why)| p == path && *why == HeldReason::AgentInstructions)
-        {
-            held.push((path.clone(), HeldReason::AgentInstructions));
-        }
-    }
+    let held = held_paths(&changed);
     let mut reasons = Vec::new();
     let mut paths = Vec::new();
     for (path, why) in held {
@@ -515,33 +450,8 @@ fn holds(
     Some((reasons, paths))
 }
 
-/// The commit changes `path` only, and exactly as adding `line` to it as it
-/// was at `merge_base` would.
-fn exactly_the_line(
-    common: &str,
-    merge_base: &str,
-    head: &str,
-    changed: &[String],
-    path: &str,
-    line: &str,
-) -> bool {
-    if changed != [path.to_string()] {
-        return false;
-    }
-    let at = |rev: &str| {
-        git_at(common, &["show", &format!("{rev}:{path}")])
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
-    let Some(after) = at(head) else {
-        return false;
-    };
-    let before = at(merge_base).unwrap_or_default();
-    raum_core::doppel::instructions::insert_line(&before, line).as_deref() == Some(after.as_str())
-}
-
-/// Open the held push for `head` (dropping the older ones of the same card
-/// or line) and ask, once.
+/// Open the held push for `head` (dropping the older ones of the same card)
+/// and ask, once.
 #[allow(clippy::too_many_arguments)]
 fn hold_for_answer(
     svc: &DoppelService,
@@ -583,23 +493,14 @@ fn hold_for_answer(
     );
     match store.open_duty(slug, new, now) {
         Ok(Opened::New(duty)) => {
-            let text = match &subject.approved {
-                Some((_, line)) => rules::convention_hold_question(
-                    line,
-                    paths,
-                    head,
-                    &dest.branch,
-                    &repo_name(&dest.url),
-                ),
-                None => rules::hold_question(
-                    &subject.title,
-                    reasons,
-                    paths,
-                    head,
-                    &dest.branch,
-                    &repo_name(&dest.url),
-                ),
-            };
+            let text = rules::hold_question(
+                &subject.title,
+                reasons,
+                paths,
+                head,
+                &dest.branch,
+                &repo_name(&dest.url),
+            );
             svc.post_tell(
                 slug,
                 &Tell {
@@ -639,18 +540,13 @@ async fn push_and_open(
     if let Err(reason) = push(common, dest, sha) {
         return hand_over(svc, slug, subject, &reason);
     }
-    let body = match &subject.body {
-        Some(body) => body.clone(),
-        None => {
-            let commits = git_at(
-                common,
-                &["log", "--format=%B", &format!("{merge_base}..{sha}")],
-            )
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default();
-            rules::pr_body(&subject.why, &subject.evidence, &commits, sha)
-        }
-    };
+    let commits = git_at(
+        common,
+        &["log", "--format=%B", &format!("{merge_base}..{sha}")],
+    )
+    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    .unwrap_or_default();
+    let body = rules::pr_body(&subject.why, &subject.evidence, &commits, sha);
     let number = match env.pull_request(common, dest, &subject.title, &body).await {
         Ok(number) => number,
         Err(e) => {
@@ -663,38 +559,17 @@ async fn push_and_open(
         }
     };
     let mut first = false;
-    subject.update(svc, slug, |_, _, pushed, convention| {
+    subject.update(svc, slug, |_, _, pushed| {
         first = pushed.as_deref() != Some(sha);
         *pushed = Some(sha.to_string());
-        if let Some(c) = convention {
-            if c.state == ConventionState::Accepted {
-                c.state = ConventionState::Opened;
-            }
-            if c.pr.is_none() {
-                c.pr = Some(FixPr {
-                    number,
-                    state: "open".into(),
-                    checks: "none".into(),
-                    ..FixPr::default()
-                });
-            }
-        }
         first
     });
     if first {
-        let text = match &subject.approved {
-            Some((path, _)) => format!(
-                "raum pushed {} to `{}` after its review passed and opened pull request #{number}, \
-                 which adds the line to {path}.",
-                short_sha(sha),
-                dest.branch
-            ),
-            None => format!(
-                "raum pushed {} to `{}` after its review passed and opened pull request #{number}.",
-                short_sha(sha),
-                dest.branch
-            ),
-        };
+        let text = format!(
+            "raum pushed {} to `{}` after its review passed and opened pull request #{number}.",
+            short_sha(sha),
+            dest.branch
+        );
         svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
     }
     PublishOutcome::Opened(number)
@@ -799,10 +674,9 @@ pub(crate) async fn answer(
     ) else {
         return Err("This question is missing what it was about.".to_string());
     };
-    // A fix's held push names its card; a line's names no card.
-    if let PublishKind::Fix(id) = &kind
-        && duty.item_id.as_deref() != Some(id.as_str())
-    {
+    // A fix's held push names its card.
+    let PublishKind::Fix(id) = &kind;
+    if duty.item_id.as_deref() != Some(id.as_str()) {
         return Err("This question is missing what it was about.".to_string());
     }
     let lock = lock_for(slug, &kind.target());
@@ -813,18 +687,7 @@ pub(crate) async fn answer(
         "publish_declined"
     };
     let subject = Subject::load(svc, slug, &kind);
-    match (&kind, &subject) {
-        (PublishKind::Fix(id), _) => super::learning::clicked_on_card(svc, slug, id, verdict),
-        (PublishKind::Convention(_), Some(s)) => {
-            let line = s
-                .approved
-                .as_ref()
-                .map(|(_, l)| l.as_str())
-                .unwrap_or_default();
-            super::learning::clicked(svc, slug, &kind.target(), line, verdict);
-        }
-        (PublishKind::Convention(_), None) => {}
-    }
+    super::learning::clicked_on_card(svc, slug, id, verdict);
     let settle = |state: DutyState, result: &str| {
         let _ = svc.store().update_duty(slug, duty_id, now_ms(), |d| {
             if !d.state.is_live() {
@@ -838,35 +701,18 @@ pub(crate) async fn answer(
     if !allow {
         let result = hold::declined(&sha);
         settle(DutyState::Dropped, &result);
-        match &kind {
-            PublishKind::Fix(item_id) => {
-                svc.mutate(slug, |ledger, now| {
-                    ledger.item_mut(item_id).is_some_and(|i| {
-                        if i.status.is_live() {
-                            i.status = ItemStatus::Open;
-                            i.claimed_by_look = false;
-                        }
-                        i.note = Some(result.clone());
-                        i.fix_declined = true;
-                        i.updated_at_ms = now;
-                        true
-                    })
-                });
-            }
-            // The line stays committed in its worktree, left to the
-            // developer; it is never proposed again.
-            PublishKind::Convention(_) => {
-                if let Some(s) = &subject {
-                    s.update(svc, slug, |handed, _, _, convention| {
-                        *handed = true;
-                        if let Some(c) = convention {
-                            c.state = ConventionState::Failed;
-                        }
-                        true
-                    });
+        svc.mutate(slug, |ledger, now| {
+            ledger.item_mut(id).is_some_and(|i| {
+                if i.status.is_live() {
+                    i.status = ItemStatus::Open;
+                    i.claimed_by_look = false;
                 }
-            }
-        }
+                i.note = Some(result.clone());
+                i.fix_declined = true;
+                i.updated_at_ms = now;
+                true
+            })
+        });
         return Ok(result);
     }
     let item_id = subject.as_ref().and_then(|s| s.item_id.clone());
@@ -877,10 +723,7 @@ pub(crate) async fn answer(
         Ok(result)
     };
     let Some(subject) = subject else {
-        return not_pushed(match kind {
-            PublishKind::Fix(_) => "the card is gone.",
-            PublishKind::Convention(_) => "the line is gone.",
-        });
+        return not_pushed("the card is gone.");
     };
     if subject.destination.as_ref() != Some(&dest) {
         return not_pushed("where the fix goes changed after you were asked.");
@@ -930,18 +773,11 @@ pub(crate) async fn answer(
 
 // ---- helpers ----------------------------------------------------------------
 
-/// Leave the fix or the line to the developer and say why, once (on the
-/// card for a fix). A line left to them is closed as failed, so the next one
-/// can be proposed; it is never proposed again.
+/// Leave the fix to the developer and say why, once, on the card.
 fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -> PublishOutcome {
     if first_hand_over(svc, slug, subject) {
         let worktree = subject.worktree.as_deref().unwrap_or_default();
-        let text = match subject.kind {
-            PublishKind::Fix(_) => rules::handed_over(&subject.branch, worktree, reason),
-            PublishKind::Convention(_) => {
-                rules::convention_handed_over(&subject.branch, worktree, reason)
-            }
-        };
+        let text = rules::handed_over(&subject.branch, worktree, reason);
         svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
     }
     PublishOutcome::HandedOver(reason.to_string())
@@ -964,15 +800,9 @@ fn settings_hand_over(
 /// Mark it handed over; whether it was not already.
 fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
-    subject.update(svc, slug, |handed, _, _, convention| {
+    subject.update(svc, slug, |handed, _, _| {
         first = !*handed;
         *handed = true;
-        if let Some(c) = convention
-            && first
-            && matches!(c.state, ConventionState::Accepted | ConventionState::Opened)
-        {
-            c.state = ConventionState::Failed;
-        }
         first
     });
     first

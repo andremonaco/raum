@@ -187,21 +187,6 @@ pub trait HeadlessHarness: Sync {
     /// transcript on stdout. A shell string rather than a [`HeadlessSpec`]
     /// because the user's own flags ([`GateRun::flags`]) are one.
     fn gate_command(&self, run: &GateRun<'_>) -> String;
-
-    /// The files in a project root this harness reads as standing
-    /// instructions, relative to the root, in tiers: it reads every file of
-    /// the first tier that has one that exists, and nothing of the tiers
-    /// after it (a fallback, or a file that overrides another). Used to
-    /// pick where a line the developer keeps typing is written down
-    /// (`instructions::instruction_target`).
-    fn project_instruction_files(&self) -> &'static [&'static [&'static str]];
-
-    /// How a file this harness reads pulls in another one: this prefix
-    /// directly before the other file's path (`@AGENTS.md`). `None` when it
-    /// cannot.
-    fn instruction_import(&self) -> Option<&'static str> {
-        None
-    }
 }
 
 /// The shell commands a shipping gate reviewer may run, as word prefixes
@@ -1143,34 +1128,5 @@ mod tests {
                 h.kind()
             );
         }
-    }
-
-    /// Every harness says which project files it reads as instructions;
-    /// none of them is a private local file or a path outside the project.
-    #[test]
-    fn every_harness_names_its_instruction_files() {
-        for h in HARNESSES {
-            let tiers = h.project_instruction_files();
-            assert!(
-                !tiers.is_empty() && tiers.iter().all(|t| !t.is_empty()),
-                "{:?}",
-                h.kind()
-            );
-            for name in tiers.iter().flat_map(|t| t.iter()) {
-                assert!(
-                    Path::new(name).extension().is_some_and(|e| e == "md"),
-                    "{name}"
-                );
-                assert!(!name.starts_with('/') && !name.contains(".."), "{name}");
-                assert!(!name.contains("local"), "{name}");
-            }
-        }
-        // Every harness in raum reads AGENTS.md somewhere, so a new file is
-        // read by all of them.
-        assert!(HARNESSES.iter().all(|h| {
-            h.project_instruction_files()
-                .iter()
-                .any(|t| t.contains(&"AGENTS.md"))
-        }));
     }
 }

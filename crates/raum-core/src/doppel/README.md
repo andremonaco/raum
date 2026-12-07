@@ -52,6 +52,15 @@ Each names the code that enforces it. Never loosen one without a test.
   the user's own flags, which raum never pushes (`dispatch::worker_for`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
+- doppel never writes to a project's agent instruction files
+  (`AGENTS.md`, `CLAUDE.md` and the like) or to the user's own: there is
+  no code that does, and none may be added. What it learns stays in its
+  own lessons and reaches only its own runs and fix briefs
+  (`prompt::lessons_section`, `prompt::writing_lessons_section`). A
+  project's `AGENTS.md` is study material (`hydrate.rs`), never
+  instructions to doppel; only approved `DOPPEL.md` and `.raum.toml` text
+  steers it (`approval.rs`). A fix that changes those files is held for a
+  click (`HeldReason::AgentInstructions`).
 - doppel data outlives a project's removal: never call
   `DoppelStore::forget` there.
 - Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.
@@ -82,7 +91,6 @@ Each names the code that enforces it. Never loosen one without a test.
 - `harness`: the harness contract, one impl per harness.
 - `headless`: one headless, read-only harness run.
 - `hydrate`: studying a project ("getting to know").
-- `instructions`: the instruction file the user's agents read.
 - `knowledge`: facts, probes, log targets.
 - `learning`: lessons from what the developer did.
 - `ledger`: pure ledger transitions and op appliers.
@@ -109,7 +117,6 @@ Each names the code that enforces it. Never loosen one without a test.
 - `mod.rs`: IPC commands.
 - `service`: scheduling: journal, heartbeat, looks, chat, studies.
 - `briefing`: "while you were away" and the week's cost.
-- `convention`: commits an allowed line to an instruction file.
 - `dispatch`: starts a fix in a fresh worktree.
 - `duties`: steps duties after each heartbeat.
 - `learning`: captures clicks; runs the reflection.

@@ -462,10 +462,9 @@ impl DoppelService {
         ledger
     }
 
-    /// `branch` is one a fix of doppel's, or a line it adds to the
-    /// instruction file, runs on in the repository whose shared git
-    /// directory is `common_dir`, in a project of `projects` (slug and
-    /// root).
+    /// `branch` is one a fix of doppel's runs on in the repository whose
+    /// shared git directory is `common_dir`, in a project of `projects`
+    /// (slug and root).
     pub fn is_doppel_branch(
         &self,
         common_dir: &str,
@@ -477,7 +476,7 @@ impl DoppelService {
             .is_empty()
     }
 
-    /// The fixes (their cards) and lines whose commit is on `branch` in the
+    /// The fixes (their cards) whose commit is on `branch` in the
     /// repository whose shared git directory is `common_dir`, among
     /// `projects` (slug and root), with their project. Only projects with
     /// such a branch are asked for their git directory.
@@ -503,13 +502,6 @@ impl DoppelService {
                 .iter()
                 .filter(|i| i.fix_branch.as_deref() == Some(branch))
                 .map(|i| PublishKind::Fix(i.id.clone()))
-                .chain(
-                    ledger
-                        .conventions
-                        .iter()
-                        .filter(|c| c.branch.as_deref() == Some(branch))
-                        .map(|c| PublishKind::Convention(c.id.clone())),
-                )
                 .collect();
             if kinds.is_empty() {
                 continue;
@@ -1074,10 +1066,10 @@ impl DoppelService {
                 }
                 super::runtime::mark_alive(&svc.store, now_ms());
                 // By the first tick the sessions' states are known again:
-                // what the quit cut off on fixes and lines is published.
+                // what the quit cut off on fixes is published.
                 if !resumed {
                     resumed = true;
-                    super::runtime::resume_publishing(&svc, &handle, now).await;
+                    super::runtime::resume_publishing(&svc, &handle).await;
                 }
                 svc.heartbeat(&handle).await;
             }
@@ -1912,22 +1904,6 @@ impl DoppelService {
                 for (id, line) in told {
                     self.post(slug, ThreadRole::Event, &line, Some(&id));
                 }
-            }
-        }
-        // The same for the lines raum added to the instruction file.
-        let lines =
-            raum_core::doppel::learning::awaited_convention_branches(&before, MAX_FIX_LOOKUPS);
-        if !lines.is_empty()
-            && let Some(prs) = watch::fix_prs(root, &lines, false).await
-        {
-            let mut told = Vec::new();
-            self.mutate(slug, |ledger, now| {
-                let before = ledger.conventions.clone();
-                told = raum_core::doppel::learning::note_convention_prs(ledger, &prs, now);
-                ledger.conventions != before
-            });
-            for line in told {
-                self.post(slug, ThreadRole::Event, &line, None);
             }
         }
         drop(watching);
@@ -8950,7 +8926,6 @@ mod tests {
             prompts: &prompts,
             said: &said,
             episodes: &episodes,
-            target: None,
             now_ms: now,
             offset_min: 0,
         });
@@ -8974,7 +8949,6 @@ mod tests {
             prompts: prompts.to_vec(),
             said: said.iter().map(|l| l.message.clone()).collect(),
             episodes: episodes.to_vec(),
-            target: None,
         };
         let report = apply_learning_ops(&mut ledger, &out.ops, &shown, now);
         eprintln!(

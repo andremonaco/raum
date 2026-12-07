@@ -613,9 +613,6 @@ pub struct ThreadMessage {
     /// developer corrects a lesson by answering.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lesson_ids: Vec<String>,
-    /// The lines for the instruction file it names.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub convention_ids: Vec<String>,
 }
 
 /// Where a developer's message to doppel stands.
@@ -956,10 +953,6 @@ pub struct Ledger {
     /// What doppel has concluded about this developer and project from how
     /// its reports were taken — shown to every run, and to the user.
     pub lessons: Vec<Lesson>,
-    /// Lines proposed for the project's instruction file, at most
-    /// `learning::MAX_CONVENTIONS`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub conventions: Vec<Convention>,
     /// The exact content of a `DOPPEL.md` or of `.raum.toml`'s instructions
     /// the developer said doppel may follow, one per path (plan 70 A6,
     /// `doppel::approval`). Only text whose blob is here is project text.
@@ -1102,25 +1095,6 @@ pub struct LessonChange {
     pub evidence: Vec<Cited>,
 }
 
-/// Where a line proposed for the project's instruction file stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ConventionState {
-    /// Asked in the chat; not answered yet.
-    #[default]
-    Proposed,
-    /// The developer allowed it; the commit is being made.
-    Accepted,
-    /// Its pull request is open.
-    Opened,
-    Merged,
-    /// The developer said no, or closed its pull request.
-    Declined,
-    /// Merged, then taken out of the file again.
-    Reverted,
-    Failed,
-}
-
 /// One exact content of a project text that steers doppel (`DOPPEL.md`, or
 /// the instructions in `.raum.toml`), and when the developer answered for
 /// it (plan 70 A6).
@@ -1148,66 +1122,6 @@ pub struct TextQuestion {
     pub asked_ms: u64,
     /// An earlier content of this path was approved.
     pub changed: bool,
-}
-
-/// A line the developer keeps telling their agents, proposed for the
-/// project's instruction file (plan 70 §3.1; proposed from L4a on).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Convention {
-    /// 6 hex, rendered `C<id>`.
-    pub id: String,
-    /// One imperative sentence, at most 200 chars, redacted.
-    pub line: String,
-    pub scope: LessonScope,
-    /// The instruction file, relative to the project root.
-    pub target: String,
-    /// The typed prompts and messages where the developer said it, oldest
-    /// first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Cited>,
-    /// When each of `evidence` was said, in the same order (the question
-    /// names the days; the rows age out).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub evidence_at_ms: Vec<u64>,
-    /// The harnesses in use that do not read `target`, when it was proposed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unseen_by: Vec<AgentKind>,
-    pub state: ConventionState,
-    /// `doppel/convention-{id}`, once Allow made its worktree.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    /// The commit that adds the line.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha: Option<String>,
-    /// The worktree the commit was made in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    /// Where the publisher pushes it; recorded with the commit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination: Option<Destination>,
-    /// The repository's git settings and hooks when the commit was made.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub git_snapshot: Option<GitDirSnapshot>,
-    /// Reviews of a reviewer's own commit on top.
-    pub review_rounds: u32,
-    /// The commit raum pushed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pushed: Option<String>,
-    /// Left to the developer (said once).
-    pub handed_over: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr: Option<FixPr>,
-    /// Times it was said in the 14 days before it was proposed.
-    pub repeats_before: u32,
-    /// Later typed prompts that repeated it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub repeats_after: Vec<Cited>,
-    /// Sessions with a typed prompt in the 14 days after the merge.
-    pub sessions_after: u32,
-    pub created_at_ms: u64,
-    pub answered_at_ms: u64,
-    pub merged_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1331,7 +1245,7 @@ fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
 
-/// What a lesson or a convention rests on, written `P<seq>` (a typed prompt
+/// What a lesson rests on, written `P<seq>` (a typed prompt
 /// in the journal), `S<seq>` (the developer's message to doppel in the
 /// thread) or `E<id>` (an [`Episode`]): the ids the reflection run is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

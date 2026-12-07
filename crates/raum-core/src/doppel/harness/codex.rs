@@ -279,13 +279,6 @@ impl HeadlessHarness for Codex {
             run.prompt_with_contract()
         )
     }
-
-    /// `AGENTS.override.md` where there is one, else `AGENTS.md` (Codex's
-    /// project-document precedence; fallback file names are the user's
-    /// `project_doc_fallback_filenames`, empty by default).
-    fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
-        &[&["AGENTS.override.md"], &["AGENTS.md"]]
-    }
 }
 
 /// `projects={…}` marking the project root and every directory above it

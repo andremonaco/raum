@@ -19,12 +19,10 @@ pub const STEP_HELD: &str = "held";
 /// Why a held push was dropped on its own.
 pub const CARD_CLOSED: &str = "The card was closed.";
 pub const REPLACED: &str = "A newer commit replaced this one.";
-/// Why a held push of a line for the instruction file was dropped on its own.
-pub const LINE_CLOSED: &str = "The line is no longer waiting to be added.";
 /// Longest evidence line (the changed paths).
 const MAX_PATHS_TEXT: usize = 200;
 
-/// `publish:<item id>@<sha>`, or `publish:C<convention id>@<sha>`. With the
+/// `publish:<item id>@<sha>`. With the
 /// sha in it, a new held commit for the same card is a new row and a replay
 /// of the same commit is not.
 #[must_use]
@@ -32,7 +30,7 @@ pub fn subject(target: &str, sha: &str) -> String {
     format!("publish:{target}@{sha}")
 }
 
-/// The target a publish subject names (`<item id>` or `C<convention id>`).
+/// The target a publish subject names (`<item id>`).
 #[must_use]
 pub fn target(subject: &str) -> Option<&str> {
     let rest = subject.strip_prefix("publish:")?;
@@ -131,25 +129,14 @@ pub fn dropped(duty: &Duty, why: &str) -> Duty {
 
 /// Engine step. Never settles the push: only the developer's click does.
 /// Drops the row when its card is closed or gone ("The card was closed."),
-/// or for a line when it no longer waits to be added; otherwise
-/// [`Step::Stay`].
+/// a row without a card too; otherwise [`Step::Stay`].
 #[must_use]
 pub fn step(duty: &Duty, ledger: &Ledger, _seen: &Seen) -> Step {
-    use crate::doppel::ConventionState;
-    if let Some(id) = target(&duty.subject).and_then(|t| t.strip_prefix('C')) {
-        let waits = ledger.conventions.iter().any(|c| {
-            c.id == id && matches!(c.state, ConventionState::Accepted | ConventionState::Opened)
-        });
-        return if waits {
-            Step::Stay
-        } else {
-            Step::To(Box::new(dropped(duty, LINE_CLOSED)))
-        };
-    }
-    let Some(id) = duty.item_id.as_deref() else {
-        return Step::Stay;
-    };
-    match ledger.items.iter().find(|i| i.id == id) {
+    let item = duty
+        .item_id
+        .as_deref()
+        .and_then(|id| ledger.items.iter().find(|i| i.id == id));
+    match item {
         Some(item) if item.status.is_live() => Step::Stay,
         _ => Step::To(Box::new(dropped(duty, CARD_CLOSED))),
     }
