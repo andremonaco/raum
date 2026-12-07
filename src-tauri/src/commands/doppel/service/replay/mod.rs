@@ -6,13 +6,17 @@
 //! project's files, and what a good answer does. The offline tests render
 //! every case with today's prompt builder and check its structure.
 //!
-//! The replay knows two arms, each with a snapshot in
+//! The replay knows three arms, each with a snapshot in
 //! `replay_cases/snapshots/<arm>/`:
 //!
 //! - `baseline`: rendered by the code at 44589c8 and never written again.
 //!   Every case is a look over every journal entry, chat cases included,
 //!   and its schema asks for no decisions. Cases marked `afterBaseline` are
 //!   not in it.
+//! - `rules`: rendered by the code at e8940bc, the end of phase 1 of the
+//!   right-sizing, before the prompts started from doppel's own identity,
+//!   and never written again. It holds every case and reads each as
+//!   `current` does; its looks decide every input.
 //! - `current`: what the code renders now. A chat case is read the way
 //!   production reads a developer's message (the ingest prompt and schema,
 //!   run as `HeadlessMode::Digest`). A background case whose journal is all
@@ -27,8 +31,8 @@
 //! `RAUM_DOPPEL_REPLAY=claude-code,codex CARGO_TARGET_DIR=target/test cargo
 //! test -p raum replay_live -- --ignored --nocapture`. Other variables:
 //! `RAUM_DOPPEL_MODEL` (OpenCode needs it), `RAUM_DOPPEL_REPLAY_ARMS`
-//! (default `baseline,current`; `current` is rendered from the code, not read
-//! from its snapshot), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
+//! (default `baseline,rules,current`; `current` is rendered from the code, not
+//! read from its snapshot), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
 //! `RAUM_DOPPEL_REPLAY_CASES` (name prefixes, default all),
 //! `RAUM_DOPPEL_REPLAY_JOBS` (4 runs at a time), `RAUM_DOPPEL_REPLAY_OUT`
 //! (where `runs.jsonl` and `summary.md` go). `RAUM_DOPPEL_REPLAY_DRY=1` takes
@@ -74,10 +78,13 @@ const SNAPSHOT_ENV: &str = "RAUM_DOPPEL_REPLAY_SNAPSHOT";
 /// The snapshot rendered by the code at 44589c8, before any plan changed
 /// the look prompt. Never written again.
 const BASELINE: &str = "baseline";
+/// The snapshot rendered by the code at e8940bc: the prompts as rules,
+/// before they started from doppel's identity. Never written again.
+const RULES: &str = "rules";
 /// The arm rendered by the code as it is now, and its snapshot.
 const CURRENT: &str = "current";
 /// The arms the replay knows how to run.
-const ARMS: &[&str] = &[BASELINE, CURRENT];
+const ARMS: &[&str] = &[BASELINE, RULES, CURRENT];
 /// `raum_core::provenance::prompt_digest` of prompt.rs at 44589c8, in the
 /// baseline's directory.
 const BASELINE_DIGEST_FILE: &str = "prompt.rs.digest";
@@ -320,7 +327,7 @@ impl ReplayCase {
     }
 
     /// How `arm` reads this case: the baseline as a look over every entry,
-    /// the current code as production would.
+    /// `rules` and the current code as production would.
     fn run_kind(&self, arm: &str) -> RunKind {
         if arm == BASELINE {
             RunKind::Look { decisions: false }
@@ -1179,11 +1186,11 @@ impl Options {
             }
             sources.push((name, Source::Harness { kind, model }));
         }
-        let mut arms = list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,current");
+        let mut arms = list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,rules,current");
         arms.retain(|arm| {
             let known = ARMS.contains(&arm.as_str());
             if !known {
-                eprintln!("replay: no arm {arm}; the replay knows baseline and current");
+                eprintln!("replay: no arm {arm}; the replay knows baseline, rules and current");
             }
             known
         });
@@ -1441,15 +1448,15 @@ fn every_snapshot_has_every_case() {
     snapshots.sort();
     assert_eq!(
         snapshots,
-        [BASELINE, CURRENT],
-        "the replay keeps two snapshots"
+        [BASELINE, CURRENT, RULES],
+        "the replay keeps three snapshots"
     );
     for arm in ARMS {
         let dir = snapshots_dir().join(arm);
         assert!(dir.join("system.txt").is_file(), "{arm}: no system.txt");
         for case in &cases {
             let name = &case.name;
-            let held = *arm == CURRENT || !case.after_baseline;
+            let held = *arm != BASELINE || !case.after_baseline;
             assert_eq!(
                 dir.join(format!("{name}.prompt.txt")).is_file(),
                 held,

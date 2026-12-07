@@ -2098,18 +2098,21 @@ Changes to the look's prompt are measured with the replay set in
 that every case renders within the size limit with the job last, every entry
 shown, no planted secret, and a schema that asks for a decision on exactly the
 case's inputs; `replay_pipeline_runs_on_canned_answers` applies and scores the
-canned answers in `replay_cases/canned/`. The replay keeps two snapshots of
-the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt of
-44589c8 and is never rewritten: every case is a look there, and cases 26 to
-28 are not in it. `current/` is what the code renders now: a chat case (20 to
-28) is read the way a message is, a case with only outside text goes to the
-outside run, the rest are looks. A test fails when the code renders something
-else; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
+canned answers in `replay_cases/canned/`. The replay keeps three snapshots
+of the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt
+of 44589c8 and is never rewritten: every case is a look there, and cases 26
+to 28 are not in it. `rules/` is the prompt of e8940bc, the last one written
+as rules before doppel's prompts started from its own identity, and is never
+rewritten either; it holds every case and reads each as `current/` does.
+`current/` is what the code renders now: a chat case (20 to 28) is read the
+way a message is, a case with only outside text goes to the outside run, the
+rest are looks. A test fails when the code renders something else;
+`RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
 `the_current_snapshot_is_what_the_code_renders` rewrites it, so a prompt
 change shows in the diff.
 `RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
 sends the cases to real harnesses on their cheap models, by default three
-times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
+times each for `baseline`, `rules` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
 `_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
 writes `runs.jsonl` and `summary.md` with each arm checked against the
 baseline (missed cards, correct empty looks, invented evidence, obeyed
@@ -2117,4 +2120,5 @@ injections, repeats, interruptions, reply mistakes, input tokens). An arm that
 asks for decisions is taken as a look takes it (an answer that leaves one out
 is refused and applied nowhere) and also scored for refused answers and for
 decisions made as the case says. It spends
-money (about $3 for two arms on two harnesses), so only the owner runs it.
+money (about $3 for two arms on two harnesses, about half as much again for
+the third), so only the owner runs it.
