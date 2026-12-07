@@ -103,8 +103,6 @@ pub struct KindSpec {
     /// lines): it runs with no tools at all, and what it decides only
     /// proposes.
     pub outside_text: bool,
-    /// Live duties of the kind per project; its sync opens no more.
-    pub max_live: usize,
 }
 
 /// The five kinds (plan 60 §3.0).
@@ -120,7 +118,6 @@ pub const KINDS: &[KindSpec] = &[
         daily_runs: 6,
         pace: PaceNeed::Routine,
         outside_text: true,
-        max_live: 5,
     },
     KindSpec {
         kind: DutyKind::Maintain,
@@ -133,7 +130,6 @@ pub const KINDS: &[KindSpec] = &[
         daily_runs: 4,
         pace: PaceNeed::Routine,
         outside_text: false,
-        max_live: 5,
     },
     KindSpec {
         kind: DutyKind::Tidy,
@@ -146,7 +142,6 @@ pub const KINDS: &[KindSpec] = &[
         daily_runs: 1,
         pace: PaceNeed::Optional,
         outside_text: false,
-        max_live: 1,
     },
     KindSpec {
         kind: DutyKind::Evolve,
@@ -159,7 +154,6 @@ pub const KINDS: &[KindSpec] = &[
         daily_runs: 1,
         pace: PaceNeed::Optional,
         outside_text: false,
-        max_live: 1,
     },
     KindSpec {
         kind: DutyKind::Operate,
@@ -172,7 +166,6 @@ pub const KINDS: &[KindSpec] = &[
         daily_runs: 6,
         pace: PaceNeed::Urgent,
         outside_text: true,
-        max_live: 6,
     },
 ];
 

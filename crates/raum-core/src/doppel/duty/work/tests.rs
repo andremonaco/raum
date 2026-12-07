@@ -83,7 +83,6 @@ fn every_kind_has_a_spec_and_a_registered_source() {
         // its money cap.
         assert!(spec.run_cap > 0 && spec.cost_cap_micros > 0, "{kind:?}");
         assert!(spec.daily_runs > 0, "{kind:?}");
-        assert!(spec.max_live <= super::super::MAX_LIVE_PER_KIND, "{kind:?}");
         // What a sync opens carries the kind's caps: a duty without them
         // may not spend at all.
         let new = new_duty(kind, "s:1", "S", NOW).unwrap();

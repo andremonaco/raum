@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty, spec};
+use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
     NewDuty, Tell, age, one_line, str_at, work_title,
@@ -26,6 +26,9 @@ use crate::usage::time::parse_rfc3339_ms;
 
 /// Issues whose comments and state are read per beat.
 pub const VIEWS_PER_BEAT: usize = 5;
+/// Live respond duties per project; the sync opens no more.
+pub const MAX_LIVE: usize = 5;
+const _: () = assert!(MAX_LIVE <= super::MAX_LIVE_PER_KIND);
 /// How long the viewer's login and permission are kept.
 pub const VIEWER_KEPT_MS: u64 = DAY_MS;
 /// What the issue view asks `gh` for (`gh issue view N --json …`).
@@ -417,17 +420,15 @@ pub fn to_view(
     out
 }
 
-/// How many more respond duties may open: the kind's `max_live` at most;
-/// the rest wait for a free place.
+/// How many more respond duties may open: [`MAX_LIVE`] at most; the rest
+/// wait for a free place.
 #[must_use]
 pub fn room(live: &[Duty]) -> usize {
     let open = live
         .iter()
         .filter(|d| d.kind == DutyKind::Respond && d.state.is_live())
         .count();
-    spec(DutyKind::Respond)
-        .map_or(0, |s| s.max_live)
-        .saturating_sub(open)
+    MAX_LIVE.saturating_sub(open)
 }
 
 /// Open issues of others from before following began: not followed, only
