@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::origin::{Origin, PromptAuthor};
-use super::publish::{Destination, GitDirSnapshot};
+use super::publish::Destination;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -215,9 +215,6 @@ pub struct DoppelItem {
     /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_destination: Option<Destination>,
-    /// The repository's git `config` and hooks when that fix started.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix_git_snapshot: Option<GitDirSnapshot>,
     /// The session that fix runs in, as started. Kept when the claim moves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_session: Option<String>,

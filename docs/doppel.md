@@ -1758,10 +1758,9 @@ the fix, and a click starts it as your own session.
 raum pushes from its own process with your git login, to the remote recorded
 when the fix started, never forced and without running any git hook. It
 leaves the fix to you, and says so on the card, when you typed into the fix
-session yourself, when the repository's git settings or hooks changed while
-it ran, when the review gate is off or the review did not pass, when the
-reviewers kept changing it, or when the branch on the remote has commits
-nobody reviewed. Not this one puts the card back as open, and doppel does not
+session yourself, when the review gate is off or the review did not pass,
+when the reviewers kept changing it, or when the branch on the remote has
+commits nobody reviewed. Not this one puts the card back as open, and doppel does not
 start another fix of it on its own.
 
 A fix set to *on its own* is still bounded: one in flight per project, two

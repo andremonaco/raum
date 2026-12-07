@@ -27,7 +27,7 @@ use raum_core::doppel::duty::{Opened, fix};
 use raum_core::doppel::harness::{
     HARNESSES, HeadlessHarness, fix_harness, harness_for, worker_git_dirs,
 };
-use raum_core::doppel::publish::{Destination, GitDirSnapshot, git_dir_snapshot, strip_userinfo};
+use raum_core::doppel::publish::{Destination, strip_userinfo};
 use raum_core::doppel::{
     ActivityKind, Actor, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole,
     build_fix_prompt,
@@ -301,12 +301,11 @@ fn worker_session(worker: FixWorker, worktree: &Path, git_dirs: &[String]) -> Op
 }
 
 /// What the fix records about where it runs, read once it has its worktree:
-/// the git directories it may write, the git directory's fingerprint and
-/// where its commit goes. Empty for a fix raum does not publish.
+/// the git directories it may write and where its commit goes. Empty for a
+/// fix raum does not publish.
 #[derive(Default)]
 struct FixPlace {
     git_dirs: Vec<String>,
-    snapshot: Option<GitDirSnapshot>,
     destination: Option<Destination>,
 }
 
@@ -325,7 +324,6 @@ fn fix_place(path: &str, branch: &str) -> Option<FixPlace> {
         });
     Some(FixPlace {
         git_dirs: worker_git_dirs(Path::new(&common), Path::new(&own)),
-        snapshot: git_dir_snapshot(Path::new(&common)),
         destination,
     })
 }
@@ -347,12 +345,7 @@ pub(super) fn mark_fix_started(
     origin: FixOrigin,
     now_ms: u64,
 ) -> bool {
-    let (harness, started, destination, snapshot) = (
-        started.harness,
-        &started.started,
-        &started.destination,
-        &started.snapshot,
-    );
+    let (harness, started, destination) = (started.harness, &started.started, &started.destination);
     let Some(item) = ledger.item_mut(id) else {
         return false;
     };
@@ -369,7 +362,6 @@ pub(super) fn mark_fix_started(
     item.fix_worktree = Some(started.worktree_path.clone());
     item.fix_harness = Some(harness);
     item.fix_destination.clone_from(destination);
-    item.fix_git_snapshot.clone_from(snapshot);
     // What the publisher knows of the last attempt starts over.
     item.fix_session = Some(started.session_id.clone());
     item.fix_taken_over = false;
@@ -425,7 +417,6 @@ pub(super) struct StartedFix {
     pub started: DoppelFixStarted,
     pub harness: AgentKind,
     pub destination: Option<Destination>,
-    pub snapshot: Option<GitDirSnapshot>,
 }
 
 /// Reserve a card against duplicate launches and a project against
@@ -724,7 +715,6 @@ async fn start_fix<R: Runtime>(
             },
             harness: job.harness,
             destination: place.destination,
-            snapshot: place.snapshot,
         },
         activity,
         launch.unconfirmed.is_some(),
@@ -995,10 +985,6 @@ mod tests {
                 branch: "ada/doppel/x-0001-aa0001".into(),
                 base: "main".into(),
             }),
-            snapshot: Some(GitDirSnapshot {
-                config: "c".into(),
-                hooks: "h".into(),
-            }),
         };
         assert!(mark_fix_started(
             &mut l,
@@ -1020,7 +1006,6 @@ mod tests {
         // directory as it was.
         assert_eq!(i.fix_harness, Some(AgentKind::Codex));
         assert_eq!(i.fix_destination, started.destination);
-        assert_eq!(i.fix_git_snapshot, started.snapshot);
         assert!(!mark_fix_started(
             &mut l,
             "nosuch",

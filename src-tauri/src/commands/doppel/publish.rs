@@ -26,8 +26,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
 use raum_core::doppel::publish::{
-    self as rules, Destination, GitDirSnapshot, HeldReason, git_dir_snapshot, held_paths,
-    secret_shaped_paths, short_sha,
+    self as rules, Destination, HeldReason, held_paths, secret_shaped_paths, short_sha,
 };
 use raum_core::doppel::{DutyFilter, ItemStatus, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
@@ -126,7 +125,6 @@ struct Subject {
     live: bool,
     pushed: Option<String>,
     review_rounds: u32,
-    snapshot: Option<GitDirSnapshot>,
     outside_input: bool,
     why: String,
     evidence: Vec<String>,
@@ -150,7 +148,6 @@ impl Subject {
                     live: item.status.is_live(),
                     pushed: item.fix_pushed.clone(),
                     review_rounds: item.fix_review_rounds,
-                    snapshot: item.fix_git_snapshot.clone(),
                     // Its own text, or an investigation that read web
                     // pages, which its fix brief carries (plan 70 A7).
                     outside_input: item.outside_input || item.research_is_outside(),
@@ -331,10 +328,6 @@ pub(crate) async fn publish(
     // 2. Taken over: from the delivery records, never the prompt's text.
     if subject.taken_over {
         return hand_over(svc, slug, &subject, rules::TAKEN_OVER);
-    }
-    // 3. The repository's git settings or hooks changed while it ran.
-    if settings_changed(subject.snapshot.as_ref(), &common) {
-        return settings_hand_over(svc, slug, &subject, &dest);
     }
     let Some(base) = base else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
@@ -741,14 +734,6 @@ pub(crate) async fn answer(
             short_sha(&sha)
         ));
     }
-    if settings_changed(subject.snapshot.as_ref(), &common) {
-        settings_hand_over(svc, slug, &subject, &dest);
-        settle(
-            DutyState::Dropped,
-            "Not pushed: the repository's git settings or hooks changed.",
-        );
-        return Ok("Not pushed: the repository's git settings or hooks changed.".to_string());
-    }
     let Some(merge_base) =
         base_commit(&common, &dest.base).and_then(|base| merge_base(&common, &sha, &base))
     else {
@@ -783,20 +768,6 @@ fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -
     PublishOutcome::HandedOver(reason.to_string())
 }
 
-/// The repository's git settings or hooks changed while the fix ran.
-fn settings_hand_over(
-    svc: &DoppelService,
-    slug: &str,
-    subject: &Subject,
-    dest: &Destination,
-) -> PublishOutcome {
-    let text = rules::git_settings_changed(&dest.branch);
-    if first_hand_over(svc, slug, subject) {
-        svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
-    }
-    PublishOutcome::HandedOver(text)
-}
-
 /// Mark it handed over; whether it was not already.
 fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
@@ -806,15 +777,6 @@ fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
         first
     });
     first
-}
-
-/// The git `config` or hooks of the repository differ from when the fix
-/// started (a fix without a snapshot counts as changed).
-fn settings_changed(then: Option<&GitDirSnapshot>, common: &str) -> bool {
-    match (then, git_dir_snapshot(Path::new(common))) {
-        (Some(then), Some(now)) => *then != now,
-        _ => true,
-    }
 }
 
 /// Why a review that did not pass leaves the fix to the developer.
