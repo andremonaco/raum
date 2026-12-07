@@ -44,8 +44,8 @@ pub use checks::{
     open_check_question, status_check, wanted_checks,
 };
 pub use overview::{
-    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, gap_question, later_note,
-    listed, overview_due, overview_text, prepare_overview, understanding_view,
+    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, later_note, listed,
+    overview_due, overview_text, prepare_overview, understanding_view,
 };
 pub use state::{
     NowLine, OperateSight, Sight, SightInput, SightStatus, StageSight, no_log_reader,
@@ -65,10 +65,6 @@ pub const CHAT_ONLY_KEPT_MS: u64 = 120 * DAY_MS;
 pub const FRESHNESS_EVERY_MS: u64 = DAY_MS;
 /// Later check questions come at most this often.
 pub const UPDATE_QUESTION_GAP_MS: u64 = 7 * DAY_MS;
-/// At most one question about a gap in this time.
-pub const GAP_QUESTION_GAP_MS: u64 = 30 * DAY_MS;
-/// The same gap is not asked about again within this time.
-pub const SAME_GAP_QUESTION_MS: u64 = 90 * DAY_MS;
 /// After this many failed studies in a row, an overview from the files
 /// alone is shown.
 pub const FAILED_STUDIES_BEFORE_FALLBACK: u8 = 3;
@@ -746,9 +742,6 @@ pub struct Understanding {
     pub last_question_ms: u64,
     /// Scope values to look up once the owner allowed it.
     pub lookups: Vec<Lookup>,
-    /// `stage.slot` → when a gap question asked about it.
-    pub gap_asked: BTreeMap<String, u64>,
-    pub last_gap_question_ms: u64,
     /// Stages the daily check wants studied again
     /// ([`study::Freshen::restudy`]); cleared by the study that does.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]

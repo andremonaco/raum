@@ -10,15 +10,15 @@ use serde::Serialize;
 
 use super::state::{NowLine, OperateSight, SightInput, StageSight, stage_sights};
 use super::{
-    CheckQuestion, Cite, Entry, FAILED_STUDIES_BEFORE_FALLBACK, GAP_QUESTION_GAP_MS, LifeStage,
-    PartRef, SAME_GAP_QUESTION_MS, Understanding, open_check_question, parse_slot,
+    CheckQuestion, Cite, Entry, FAILED_STUDIES_BEFORE_FALLBACK, LifeStage, PartRef, Understanding,
+    open_check_question, parse_slot,
 };
 use crate::doppel::duty::operate::operate_sight;
 use crate::doppel::hydrate::HydrationRead;
 use crate::doppel::knowledge::{ProbeStatus, is_model_topic};
 use crate::doppel::model::Ledger;
 use crate::doppel::origin::Origin;
-use crate::doppel::situation::{DAY_MS, day_label};
+use crate::doppel::situation::day_label;
 use crate::doppel::sources::SourceView;
 use crate::session_ref::kind_label;
 
@@ -31,8 +31,7 @@ pub const GAPS_IN_OVERVIEW: usize = 4;
 /// Why a files-only overview could not read more, when nobody said.
 pub const READING_FAILED: &str = "my reading kept failing";
 
-/// The stages a later study speaks up about when they change, and the only
-/// ones a gap question asks about.
+/// The stages a later study speaks up about when they change.
 pub const NOTED_STAGES: [LifeStage; 3] =
     [LifeStage::Deploy, LifeStage::Observe, LifeStage::Release];
 
@@ -292,39 +291,6 @@ pub fn later_note(ledger: &mut Ledger) -> Option<String> {
         u.overview.announced.insert(stage.key().to_string(), line);
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-/// The one gap question due now, if any (plan 25 §3.13), recorded as
-/// asked: a day after the overview at the soonest, so the owner is not
-/// asked two things the same day; at most one per [`GAP_QUESTION_GAP_MS`];
-/// never the same gap within [`SAME_GAP_QUESTION_MS`]; only about where
-/// it runs, how it is watched or its releases; only for a project something
-/// runs for or people rely on. Answered by a reply; it has no buttons.
-pub fn gap_question(ledger: &mut Ledger, project: &str, now: u64) -> Option<String> {
-    let u = &ledger.understanding;
-    if !u.ready()
-        || now.saturating_sub(u.overview.shown_ms) < DAY_MS
-        || (u.last_gap_question_ms > 0
-            && now.saturating_sub(u.last_gap_question_ms) < GAP_QUESTION_GAP_MS)
-    {
-        return None;
-    }
-    if !ledger.situation.operated(now) && !ledger.situation.release_supported() {
-        return None;
-    }
-    let gap = u.gaps().into_iter().find(|g| {
-        NOTED_STAGES.contains(&g.stage)
-            && u.gap_asked
-                .get(&g.key)
-                .is_none_or(|at| now.saturating_sub(*at) >= SAME_GAP_QUESTION_MS)
-    })?;
-    let u = &mut ledger.understanding;
-    u.gap_asked.insert(gap.key, now);
-    u.last_gap_question_ms = now;
-    Some(format!(
-        "I still do not know {} for {project}. If you tell me, I will note it.",
-        gap.missing
-    ))
 }
 
 // ── The settings view (plan 25 §3.15) ───────────────────────────────────

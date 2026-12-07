@@ -1,7 +1,6 @@
 use super::*;
 use crate::agent::AgentKind;
 use crate::doppel::model::FactState;
-use crate::doppel::situation::{Commitment, CommitmentKind, RELEASE_ID, Support};
 use crate::doppel::sources::SourceStatus;
 use crate::doppel::understanding::testkit::{DAY, NOW, file, note, part, shop, sources};
 use crate::doppel::{WATCH_AUDIT, WATCH_CI, WATCH_ISSUES};
@@ -313,74 +312,6 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
              staging; `fly deploy` from the `deploy.yml` workflow.\n\
              Releases changed: release-please tags `v*` from main."
         )
-    );
-}
-
-#[test]
-fn gap_question_only_for_operated_or_relied_on_projects_once_a_month() {
-    let mut l = shop();
-    // Before the overview: never.
-    assert_eq!(gap_question(&mut l, "shop", NOW), None);
-    overview(&mut l, &sources(), false);
-    let asks = "I still do not know how it is watched for shop. If you tell me, I will note it.";
-    // Not on the day of the overview, and not for a project nobody relies on.
-    assert_eq!(gap_question(&mut l, "shop", NOW + 2 * DAY), None);
-    // Something runs for others: a deployment seen lately.
-    l.situation.commitments.push(Commitment {
-        id: "service:production".into(),
-        kind: CommitmentKind::Service,
-        subject: "production".into(),
-        at_ms: NOW,
-        ..Commitment::default()
-    });
-    assert_eq!(
-        gap_question(&mut l, "shop", NOW + DAY / 2),
-        None,
-        "same day"
-    );
-    assert_eq!(
-        gap_question(&mut l, "shop", NOW + 2 * DAY).as_deref(),
-        Some(asks)
-    );
-    // At most one a month, and never the same gap within three.
-    assert_eq!(gap_question(&mut l, "shop", NOW + 10 * DAY), None);
-    assert_eq!(gap_question(&mut l, "shop", NOW + 40 * DAY), None);
-    // Only gaps of where it runs, how it is watched and releases: the
-    // missing secrets are never asked about.
-    l.situation.commitments[0].support = Support::Confirmed { at_ms: NOW };
-    assert_eq!(
-        gap_question(&mut l, "shop", NOW + 93 * DAY).as_deref(),
-        Some(asks)
-    );
-    assert_eq!(
-        l.understanding.gap_asked.keys().collect::<Vec<_>>(),
-        vec!["observe"]
-    );
-
-    // The owner said nobody uses it: no question; a release people rely on
-    // is reason enough.
-    let mut l = shop();
-    overview(&mut l, &sources(), false);
-    l.situation.commitments.push(Commitment {
-        id: "service:production".into(),
-        kind: CommitmentKind::Service,
-        subject: "production".into(),
-        at_ms: NOW,
-        support: Support::Declined { at_ms: NOW },
-        ..Commitment::default()
-    });
-    assert_eq!(gap_question(&mut l, "shop", NOW + 2 * DAY), None);
-    l.situation.commitments.push(Commitment {
-        id: RELEASE_ID.into(),
-        kind: CommitmentKind::Release,
-        subject: "v1.2.0".into(),
-        at_ms: NOW,
-        support: Support::Confirmed { at_ms: NOW },
-        ..Commitment::default()
-    });
-    assert_eq!(
-        gap_question(&mut l, "shop", NOW + 2 * DAY).as_deref(),
-        Some(asks)
     );
 }
 

@@ -13,8 +13,8 @@ use raum_core::doppel::duty::operate::operate_sight;
 use raum_core::doppel::sources::{SourceState, SourceView, source_views};
 use raum_core::doppel::understanding::{
     CheckAnswer, OverviewContext, PartRef, SightInput, StageSight, UnderstandingView,
-    answer_checks, finish_lookup, gap_question, later_note, leave_out, lookups_due,
-    open_check_question, overview_due, prepare_overview, stage_sights, understanding_view,
+    answer_checks, finish_lookup, later_note, leave_out, lookups_due, open_check_question,
+    overview_due, prepare_overview, stage_sights, understanding_view,
 };
 use raum_core::doppel::{
     ActivityKind, Ledger, ProbeStatus, ThreadMessage, ThreadRole, validate_probe,
@@ -201,14 +201,13 @@ pub(super) fn after_study(
 
 /// On a scheduled beat: an overview still owed (a study that finished or
 /// kept failing before the overview existed), then, once the project is
-/// ready, newly wanted checks and at most one gap question.
+/// ready, newly wanted checks.
 pub(super) fn on_beat(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, project: &str) {
     post_overview(svc, slug, cfg, project, false, None);
     if !svc.ledger(slug).understanding.ready() {
         return;
     }
     open_question(svc, slug, cfg.observe);
-    say(svc, slug, |ledger, now| gap_question(ledger, project, now));
 }
 
 /// The project's settings view (plan 25 §3.15): read-only.

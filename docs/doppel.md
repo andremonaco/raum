@@ -843,13 +843,9 @@ its own in the project beyond what is due (see
 **Later.** When a later study changes what it knows about where the project
 runs, how it is watched or its releases, doppel says so in one message
 ("How it is watched changed: Sentry `shop-web`: …"). The other areas change
-quietly; the settings view shows them. After the overview doppel may ask
-about one thing it could not find, as a plain message with no buttons ("I
-still do not know how it is watched for shop. If you tell me, I will note
-it."): only about where it runs, how it is watched or its releases, only
-for a project something runs for or people rely on, a day after the
-overview at the soonest, at most once a month, and never about the same
-thing within three months.
+quietly; the settings view shows them. What it could not find the overview
+says once and the settings view keeps showing; doppel does not ask about it
+again.
 
 **Answering and correcting it.** Answer a gap, or say a note is wrong, in
 any message to the project, a reply or not (see
@@ -2043,8 +2039,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
-  `overview.rs` (the overview, later notes, gap questions and the settings
-  view).
+  `overview.rs` (the overview, later notes and the settings view).
   The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
   `crates/raum-core/src/config.rs`.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
