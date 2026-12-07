@@ -3053,6 +3053,108 @@ mod tests {
             .collect()
     }
 
+    /// The lines of a seed and of the live output after it (up to its last
+    /// line break), as the terminal shows them: the seed without its escape
+    /// sequences (the reset in front, the resets a chunked capture puts at
+    /// its seams, the modes and cursor behind), then the output, without
+    /// CRs, from the first `tick` line on. tmux's cut can fall inside a
+    /// line, its start on the seed's last row and its rest opening the
+    /// output, and a chunk of output can end inside one too, so neither side
+    /// can be read on its own.
+    fn lines_across_the_seed(seed: &[u8], after: &[u8]) -> Vec<String> {
+        let mut text = Vec::with_capacity(seed.len() + after.len());
+        let mut bytes = seed.iter().copied();
+        while let Some(b) = bytes.next() {
+            if b != 0x1b {
+                text.push(b);
+                continue;
+            }
+            match bytes.next() {
+                // A CSI runs to its final byte.
+                Some(b'[') => {
+                    bytes.find(|b| (0x40..=0x7e).contains(b));
+                }
+                // An OSC (a capture closes its hyperlink: `ESC ] 8 ; ; ST`)
+                // runs to BEL or ST.
+                Some(b']') => {
+                    let mut escaped = false;
+                    bytes.find(|&b| {
+                        let end = b == 0x07 || (escaped && b == b'\\');
+                        escaped = b == 0x1b;
+                        end
+                    });
+                }
+                // Any other escape is one byte.
+                _ => {}
+            }
+        }
+        let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        text.extend_from_slice(&after[..whole]);
+        String::from_utf8_lossy(&text)
+            .split_terminator('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .skip_while(|line| !line.starts_with("tick"))
+            .collect()
+    }
+
+    /// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte, from the
+    /// first one's N: an exact cut reads so, and a line lost or sent twice,
+    /// or a split line's start sent again, does not. The error names the
+    /// first line out of place.
+    fn consecutive(lines: &[String]) -> Result<(), String> {
+        let first: u64 = lines
+            .first()
+            .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+            .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+        for (n, line) in (first..).zip(lines) {
+            let want = format!("tick{n}");
+            if *line != want {
+                return Err(format!("{line:?} where {want:?} belongs"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The seam check on a seed built as `seed_blocking` builds one: taken
+    /// in two phases (a chunk seam's resets inside it, the modes and cursor
+    /// behind it), cut inside the word of its last line. With the output
+    /// that completes the line it reads as the lines it holds; with a line
+    /// lost, a split line's start sent again, or a line sent twice, not.
+    #[test]
+    fn reading_across_a_seed_joins_a_split_line_and_catches_an_inexact_cut() {
+        let modes = raum_tmux::manager::PaneModes {
+            cursor_x: 1,
+            cursor_y: 1,
+            width: 20,
+            height: 2,
+            ..raum_tmux::manager::PaneModes::default()
+        };
+        let head = seed::crlf_rows(b"tick6\x1b[0m\x1b]8;;\x1b\\\ntick7\n");
+        let built = seed::build_seed_after(&modes, &head, b"tick8\nt\n");
+        let read = |after: &[u8]| consecutive(&lines_across_the_seed(&built, after));
+        assert_eq!(read(b"ick9\r\ntick10\r\ntick1"), Ok(()));
+        assert!(read(b"ick10\r\ntick11\r\n").is_err(), "a line lost");
+        assert!(
+            read(b"tick9\r\ntick10\r\n").is_err(),
+            "a split line's start again"
+        );
+        assert!(
+            read(b"ick9\r\ntick9\r\ntick10\r\n").is_err(),
+            "a line twice"
+        );
+    }
+
+    /// The live output among what reached the library, as one stream.
+    fn output_bytes(seen: &[fed::Fed]) -> Vec<u8> {
+        seen.iter()
+            .filter_map(|f| match f {
+                fed::Fed::Bytes(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
     /// The seed as Rust runs it (`seed_blocking`: lookup, settle, pause,
     /// the `%pause` fence, mark, capture + continue, finish) against a real
     /// tmux and its control bridge, the bridge's chunks delivered through
@@ -3147,20 +3249,17 @@ mod tests {
                     .count(),
                 1
             );
-            let captured_last = *ticks(seed_bytes).last().expect("the seed holds ticks");
-            let after: Vec<u64> = seen[begin + 3..]
-                .iter()
-                .flat_map(|f| match f {
-                    fed::Fed::Bytes(b) => ticks(b),
-                    _ => Vec::new(),
-                })
-                .collect();
-            assert_eq!(
-                after[0],
-                captured_last + 1,
-                "round {round}: live output resumes right after the seed"
+            let seeded = ticks(seed_bytes).len();
+            assert!(seeded > 0, "the seed holds ticks");
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
+            assert!(
+                across.is_ok(),
+                "round {round}: live output resumes exactly where the seed ends \
+                 (the seed holds {seeded} ticks): {across:?}"
             );
-            assert!(after.windows(2).all(|w| w[1] == w[0] + 1), "{after:?}");
         }
         drop(bridge);
         forget_session(id);
@@ -3270,23 +3369,16 @@ mod tests {
             let window = ticks(seed_bytes);
             assert!(window.len() >= 20_000, "round {round}: {}", window.len());
             assert!(rows >= 20_000, "round {round}: {rows}");
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
             assert!(
-                window.windows(2).all(|w| w[1] == w[0] + 1),
-                "round {round}: every row once"
+                across.is_ok(),
+                "round {round}: every row once, and live output resuming exactly where \
+                 the seed ends (the seed holds {} ticks): {across:?}",
+                window.len()
             );
-            let after: Vec<u64> = seen[begin + 3..]
-                .iter()
-                .flat_map(|f| match f {
-                    fed::Fed::Bytes(b) => ticks(b),
-                    _ => Vec::new(),
-                })
-                .collect();
-            assert_eq!(
-                after[0],
-                window[window.len() - 1] + 1,
-                "round {round}: resumes after the seed"
-            );
-            assert!(after.windows(2).all(|w| w[1] == w[0] + 1));
         }
         assert!(
             flowed,

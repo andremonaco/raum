@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use raum_tmux::manager::PaneSeed;
 use raum_tmux::{TmuxManager, attach_via_control};
 
 fn tmux_available() -> bool {
@@ -291,6 +292,43 @@ fn ticks(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// The lines of a two-phase seed's older rows (`head`), its rest and the
+/// stream after its cut (`after`, up to its last line break), joined as the
+/// terminal joins them, without CRs and without the resets a chunked
+/// capture puts at its seams. The cut can fall inside a line: its start on
+/// the seed's last row, its rest opening the stream (see
+/// `lines_across_the_cut` in `native_seed.rs`).
+fn lines_across_the_cut(head: &[u8], seed: &PaneSeed, after: &[u8]) -> Vec<String> {
+    assert_eq!(
+        seed.modes.cursor_y + 1,
+        seed.modes.height,
+        "the output scrolls: the cursor is on the capture's last row"
+    );
+    let rows = seed.content.strip_suffix(b"\n").unwrap_or(&seed.content);
+    let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&[head, rows, &after[..whole]].concat())
+        .replace("\x1b[0m\x1b]8;;\x1b\\", "")
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+/// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte: every row
+/// once, in order. The error names the first line out of place.
+fn consecutive(lines: &[String]) -> Result<(), String> {
+    let first: u64 = lines
+        .first()
+        .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+        .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+    for (n, line) in (first..).zip(lines) {
+        let want = format!("tick{n}");
+        if *line != want {
+            return Err(format!("{line:?} where {want:?} belongs"));
+        }
+    }
+    Ok(())
+}
+
 /// A deep seed in two phases while output never stops, against a live
 /// control bridge: the older rows before the cut (`capture_seed_head`, no
 /// pause), the rest under it (`capture_seed_after`, paused, with the
@@ -352,21 +390,18 @@ fn a_deep_two_phase_seed_cuts_exactly_while_output_never_stops() {
         let cut_time = started.elapsed();
         let rows = ticks(&[&head.content[..], &seed.content].concat());
         assert!(rows.len() >= 25_000, "round {round}: {}", rows.len());
-        assert!(
-            rows.windows(2).all(|w| w[1] == w[0] + 1),
-            "round {round}: every row once, in order"
-        );
-        let captured_last = *rows.last().expect("rows");
         wait_until("output after the cut", Duration::from_secs(5), || {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
-        let after = ticks(&received.lock().expect("buf")[mark..]);
-        assert_eq!(
-            after[0],
-            captured_last + 1,
-            "round {round}: the stream resumes right after the capture"
+        let after = received.lock().expect("buf")[mark..].to_vec();
+        let across = consecutive(&lines_across_the_cut(&head.content, &seed, &after));
+        assert!(
+            across.is_ok(),
+            "round {round}: every row once, in order, and the stream resuming exactly \
+             where the capture ends: {across:?} (it ends {:?}, the stream starts {:?})",
+            String::from_utf8_lossy(&seed.content[seed.content.len().saturating_sub(32)..]),
+            String::from_utf8_lossy(&after[..after.len().min(32)])
         );
-        assert!(after.windows(2).all(|w| w[1] == w[0] + 1), "{after:?}");
         eprintln!(
             "two-phase seed, round {round}: {} rows; head {} ms (no pause), \
              cut {} ms (paused)",
