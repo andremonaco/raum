@@ -5,6 +5,7 @@ use crate::doppel::hydrate::{
     HydrationScope, HydrationState, ProjectState, StudyInput, build_study_prompt, directed_due,
 };
 use crate::doppel::knowledge::KnownFact;
+use crate::doppel::prompts::block;
 use crate::doppel::understanding::{Entry, SlotState, SlotTries};
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
@@ -780,12 +781,12 @@ fn study_job_text_is_exact() {
         p.prompt.contains(
             "# What is still unclear\n\
 - `deploy.targets`: where it runs: platform and the names of its apps, services or clusters (not found yet)\n\
-- `observe.monitoring`: monitoring or error tracking it reports to (not found yet)\n\
-The files below were picked for these slots. Answer only for them.\n"
+- `observe.monitoring`: monitoring or error tracking it reports to (not found yet)\n"
         ),
         "{}",
         p.prompt
     );
+    assert!(p.prompt.contains(block!(STUDY, "unclear")), "{}", p.prompt);
     let providers: Vec<&str> = super::super::PROVIDERS
         .iter()
         .filter(|p| pass.gaps.iter().any(|g| p.fits(g.slot)))

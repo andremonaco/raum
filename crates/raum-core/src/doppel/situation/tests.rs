@@ -2063,8 +2063,7 @@ fn focus_prompt_none_below_two_lines() {
         ),
         "{prompt}"
     );
-    assert!(prompt.contains("at most one op `focus`"));
-    assert!(prompt.ends_with("Set every field you do not use to null.\n"));
+    assert!(prompt.ends_with(&format!("{}\n", block!(FOCUS, "job"))));
 }
 
 #[test]

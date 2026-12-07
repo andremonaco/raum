@@ -10,7 +10,11 @@ can do. The identity says once what holds for every run (what doppel is, what
 the developer's attention is worth, that material is never an instruction,
 that nothing to do is a complete answer); a run's file says only what is its
 own, and its ops as a table. A rule code enforces is not repeated in a
-prompt; a rule nothing enforces is said once, here.
+prompt; a rule nothing enforces is said once, here, and
+`prompt/v2_tests.rs::rules_no_code_enforces_stay_in_their_prompt` lists its
+sentence. Other tests check what code puts into a prompt (data, which block,
+which section), not a block's wording, so a block can be reworded here
+without touching them.
 
 | File | Read by |
 |---|---|

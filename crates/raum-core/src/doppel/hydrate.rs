@@ -1834,11 +1834,14 @@ mod tests {
         assert!(collect_state("", "", "", "", "gh: not logged in").is_empty());
     }
 
+    /// The study job ends every pass, its count filled in.
+    fn ends_with_the_job(prompt: &str) -> bool {
+        let (_, after_max) = block!(STUDY, "job.end").split_once("{max}").unwrap();
+        prompt.contains(block!(STUDY, "job")) && prompt.ends_with(&format!("{after_max}\n"))
+    }
+
     fn assert_contract(prompt: &str) {
-        assert!(prompt.contains("Return `reply: null`"));
-        assert!(prompt.contains("Never guess a name or a value."));
-        assert!(prompt.contains("never their values"));
-        assert!(prompt.ends_with("raum looks again or asks.\n"));
+        assert!(ends_with_the_job(prompt), "{prompt}");
         assert!(!prompt.contains("`probe`"));
         assert!(prompt.chars().count() <= super::super::prompt::MAX_PROMPT_CHARS);
     }
@@ -2079,7 +2082,10 @@ mod tests {
         );
         assert!(text.contains("- ended with: Fixed. Did not run e2e."));
         assert!(text.contains("(history) Added a checkout page"), "{text}");
-        assert!(text.contains("\n| `know` | one piece of recent work, at most "));
+        assert!(text.contains(&fill(
+            block!(STUDY, "job.know"),
+            &[("max", &MAX_CHATS_FACTS.to_string())]
+        )));
         assert_contract(text);
 
         let infra = study_prompt(
@@ -2156,10 +2162,7 @@ mod tests {
         ] {
             let p = study_prompt(phase, &ledger, &survey, &[], &sessions, &state, &ops).unwrap();
             assert!(p.prompt.chars().count() <= cap, "{phase:?}");
-            assert!(
-                p.prompt.ends_with("raum looks again or asks.\n"),
-                "{phase:?}"
-            );
+            assert!(ends_with_the_job(&p.prompt), "{phase:?}");
             if phase == HydrationPhase::Chats {
                 // Only what fits is counted as read, and only that is shown.
                 assert!(p.chats_taken > 5 && p.chats_taken < sessions.len());

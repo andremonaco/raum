@@ -2288,9 +2288,23 @@ sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
             }],
             ..Ledger::default()
         };
-        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        let c = ctx(&ledger, &[], &[]);
+        let p = build_prompt(&c);
         // Whether a card interrupts is raum's; the look is told the limits.
-        assert!(p.contains("At most 5 cards may be live; there are 1. Add at most 2,"));
+        let repo_evidence = if c.can_read_repo {
+            block!(LOOK, "cards.repo")
+        } else {
+            ""
+        };
+        let cards = fill(
+            block!(LOOK, "cards"),
+            &[
+                ("repo_evidence", repo_evidence),
+                ("max_open", "5"),
+                ("live", "1"),
+            ],
+        );
+        assert!(p.contains(&cards), "{p}");
         assert!(!p.contains("interrupting the developer"));
         assert!(!p.contains("Whether it interrupts them"));
     }
@@ -3028,7 +3042,8 @@ unnecessary, stop and say so instead of forcing it."
         assert!(rest.contains("- s2 [claude] finished its last turn in /repo"));
         assert!(rest.contains("task: add the invoice export"));
         assert!(rest.contains("- s3 [claude] errored in /repo"));
-        assert!(p.contains("a session under \"Sessions working now\" is already doing"));
+        // The job names the section a claim needs, as the prompt heads it.
+        assert!(block!(LOOK, "ops").contains("\"Sessions working now\""));
 
         // Nobody working, nobody at rest: neither section.
         let p = build_prompt(&ctx(&ledger, &[], &[]));
@@ -3106,12 +3121,10 @@ unnecessary, stop and say so instead of forcing it."
         let stands = p.find("\n# Where this project stands\n").unwrap();
         let rest = p.find("\n# Git\n").unwrap();
         assert!(project < run && run < stands && stands < rest, "{p}");
+        assert!(p.contains(&render_this_run(&selection)), "{p}");
         assert!(
             p.contains(
-                "# This run\nThis run: help someone who is waiting, because pull request #41, \
-                 opened on 2 Dec, waits for the developer's review.\nSomeone is waiting on the \
-                 developer or the project. Judge what would unblock them.\nThe rest of this \
-                 message still gets its usual look.\n"
+                "because pull request #41, opened on 2 Dec, waits for the developer's review."
             ),
             "{p}"
         );
@@ -3128,19 +3141,14 @@ unnecessary, stop and say so instead of forcing it."
     fn guess_basis_forbids_fix() {
         let selection = picked(crate::doppel::Rung::Focus, true);
         let block = render_this_run(&selection);
-        assert!(
-            block.contains("take one step toward what the developer is working toward"),
-            "{block}"
-        );
-        assert!(
-            block.contains(
-                "This focus is a guess from what the developer typed, not something they told \
-                 you. Propose at most one cheap, read-only next step, and do not ask for a fix."
-            ),
-            "{block}"
-        );
+        assert!(block.contains(block!(LOOK, "what.focus")), "{block}");
+        assert!(block.contains(block!(LOOK, "basis.focus.guess")), "{block}");
         let owner = render_this_run(&picked(crate::doppel::Rung::Focus, false));
-        assert!(!owner.contains("do not ask for a fix"), "{owner}");
+        assert!(owner.contains(block!(LOOK, "basis.focus")), "{owner}");
+        assert!(
+            !owner.contains(block!(LOOK, "basis.focus.guess")),
+            "{owner}"
+        );
     }
 
     #[test]
@@ -3386,8 +3394,7 @@ unnecessary, stop and say so instead of forcing it."
                 "What they acted on most recently:\n- [sessions] Add a webhook timeout\n"
             )
         );
-        // What it means is the identity's.
-        assert!(IDENTITY.contains("What they acted on tells you what to bring more of."));
+        // What it means is the identity's, not the section's.
         assert!(!record.contains("higher bar") && !record.contains("kind of thing they value"));
     }
 }

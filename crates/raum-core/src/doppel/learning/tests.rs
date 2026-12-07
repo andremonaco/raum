@@ -1,5 +1,6 @@
 use super::*;
 use crate::doppel::ItemKind;
+use crate::doppel::prompts::block;
 
 #[test]
 fn a_click_on_a_card_carries_its_title_and_category() {
@@ -746,8 +747,11 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
     assert!(p.contains("# Standing instructions they gave you\n- Answer in German\n"));
     assert!(!p.contains("Dependabot"), "{p}");
     // An answer corrects a lesson in the same run.
-    assert!(crate::doppel::REFLECT_SYSTEM_PROMPT.contains("their answer outranks every count"));
-    assert!(p.ends_with("never restate one as a lesson.\n"), "{p}");
+    assert!(crate::doppel::REFLECT_SYSTEM_PROMPT.ends_with(block!(REFLECT, "system")));
+    assert!(
+        p.ends_with(&format!("{}\n", block!(REFLECT, "rules"))),
+        "{p}"
+    );
 }
 
 #[test]

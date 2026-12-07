@@ -552,23 +552,19 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
         "# Recorded for this message\n- Added a card: Fix the flaky parser test\n- Keep this as \
          an instruction for raum? \"stop flagging dependabot\" (waiting for their click)\n"
     ));
-    assert!(p.contains("Answer the developer's message #42 in `reply`"));
+    assert!(p.contains("message #42"));
     assert!(p.contains("It is for raum."));
-    assert!(p.contains(
-        "Say that something was changed, recorded or started only if it is listed under \
-         \"Recorded for this message\"."
-    ));
-    assert!(p.contains("`ops` may hold:\n"));
-    assert!(p.contains("\n| `know` | "));
-    assert!(p.contains("\n| `probe` | one read-only command"));
-    assert!(p.contains("reads log lines or prints secrets"));
+    // The job names the section of what was recorded, as the prompt heads it.
+    assert!(block!(CHAT_REPLY, "job").contains("\"Recorded for this message\""));
+    assert!(p.contains(block!(CHAT_REPLY, "ops.know")));
+    assert!(p.contains(block!(CHAT_REPLY, "ops.probe")));
     for gone in ["`add`", "`rule`", "`escalate`", "`resolve`", "`ask`"] {
         assert!(!p.contains(gone), "{gone}");
     }
-    assert!(p.contains(
-        "Without asking, in this project you currently may: nothing. Everything else that acts \
-         waits for the developer's click."
-    ));
+    assert!(p.contains(&fill(
+        block!(CHAT_REPLY, "on_its_own"),
+        &[("allowed", "nothing")]
+    )));
     // The project, as a look sees it: the ledger is there.
     assert!(p.starts_with("# Project\nraum — /repo\n"));
     assert!(p.contains("# Ledger (what nobody is handling)\n- [ab12cd] Fix the flaky parser"));
@@ -581,7 +577,7 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("# The message you answer now (#42, for all their projects)\n"));
     // The system prompt opens with the shared sentence and forbids acting.
     assert!(chat_system_prompt().starts_with(CHAT_OPENING));
-    assert!(chat_system_prompt().contains("you cannot change, start or record anything"));
+    assert!(chat_system_prompt().ends_with(block!(CHAT_REPLY, "system")));
 }
 
 #[test]
@@ -777,8 +773,7 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("# Where this project stands\n"));
     assert!(p.contains("# The message you answer now (#42)"));
     assert!(p.contains("# Your job\n"));
-    assert!(p.contains("Set every field you do not use to null."));
-    assert!(p.trim_end().ends_with("this project uses. |"));
+    assert!(p.trim_end().ends_with(block!(CHAT_REPLY, "ops.probe")));
 }
 
 /// An entry of the project model, as a study or the owner left it.

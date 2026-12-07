@@ -398,13 +398,11 @@ fn cold_start_prompts_say_this_run() {
     }
 
     let pa = look_prompt(&a, Some(&top(&a)));
+    assert!(top(&a).guess);
     assert!(
         pa.contains(
-            "This run: take one step toward what the developer is working toward, because it is \
-             a guess from what the developer typed on 3 Dec that they are working toward \
-             “Get the installer working for testers”.\nThis focus is a guess from what the \
-             developer typed, not something they told you. Propose at most one cheap, read-only \
-             next step, and do not ask for a fix.\n"
+            "because it is a guess from what the developer typed on 3 Dec that they are working \
+             toward “Get the installer working for testers”.\n"
         ),
         "{pa}"
     );
@@ -419,8 +417,7 @@ fn cold_start_prompts_say_this_run() {
     let pb = look_prompt(&b, Some(&top(&b)));
     assert!(
         pb.contains(
-            "This run: help someone who is waiting, because pull request #41, opened on 2 Dec, \
-             waits for the developer's review.\n"
+            "because pull request #41, opened on 2 Dec, waits for the developer's review.\n"
         ),
         "{pb}"
     );

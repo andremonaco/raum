@@ -64,7 +64,9 @@ Each names the code that enforces it. Never loosen one without a test.
   click (`HeldReason::AgentInstructions`).
 - What doppel is told is in `prompts/`, starting with `identity.md`. A
   prompt may state a rule less often than before; code may never enforce
-  it less. A rule nothing in code enforces keeps its sentence.
+  it less. A rule nothing in code enforces keeps its sentence, and
+  `prompt/v2_tests.rs::rules_no_code_enforces_stay_in_their_prompt` lists
+  it.
 - doppel data outlives a project's removal: never call
   `DoppelStore::forget` there.
 - Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.
