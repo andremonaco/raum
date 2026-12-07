@@ -130,8 +130,9 @@ impl HeadlessHarness for ClaudeCode {
         if run.reads_project() {
             let mut denies = secret_read_denies();
             if run.research() && !online {
-                // Research without the web (plan 70 A7): the web tools are
-                // not offered and refused besides.
+                // Research without the web (the project switched
+                // `research_web` off, plan 70 A7): the web tools are not
+                // offered and refused besides.
                 denies.push_str(",WebSearch,WebFetch");
             }
             args.extend(["--disallowedTools".to_string(), denies]);

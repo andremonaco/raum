@@ -1,8 +1,9 @@
 //! What a chat message changed, recorded by code (`message_effects`).
 //!
 //! Each change the developer's message asked for (an instruction, dropping
-//! one, a card, asking again before doppel acts on its own, an aim, a
-//! promise, …) becomes a [`MessageEffect`], applied, waiting for their
+//! one, a card, asking again before doppel acts on its own, leaving the web
+//! out of what it starts on its own, an aim, a promise, …) becomes a
+//! [`MessageEffect`], applied, waiting for their
 //! click, or refused with the reason. The receipt doppel posts is written
 //! from these, never from a model's reply, and is committed in the same
 //! transaction as the change itself
@@ -38,8 +39,8 @@ pub use apply::{
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
     NO_DATE, NOT_OWN_WORDS, ONE_PROJECT, OWN_WORDS_MAX, OWN_WORDS_MIN, TASK_TITLE_CHARS,
-    TASKS_NEED_A_PROJECT, effects_from_ingest, looks_pasted, needs_confirmation, not_in_message,
-    own_words, parse_due, said_in,
+    TASKS_NEED_A_PROJECT, WEB_MODE, effects_from_ingest, looks_pasted, needs_confirmation,
+    not_in_message, own_words, parse_due, said_in,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 
@@ -127,6 +128,10 @@ pub enum Effect {
         capability: Capability,
         scope: MessageScope,
     },
+    /// They want research doppel starts on its own to leave the web alone
+    /// (`[doppel] research_web = false`). A take-back: nothing a message says
+    /// switches the web on; only Undo on this receipt, or the config, does.
+    WebOff { scope: MessageScope },
     /// What the developer said of the message they answered. `correction`,
     /// not `note`: the effect is flattened into [`MessageEffect`], which has
     /// its own `note`.
@@ -211,6 +216,7 @@ impl Effect {
             Self::Task { .. } => "task",
             Self::Start { .. } => "start",
             Self::Ask { .. } => "ask",
+            Self::WebOff { .. } => "web_off",
             Self::Verdict { .. } => "verdict",
             Self::Learned { .. } => "learned",
             Self::Focus { .. } => "focus",
@@ -376,6 +382,16 @@ pub fn doing(capability: Capability) -> &'static str {
         Capability::Fix => "starting fixes",
         Capability::Observe => "running health checks",
     }
+}
+
+/// The location value of `research_web` in a `before` / `after` map.
+pub const WEB_ON: &str = "on";
+pub const WEB_OFF: &str = "off";
+
+/// [`WEB_ON`] or [`WEB_OFF`].
+#[must_use]
+pub fn web_label(on: bool) -> &'static str {
+    if on { WEB_ON } else { WEB_OFF }
 }
 
 /// The receipt of asking again about something that is already off.

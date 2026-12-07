@@ -57,7 +57,7 @@ fn answer(svc: &DoppelService, to: u64, certainty: ReplyCertainty, text: &str) -
 fn every_report_on_a_card_posts_one_message_with_its_decision() {
     let (_dir, svc) = service();
     let report = "Reachable from /export when the flag is on.\nDECISION: fix — validate the path";
-    let decision = svc.record_decision(SLUG, ITEM, report, now_ms());
+    let decision = svc.record_decision(SLUG, ITEM, report, false, now_ms());
     assert_eq!(decision.verdict, Some(Verdict::Fix));
 
     let duties = decisions(&svc);
@@ -89,7 +89,7 @@ fn a_long_report_shows_its_start_and_points_at_the_card() {
         "{}\nDECISION: ask — Is the export used?",
         "word ".repeat(100)
     );
-    svc.record_decision(SLUG, ITEM, &report, now_ms());
+    svc.record_decision(SLUG, ITEM, &report, false, now_ms());
     let text = &svc.thread(SLUG, 1)[0].text;
     assert!(
         text.starts_with("Investigation finished. A question for you: Is the export used? word")
@@ -101,7 +101,7 @@ fn a_long_report_shows_its_start_and_points_at_the_card() {
 #[test]
 fn a_report_without_a_decision_asks_fix_or_close() {
     let (_dir, svc) = service();
-    svc.record_decision(SLUG, ITEM, "I could not tell.", now_ms());
+    svc.record_decision(SLUG, ITEM, "I could not tell.", false, now_ms());
     let duty = &decisions(&svc)[0];
     assert_eq!(duty.result.as_deref(), Some(NO_DECISION_QUESTION));
     assert_eq!(
@@ -113,7 +113,13 @@ fn a_report_without_a_decision_asks_fix_or_close() {
 #[test]
 fn probable_thanks_does_not_settle() {
     let (_dir, svc) = service();
-    svc.record_decision(SLUG, ITEM, "DECISION: ask — Is the export used?", now_ms());
+    svc.record_decision(
+        SLUG,
+        ITEM,
+        "DECISION: ask — Is the export used?",
+        false,
+        now_ms(),
+    );
     let seq = decisions(&svc)[0].anchor.message_seq.unwrap();
     let store = svc.store();
     let ledger = svc.ledger(SLUG);
@@ -172,7 +178,13 @@ fn probable_thanks_does_not_settle() {
 #[test]
 fn an_explicit_reply_settles_its_decision() {
     let (_dir, svc) = service();
-    svc.record_decision(SLUG, ITEM, "DECISION: ask — Is the export used?", now_ms());
+    svc.record_decision(
+        SLUG,
+        ITEM,
+        "DECISION: ask — Is the export used?",
+        false,
+        now_ms(),
+    );
     let seq = decisions(&svc)[0].anchor.message_seq.unwrap();
     answer(&svc, seq, ReplyCertainty::Explicit, "no, nobody uses it");
     assert!(settle_from_items(svc.store(), SLUG, &svc.ledger(SLUG)));
@@ -182,7 +194,13 @@ fn an_explicit_reply_settles_its_decision() {
 #[test]
 fn acting_on_the_card_settles_its_decision() {
     let (_dir, svc) = service();
-    svc.record_decision(SLUG, ITEM, "DECISION: fix — validate the path", now_ms());
+    svc.record_decision(
+        SLUG,
+        ITEM,
+        "DECISION: fix — validate the path",
+        false,
+        now_ms(),
+    );
     svc.mutate(SLUG, |ledger, now| {
         ledger.dismiss(ITEM, raum_core::doppel::DismissReason::NotWanted, now)
     });

@@ -471,8 +471,9 @@ typo in the README\"). `title`: imperative, under 70 characters. `why`: one sent
 words where possible. `prompt`: what a coding agent should do, self-contained. `mode`: \
 `research` when they ask to look into or diagnose it, `fix` when they ask to change or fix it, \
 else null.\n\
-- `ask` — they want doppel to ask before doing something on its own again. `mode`: `research` \
-(investigations), `fix` (fixes) or `observe` (health checks).\n\
+- `ask` — they want doppel to ask before doing something on its own again, or to stop using the \
+web in what it starts on its own. `mode`: `research` (investigations), `fix` (fixes), `observe` \
+(health checks) or `web` (searching and reading the web on its own).\n\
 - `verdict` — only when there is a doppel message above that they answer. `kind`: `agreed`, \
 `wrong` (it is not true), `not_wanted` (true, but not worth raising), `already_handled` (done or \
 being done elsewhere) or `corrected` (partly right; put their correction in `note`).\n\

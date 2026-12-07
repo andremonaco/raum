@@ -825,7 +825,7 @@ fn a_web_informed_report_blocks_an_automatic_fix_and_holds_the_push() {
         let later = 30 * 24 * 3_600_000;
         assert_eq!(
             auto_fix_refusal(&auto, &open, ITEM, true, false, later),
-            Some("its investigation read web pages")
+            Some("its investigation could read web pages")
         );
         // Without the web the same report changes nothing.
         open.items[0].research_origin =

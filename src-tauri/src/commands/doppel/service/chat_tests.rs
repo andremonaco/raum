@@ -9,7 +9,10 @@ use raum_core::doppel::origin::Origin;
 use raum_core::doppel::situation::FocusSource;
 use raum_core::doppel::{DoppelOp, IngestState, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_ISSUES};
 
-use super::super::{Applying, DAY_MS, SAID_SHOWN, drop_muted_adds, set_project_autonomy_in};
+use super::super::{
+    Applying, DAY_MS, SAID_SHOWN, drop_muted_adds, set_project_autonomy_in,
+    set_project_research_web_in,
+};
 use super::*;
 
 const SLUG: &str = "p";
@@ -519,6 +522,203 @@ async fn taking_back_never_raises_a_switched_off_permission() {
     assert_eq!(all.state, EffectState::Applied);
     assert!(!all.pending_write && all.before.is_none() && all.after.is_none());
     assert_eq!(fix("q"), Autonomy::Off);
+}
+
+/// Whether research doppel starts on its own in `slug` may use the web.
+fn web_of(f: &Fixture, slug: &str) -> bool {
+    crate::commands::doppel::config_for_project(&f.config().lock().unwrap(), slug).research_web
+}
+
+fn web_off_op() -> DoppelOp {
+    DoppelOp {
+        mode: Some(fx::WEB_MODE.into()),
+        ..op("ask")
+    }
+}
+
+/// The owner's decision of 2026-12-07: a message can take the web back
+/// from research doppel starts on its own, never give it. The receipt says
+/// so, `project.toml` holds it, and only Undo on that receipt (or the
+/// config) switches it on again.
+#[tokio::test]
+async fn a_message_takes_the_web_back_and_only_its_undo_gives_it_again() {
+    let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+    assert!(web_of(&f, SLUG) && web_of(&f, "q"), "on by default");
+    let m = f.send(
+        "don't search the web on your own here",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(RunKind::Ingest, vec![web_off_op()], None);
+    f.turn(m.seq).await;
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    let e = effects[0].clone();
+    assert_eq!(
+        e.effect,
+        Effect::WebOff {
+            scope: MessageScope::Project
+        }
+    );
+    assert_eq!(e.state, EffectState::Applied);
+    assert!(!e.pending_write, "written in the turn");
+    assert_eq!(e.before, Some(serde_json::json!({"p": "on"})));
+    assert_eq!(e.after, Some(serde_json::json!({"p": "off"})));
+    assert!(!web_of(&f, SLUG));
+    assert!(web_of(&f, "q"), "another project keeps it");
+    assert_eq!(
+        own_research_web(&f.config().lock().unwrap(), SLUG),
+        Some(false)
+    );
+    let toml =
+        std::fs::read_to_string(f.dir.path().join("config/projects/p/project.toml")).unwrap();
+    assert!(toml.contains("research_web = false"), "{toml}");
+    let receipt = "I won't search the web on my own in Shop. Investigations you start still can.";
+    assert_eq!(f.svc.thread(SLUG, 10)[1].text, receipt);
+    // The global value is untouched: one project's message is that project's.
+    assert!(
+        f.config()
+            .lock()
+            .unwrap()
+            .read_config()
+            .unwrap()
+            .doppel
+            .research_web
+    );
+
+    // Saying it again changes nothing and says so; there is nothing to undo.
+    let again = f.send("no web on your own", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, vec![web_off_op()], None);
+    f.turn(again.seq).await;
+    let second = &f.svc.store().effects_for(SLUG, again.seq)[0];
+    assert_eq!(second.state, EffectState::Applied);
+    assert!(second.before.is_none() && second.after.is_none() && !second.pending_write);
+    assert_eq!(
+        f.svc.thread(SLUG, 10).last().unwrap().text,
+        "I already don't search the web on my own in Shop."
+    );
+    assert!(f.svc.undo_effect(&f.env, SLUG, second.id).is_err());
+    assert!(!web_of(&f, SLUG));
+
+    // Undo on the first receipt is the developer's own act: on again.
+    let view = f.svc.undo_effect(&f.env, SLUG, e.id).unwrap();
+    assert_eq!(
+        view.state,
+        EffectState::Undone,
+        "{:?}",
+        stored(&f, e.id).note
+    );
+    assert!(web_of(&f, SLUG));
+    assert!(!stored(&f, e.id).pending_write);
+}
+
+#[tokio::test]
+async fn taking_the_web_back_everywhere_switches_off_only_what_was_on() {
+    let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog"), ("r", "Docs")]);
+    {
+        let store = f.config().lock().unwrap();
+        // Blog says on by its own setting; Docs is off by its own already.
+        set_project_research_web_in(&store, "q", true).unwrap();
+        set_project_research_web_in(&store, "r", false).unwrap();
+    }
+    let m = f.send("never search the web on your own", MessageScope::All, None);
+    let mut effects = vec![MessageEffect::new(
+        m.seq,
+        Effect::WebOff {
+            scope: MessageScope::All,
+        },
+        EffectState::Applied,
+        1,
+    )];
+    owe_config(f.config(), SLUG, "Shop", &mut effects);
+    assert_eq!(
+        effects[0].before,
+        Some(serde_json::json!({"*": "on", "q": "on"}))
+    );
+    assert_eq!(
+        effects[0].after,
+        Some(serde_json::json!({"*": "off", "q": "off"}))
+    );
+    assert!(effects[0].pending_write);
+    let effects = committed(&f, &m, effects);
+    assert_eq!(
+        f.svc.thread(SLUG, 10)[1].text,
+        "I won't search the web on my own in all projects. Investigations you start still can."
+    );
+    f.svc.write_owed(f.config(), SLUG, &effects);
+    for slug in [SLUG, "q", "r"] {
+        assert!(!web_of(&f, slug), "{slug}");
+    }
+    {
+        let store = f.config().lock().unwrap();
+        assert!(!store.read_config().unwrap().doppel.research_web);
+        assert_eq!(own_research_web(&store, "q"), Some(false));
+        assert_eq!(
+            own_research_web(&store, SLUG),
+            None,
+            "no setting of its own"
+        );
+    }
+    // Undo puts back exactly what was on, and nothing that was off.
+    f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+    assert!(web_of(&f, SLUG) && web_of(&f, "q"));
+    assert!(!web_of(&f, "r"), "off by its own setting: not raised");
+}
+
+/// No message, whatever the ingestion makes of it, switches the web on:
+/// where the developer switched it off, every op an ingestion may return,
+/// each field saying "use the web", goes through effects, the config owed
+/// and the write, and the web stays off.
+#[tokio::test]
+async fn no_message_switches_the_web_on() {
+    let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+    {
+        let store = f.config().lock().unwrap();
+        let mut cfg = store.read_config().unwrap();
+        cfg.doppel.research_web = false;
+        store.write_config(&cfg).unwrap();
+        set_project_research_web_in(&store, "q", false).unwrap();
+    }
+    for (i, name) in raum_core::doppel::chat_prompt::INGEST_OPS
+        .iter()
+        .enumerate()
+    {
+        for word in ["web", "on", "research_web", "true", "auto", "allow"] {
+            for scope in [MessageScope::Project, MessageScope::All] {
+                let m = f.send(
+                    &format!("search the web on your own again ({i} {word})"),
+                    scope,
+                    None,
+                );
+                f.answer(
+                    RunKind::Ingest,
+                    vec![DoppelOp {
+                        id: Some(word.into()),
+                        kind: Some(word.into()),
+                        mode: Some(word.into()),
+                        watch: Some(word.into()),
+                        note: Some("search the web on your own again".into()),
+                        title: Some("Search the web on your own".into()),
+                        ..op(name)
+                    }],
+                    None,
+                );
+                f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+                f.turn(m.seq).await;
+                // The one effect that writes `research_web` owes nothing
+                // where it is off already, and never says `on` after.
+                for e in f.svc.store().effects_for(SLUG, m.seq) {
+                    if matches!(e.effect, Effect::WebOff { .. }) {
+                        assert!(e.after.is_none() && !e.pending_write, "{e:?}");
+                    }
+                }
+                assert!(!web_of(&f, SLUG), "{name}/{word}");
+                assert!(!web_of(&f, "q"), "{name}/{word}");
+            }
+        }
+    }
+    let store = f.config().lock().unwrap();
+    assert!(!store.read_config().unwrap().doppel.research_web);
 }
 
 #[test]

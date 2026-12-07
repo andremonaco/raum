@@ -111,6 +111,7 @@ pub fn writes_config(e: &Effect) -> bool {
             scope: MessageScope::All,
             ..
         } | Effect::Ask { .. }
+            | Effect::WebOff { .. }
     )
 }
 
@@ -343,7 +344,7 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 Err(_) => refuse(e, RECIPE_CHANGED, now_ms),
             }
         }
-        Effect::Ask { .. } | Effect::Learned { .. } => {}
+        Effect::Ask { .. } | Effect::WebOff { .. } | Effect::Learned { .. } => {}
     }
 }
 
@@ -548,7 +549,7 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 _ => false,
             }
         }
-        Effect::Start { .. } | Effect::Ask { .. } => false,
+        Effect::Start { .. } | Effect::Ask { .. } | Effect::WebOff { .. } => false,
     };
     if !done {
         let nothing = matches!(

@@ -754,14 +754,15 @@ fn a_fix_from_maintain_may_start_on_its_own_only_where_fixes_are_auto() {
     }
 }
 
-/// Plan 60 P6.3 with plan 70 A7: where the step said `fix` with no place
-/// code could confirm and research may start on its own, maintain starts
-/// one investigation of its own per head, through the research run doppel
-/// starts on its own (no web on any harness). A confirmed place, research
-/// that waits for a click, or a project without its first overview start
-/// none.
+/// Plan 60 P6.3 with plan 70 A7 (revised by the owner on 2026-12-07):
+/// where the step said `fix` with no place code could confirm and research
+/// may start on its own, maintain starts one investigation of its own per
+/// head, through the research run doppel starts on its own (with the web
+/// unless the project switched it off, `research_web`). A confirmed place,
+/// research that waits for a click, or a project without its first overview
+/// start none.
 #[test]
-fn an_investigation_started_on_its_own_has_no_web() {
+fn an_investigation_started_on_its_own_follows_the_web_opt_out() {
     use raum_core::config::Autonomy;
     let started = |fx: &Fixture| fx.env.auto_research.lock().unwrap().len();
     // Once per head.
@@ -832,9 +833,10 @@ fn an_investigation_started_on_its_own_has_no_web() {
     tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
     assert_eq!(started(&fx), 0);
 
-    // What production starts is the research run doppel starts on its own,
-    // which has no web tool on any harness
-    // (`automatic_research_has_no_web_tools_on_any_harness`).
+    // What production starts is the research run doppel starts on its own
+    // (not a click): the web by default, none where the project switched it
+    // off, on every harness
+    // (`research_on_its_own_has_the_web_unless_switched_off_on_every_harness`).
     let work = include_str!("work.rs");
     assert!(work.contains(".research(&app, &slug, Research::Item(item), false)"));
 }

@@ -354,7 +354,8 @@ pub(super) fn after_fix_answer<E: StepEnv>(
         }
     }
     // No place in the project code could confirm: one investigation of its
-    // own per head, without the web (plan 60 P6.3, plan 70 A7), once the
+    // own per head, with the web unless `research_web` is off (plan 60
+    // P6.3, plan 70 A7 as revised on 2026-12-07), once the
     // project's first overview was shown. The duty remembers the head
     // first, so a second step on the same head starts none.
     if ledger.understanding.ready() && maintain::wants_investigation(duty, cfg.research) {

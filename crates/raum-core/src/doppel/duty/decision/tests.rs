@@ -44,8 +44,13 @@ impl Case {
     /// The report finished at NOW: the decision applied to the card and
     /// its duty opened, carried by thread message 7.
     fn decide(&mut self, report: &str) -> (Decision, Duty) {
+        self.decide_with(report, false)
+    }
+
+    /// [`Self::decide`] for a run that could read web pages (`web`).
+    fn decide_with(&mut self, report: &str, web: bool) -> (Decision, Duty) {
         let item = self.ledger.items[0].clone();
-        let decision = Decision::read(report, item.outside_input);
+        let decision = Decision::read(report, web || item.outside_input);
         apply(&mut self.ledger, ITEM, &decision, NOW);
         let duty = match self
             .store
@@ -293,6 +298,33 @@ fn unfounded_verdict_closes_card_restorably() {
     assert!(c.ledger.restore(ITEM, NOW + 1));
     assert_eq!(c.item().status, ItemStatus::Open);
     assert_eq!(c.item().note, None);
+}
+
+/// The owner's decision of 2026-12-07 gives research doppel starts on its
+/// own the web. A report from a run that could read web pages is outside
+/// text: its "not a real problem" asks the developer instead of closing a
+/// card from the project, and its duty carries the outside origin.
+#[test]
+fn a_report_with_the_web_never_closes_a_card_on_its_own() {
+    let mut c = case(card());
+    let (decision, duty) =
+        c.decide_with("DECISION: unfounded — a forum post says it is fixed", true);
+    assert!(!decision.closes_card());
+    assert_eq!(c.item().status, ItemStatus::Open);
+    assert_eq!(duty.state, DutyState::Waiting);
+    assert_eq!(duty.next_actor, Actor::Developer);
+    assert_eq!(duty.origin, Origin::ModelFromOutsideText);
+    assert_eq!(
+        duty.result.as_deref(),
+        Some(
+            "It may not be a real problem: a forum post says it is fixed. Close the card if you agree."
+        )
+    );
+    // Without the web the same line closes it, restorably.
+    let mut c = case(card());
+    let (decision, duty) = c.decide_with("DECISION: unfounded — nothing calls it", false);
+    assert!(decision.closes_card());
+    assert_eq!(duty.origin, Origin::ModelFromProject);
 }
 
 #[test]

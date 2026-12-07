@@ -322,7 +322,11 @@ the record of it are saved together, or none of them is, and a message is
 never applied twice. Anything that makes it watch or care less, and starting
 an investigation or a fix, waits for your click as a question. Asking it to
 check with you again only ever takes a permission back; switched off stays
-off.
+off. Telling it to stay off the web ("don't search the web on your own")
+does the same for the investigations it starts on its own: they then read
+only the project. That holds for the project, or for every project with
+`@all`. No message switches the web back on: **Undo** on that line does, or
+the config (see [What it may do on its own](#what-it-may-do-on-its-own)).
 
 You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it keeps your own words, and only names that are in your
@@ -528,7 +532,8 @@ you its first overview of the project.
   focus and the lines of yours it came from, and suggests one question. The
   message reads like "Toward “first install easier” (your focus since 2
   Dec): I could look into …". **Explore** in its ⋯ menu runs the stronger
-  agent on it, with the web, as your click; **Not needed** drops it. An
+  agent on it, with the web (even where you switched the web off for what
+  doppel starts on its own), as your click; **Not needed** drops it. An
   offer nobody took up goes after a week (two for a guess).
 - **An exploration doppel starts on its own** runs the stronger agent on the
   project and nothing else: it can read the code, never the web. It brings
@@ -1307,8 +1312,9 @@ own only where fixes may (see [What it may do on its own](#what-it-may-do-on-its
 When the run suggests a fix but raum could confirm no place in the project
 for it, and investigations may start on their own (`research = "auto"`),
 doppel starts one investigation of its own for that head of the pull
-request, without the web; otherwise an investigation runs only on your
-click. It moves on by itself when the
+request; otherwise an investigation runs only on your click. That
+investigation uses the web unless you switched the web off. Its report
+then counts as outside text, so a fix of that card waits for your click. It moves on by itself when the
 pull request gets a new head or is replaced by a newer one (it looks
 again), when it is merged (done, or waiting for GitHub to close the
 alert), when it is closed, and when the alert is fixed or dismissed (with
@@ -1549,12 +1555,16 @@ you normally work with — unless `[doppel.strong]` says otherwise. It is used
 for:
 
 - *Investigate*: headless, read-only, 15-minute limit, at most
-  `daily_strong_cap` per project per day (default 6). One you click reads
-  the project and the web; one doppel starts on its own reads only the
-  project, with no web tool on any harness. A report that read web pages
-  counts as outside text: a look sees only that the card was investigated,
-  doppel starts no fix for that card on its own, and a fix's commit for it
-  waits for your Allow.
+  `daily_strong_cap` per project per day (default 6). It reads the project
+  and searches and reads the web, on every harness. One doppel starts on
+  its own does too, unless you switched the web off (`research_web =
+  false`, or tell doppel in the chat); then it reads only the project, with
+  no web tool on any harness. One you click always has the web. A report
+  from a run that could read web pages counts as outside text: a look sees
+  only that the card was investigated, "not a real problem" asks you to
+  close the card instead of closing it, doppel starts no fix for that card
+  on its own, a session working on it counts as outside, and a fix's commit
+  for it waits for your Allow.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
   steer, which cannot publish. It runs only on a harness that can be kept
   from pushing (today Codex): an OS sandbox without network in which it may
@@ -1570,7 +1580,7 @@ for:
   the session shows as waiting.
 - *Explore*: the exploration you click Explore on (see
   [Exploring toward your focus](#exploring-toward-your-focus)), with the
-  same posture and limits as an investigation.
+  same posture and limits as an investigation you click, the web included.
 
 ## Harness contract
 
@@ -1585,7 +1595,8 @@ impl provides:
   everything in the prompt), *scout* (web only,
   no file tools, empty directory) and *research* (investigations and the
   explorations you click Explore on: prose, the harness's own system prompt
-  kept, web tools only when you clicked),
+  kept, web tools when you clicked, or when doppel started it and
+  `research_web` is on),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool
   allow-list raum sets for the run, never only a sentence in the prompt —
   and no session left behind; where the harness can, the credential files
@@ -1763,9 +1774,24 @@ project's `project.toml`.
 | Capability                         | Default        | Options |
 | ---------------------------------- | -------------- | ------- |
 | Investigate with a stronger agent  | when I click   | `auto` / `ask` / `off` |
+| Use the web in an investigation it starts on its own | yes | `research_web = true` / `false` |
 | Fix in a worktree and open a PR    | when I click   | `auto` / `ask` / `off` |
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
+
+**The web.** An investigation doppel starts on its own (a look's
+escalation, or the one a Dependabot update's step starts) searches and
+reads the web, on every harness. This is on by default. Its report then
+counts as outside text (see below), so nothing it says starts a fix on its
+own. To keep such investigations to the project, tell doppel in the chat
+("don't search the web on your own"; with `@all`, for every project), or
+set `research_web = false` in `config.toml` or the project's
+`project.toml`. A committed `.raum.toml` may switch it off too, never on.
+The chat says "I won't search the web on my own in my-app. Investigations
+you start still can.", and **Undo: let it search the web on its own again**
+in that line's ⋯ menu switches it back on. No message switches it on: only
+that Undo, or your config. An investigation or an exploration you click
+always uses the web.
 
 No fix pushes itself. A fix session, and every reviewer that checks it, runs
 in a sandbox without network: it changes the code and commits. raum then
@@ -1802,7 +1828,10 @@ outside text, or kept before it recorded where a fact came from, are not
 shown to a look either. A `DOPPEL.md` and instructions committed in
 `.raum.toml` reach the look only as you approved them (see
 [DOPPEL.md](#doppelmd)); until then only the run that reads outside text
-sees them. Investigations doppel starts on its own do not use the web.
+sees them. An investigation doppel starts on its own uses the web unless
+you switched that off, and its report then counts as outside text the same
+way: a look sees only that the card was investigated, and no fix of that
+card starts on its own.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
@@ -1889,6 +1918,7 @@ daily_run_cap         = 96              # looks per day, shared by all projects
 daily_scout_cap       = 12              # research scouts per day; 0 = off
 daily_strong_cap      = 6
 research              = "ask"           # "auto" | "ask" | "off"
+research_web          = true            # investigations it starts on its own may use the web
 fix                   = "ask"
 observe               = "ask"           # probes of the running system
 auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
@@ -1937,6 +1967,7 @@ heartbeat_minutes     = 60              # 0 = no heartbeat here
 ideas_days            = 0
 daily_strong_cap      = 2
 research              = "off"
+research_web          = false           # investigations it starts here read only the project
 fix                   = "ask"
 observe               = "ask"
 auto_merge_dependabot = "patch"
@@ -1947,7 +1978,8 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 ```
 
 What a committed `.raum.toml` may do: switch doppel off or pause it, lower
-`research`, `fix`, `observe` and `auto_merge_dependabot`, lower `max_open`
+`research`, `fix`, `observe` and `auto_merge_dependabot`, switch
+`research_web` off, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 `ideas_days` longer (or `0`), add instructions (which doppel follows only
 as you approved them, see [DOPPEL.md](#doppelmd)) and mutes, and declare
@@ -2052,6 +2084,12 @@ ledger that no longer parses is moved to the `quarantine` table.
   CloudWatch, OpenTelemetry collectors and uptime monitors come later.
 - doppel does not post replies to issues: Copy draft reply puts the draft
   on your clipboard for you to post.
+- doppel cannot tell which web pages an investigation read. A report from
+  a run that could use the web counts as outside text even when it read
+  none; switch the web off to keep the reports of investigations it starts
+  on its own as the project's.
+- An exploration doppel starts on its own still reads only the project.
+  Only an exploration you click Explore on uses the web.
 - A cleanup pull request never starts on its own: Open a cleanup PR is
   always your click.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.

@@ -33,6 +33,7 @@ use serde_json::Value;
 use super::harness::{ModelTier, RunRequest, harness_for};
 use super::model::DoppelOps;
 use crate::agent::AgentKind;
+use crate::config::DoppelConfig;
 use crate::harness::ModelOverride;
 
 /// Env vars that must not leak into a doppel run: they would make the
@@ -79,9 +80,11 @@ pub enum HeadlessMode<'a> {
     Scout { schema: &'a Value },
     /// A stronger agent investigating one question: answer is prose, the
     /// harness keeps its own system prompt (ours is added). Still
-    /// read-only. `web`: it may also search and read the web. Only research
-    /// the developer clicked has it; one doppel starts on its own never
-    /// does, on any harness (plan 70 A7).
+    /// read-only. `web`: it may also search and read the web; without it
+    /// no harness offers a web tool. Research the developer clicked always
+    /// has it, and one doppel starts on its own has it unless the developer
+    /// switched that off ([`research_web`]). A report from a run with the
+    /// web counts as outside text (plan 70 A7, revised 2026-12-07).
     Research { web: bool },
     /// Getting to know a project (hydration): like triage (JSON answer, our
     /// system prompt) but with no tools of any kind — no files, no shell, no
@@ -90,6 +93,16 @@ pub enum HeadlessMode<'a> {
     /// prompt, so the run can see nothing that did not pass redaction, on
     /// every harness alike.
     Digest { schema: &'a Value },
+}
+
+/// Whether an investigation may use the web ([`HeadlessMode::Research`]):
+/// always when the developer clicked it (`clicked`); when doppel starts it
+/// on its own, as the project's `research_web` says (on by default; the
+/// developer switches it off in the config or by telling doppel in the
+/// chat, and nothing a model writes switches it on).
+#[must_use]
+pub fn research_web(clicked: bool, cfg: &DoppelConfig) -> bool {
+    clicked || cfg.research_web
 }
 
 /// Build the headless command for `kind`. `None` for [`AgentKind::Shell`].

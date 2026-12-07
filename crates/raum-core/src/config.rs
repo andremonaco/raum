@@ -372,6 +372,13 @@ pub struct DoppelConfig {
     pub ideas_days: u32,
     /// May doppel dispatch a read-only investigation by the stronger agent?
     pub research: Autonomy,
+    /// May an investigation doppel starts on its own search and read the
+    /// web? `true` (the default): yes, on every harness; its report then
+    /// counts as outside text (no fix starts from it on its own, its push
+    /// waits for a click). `false`: it reads only the project. One the
+    /// developer clicks always may. A chat message can switch it off, never
+    /// on; a committed `.raum.toml` likewise.
+    pub research_web: bool,
     /// May doppel dispatch the stronger agent to change code in a worktree
     /// and open a pull request?
     pub fix: Autonomy,
@@ -435,6 +442,9 @@ impl Default for DoppelConfig {
             // unless the user lets it: switching doppel on is not consent to
             // everything it could do.
             research: Autonomy::Ask,
+            // Research doppel starts on its own reads the web too, unless
+            // the developer takes that back (owner's decision, 2026-12-07).
+            research_web: true,
             fix: Autonomy::Ask,
             observe: Autonomy::Ask,
             auto_merge_dependabot: DependabotMerge::Off,
@@ -666,6 +676,10 @@ pub struct DoppelOverlay {
     pub daily_strong_cap: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub research: Option<Autonomy>,
+    /// `false`: research doppel starts on its own here reads only the
+    /// project. A committed file may only switch it off.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub research_web: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub fix: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -801,6 +815,7 @@ fn apply_local_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut O
         ideas_days,
         daily_strong_cap,
         research,
+        research_web,
         fix,
         observe,
         auto_merge_dependabot
@@ -857,7 +872,8 @@ fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut Ov
         cfg.paused = true;
         report.set("paused", from);
     }
-    // Only ever downwards: `Off < Ask < Auto`, `Off < Patch < Minor`.
+    // Only ever downwards: `Off < Ask < Auto`, `Off < Patch < Minor`, and
+    // for the web `false < true` (it may switch the web off, never on).
     macro_rules! lower {
         ($($field:ident),*) => {$(
             if let Some(value) = o.$field {
@@ -872,6 +888,7 @@ fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut Ov
     }
     lower!(
         research,
+        research_web,
         fix,
         observe,
         auto_merge_dependabot,
@@ -1007,6 +1024,22 @@ pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String
     if !matches!(key, "research" | "fix" | "observe") {
         return Err(format!("`{key}` is not something doppel asks about"));
     }
+    let value = match to {
+        Autonomy::Off => "off",
+        Autonomy::Ask => "ask",
+        Autonomy::Auto => "auto",
+    };
+    set_overlay_value(raw, key, toml_edit::value(value))
+}
+
+/// Set `[doppel] research_web` in the text of a `project.toml`, leaving
+/// every other key and comment as it is. Refuses a file that does not
+/// parse rather than rewriting it.
+pub fn set_overlay_research_web(raw: &str, on: bool) -> Result<String, String> {
+    set_overlay_value(raw, "research_web", toml_edit::value(on))
+}
+
+fn set_overlay_value(raw: &str, key: &str, value: toml_edit::Item) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = raw
         .parse()
         .map_err(|e| format!("project.toml does not parse, so it was left alone: {e}"))?;
@@ -1015,12 +1048,7 @@ pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String
         .or_insert(toml_edit::table())
         .as_table_like_mut()
         .ok_or("`doppel` in project.toml is not a table")?;
-    let value = match to {
-        Autonomy::Off => "off",
-        Autonomy::Ask => "ask",
-        Autonomy::Auto => "auto",
-    };
-    doppel.insert(key, toml_edit::value(value));
+    doppel.insert(key, value);
     Ok(doc.to_string())
 }
 
@@ -2360,6 +2388,82 @@ mod tests {
             ..global.clone()
         };
         assert!(!effective_doppel_config(&disabled, None, Some(&on)).enabled);
+    }
+
+    /// The owner's decision of 2026-12-07: research doppel starts on its
+    /// own reads the web unless switched off. The global value, then the
+    /// project's own file (either way), then `.raum.toml`, which may only
+    /// switch it off.
+    #[test]
+    fn the_web_for_research_on_its_own_resolves_and_a_committed_file_only_switches_it_off() {
+        let global = DoppelConfig::default();
+        assert!(global.research_web, "on by default");
+        let parsed: Config = toml::from_str("[doppel]\nenabled = true\n").unwrap();
+        assert!(parsed.doppel.research_web, "a config.toml without the key");
+        let off = overlay("[doppel]\nresearch_web = false\n");
+        let on = overlay("[doppel]\nresearch_web = true\n");
+
+        // The project's own file decides either way.
+        let (cfg, report) = resolve_doppel_config(&global, Some(&off), None);
+        assert!(!cfg.research_web);
+        assert!(
+            report
+                .overridden
+                .iter()
+                .any(|k| k.key == "research_web" && k.from == SourceOrigin::Project)
+        );
+        let switched_off = DoppelConfig {
+            research_web: false,
+            ..DoppelConfig::default()
+        };
+        assert!(effective_doppel_config(&switched_off, Some(&on), None).research_web);
+
+        // The committed file may switch it off …
+        let (cfg, report) = resolve_doppel_config(&global, None, Some(&off));
+        assert!(!cfg.research_web);
+        assert!(
+            report
+                .overridden
+                .iter()
+                .any(|k| k.key == "research_web" && k.from == SourceOrigin::Repo)
+        );
+        // … never on: not over the global value, not over the project's own.
+        let (cfg, report) = resolve_doppel_config(&switched_off, None, Some(&on));
+        assert!(!cfg.research_web);
+        assert!(report.ignored.iter().any(|k| k == "research_web"));
+        assert!(!effective_doppel_config(&global, Some(&off), Some(&on)).research_web);
+        // A value of the wrong type is ignored, the rest still applies.
+        let odd = overlay("[doppel]\nresearch_web = \"no\"\nmax_open = 2\n");
+        assert_eq!(odd.research_web, None);
+        assert_eq!(odd.max_open, Some(2));
+    }
+
+    #[test]
+    fn switching_the_web_off_merges_into_project_toml_and_keeps_comments() {
+        let raw =
+            "# my project\nslug = \"acme\"\n\n[doppel]\n# keep quiet here\nresearch = \"auto\"\n";
+        let off = set_overlay_research_web(raw, false).unwrap();
+        assert!(off.contains("# my project") && off.contains("# keep quiet here"));
+        let doppel = toml::from_str::<ProjectConfig>(&off)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(false));
+        assert_eq!(doppel.research, Some(Autonomy::Auto));
+        let back = set_overlay_research_web(&off, true).unwrap();
+        let doppel = toml::from_str::<ProjectConfig>(&back)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(true));
+        let added = set_overlay_research_web("slug = \"acme\"\n", false).unwrap();
+        let doppel = toml::from_str::<ProjectConfig>(&added)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(false));
+        assert!(set_overlay_research_web("slug = = 1", false).is_err());
+        assert!(set_overlay_research_web("doppel = 3\n", false).is_err());
     }
 
     #[test]

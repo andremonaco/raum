@@ -119,6 +119,7 @@ claude_statusline         = false
 | `doppel.daily_scout_cap`                  | `12`                                                             | Cheap online research scouts per rolling 24 h across all projects. `0` switches dependency research off. |
 | `doppel.daily_strong_cap`                 | `6`                                                              | Stronger-agent investigations per project per rolling 24 h. |
 | `doppel.research`                         | `"ask"`                                                          | May doppel dispatch a read-only investigation: `auto` / `ask` / `off`. |
+| `doppel.research_web`                     | `true`                                                           | May an investigation doppel starts on its own search and read the web: `true` / `false`. Its report then counts as outside text, so no fix of that card starts on its own and the fix's push waits for a click. `false` keeps it to the project. One you click always uses the web. Telling doppel in the chat ("don't search the web on your own") writes `false`; no message writes `true`. A committed `.raum.toml` may set `false`, never `true`. |
 | `doppel.fix`                              | `"ask"`                                                          | May doppel dispatch a fix into a worktree: `auto` / `ask` / `off`. |
 | `doppel.observe`                          | `"ask"`                                                          | May doppel run the read-only probes it proposes against the project's infrastructure: `auto` / `ask` (each probe is allowed once) / `off`. |
 | `doppel.auto_merge_dependabot`            | `"off"`                                                          | Merge green Dependabot PRs: `off` / `patch` / `minor`. |
@@ -262,6 +263,7 @@ branchPrefixMode  = "none"
 # ideas_days            = 0
 # daily_strong_cap      = 2
 # research              = "auto"     # "auto" | "ask" | "off"
+# research_web          = false      # investigations it starts here read only the project
 # fix                   = "ask"
 # observe               = "ask"
 # auto_merge_dependabot = "patch"    # "off" | "patch" | "minor"
@@ -331,7 +333,8 @@ instruction = "Check whether any direct dependency has a security release out."
 ```
 
 In `[doppel]` a committed file may switch doppel off or pause it, lower
-`research` / `fix` / `observe` / `auto_merge_dependabot`, lower `max_open`
+`research` / `fix` / `observe` / `auto_merge_dependabot`, switch
+`research_web` off, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs` / `heartbeat_minutes` /
 `ideas_days` longer, add `instructions` and `muted`, and declare
 `watches` and `routines`. Raising anything above the user's own

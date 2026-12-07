@@ -112,6 +112,17 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 format!("I already ask before {} in {place}.", doing(*capability))
             }
         }
+        Effect::WebOff { scope } => {
+            let place = w.place(*scope);
+            if e.before.is_some() {
+                format!(
+                    "I won't search the web on my own in {place}. Investigations you start \
+                     still can."
+                )
+            } else {
+                format!("I already don't search the web on my own in {place}.")
+            }
+        }
         Effect::Verdict {
             verdict,
             duty_id: Some(_),
@@ -357,6 +368,7 @@ fn question<F: Fn(&str) -> Option<String>>(
         Effect::DeclineRecipe { .. } => return None,
         Effect::Task { .. }
         | Effect::Ask { .. }
+        | Effect::WebOff { .. }
         | Effect::Verdict { .. }
         | Effect::Learned { .. }
         | Effect::LeaveOut { .. } => return None,
@@ -430,6 +442,7 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         Effect::DeclineRecipe { .. } => Vec::new(),
         Effect::Task { .. }
         | Effect::Ask { .. }
+        | Effect::WebOff { .. }
         | Effect::Verdict { .. }
         | Effect::Learned { .. }
         | Effect::LeaveOut { .. } => Vec::new(),
@@ -452,6 +465,7 @@ fn undo_label<F: Fn(&str) -> Option<String>>(
         Effect::Ask { capability, .. } => {
             format!("Undo: let it {} on its own again", verb(*capability))
         }
+        Effect::WebOff { .. } => "Undo: let it search the web on its own again".to_string(),
         Effect::Verdict {
             verdict, item_id, ..
         } => match verdict {

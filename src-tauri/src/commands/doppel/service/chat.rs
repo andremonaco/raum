@@ -474,6 +474,71 @@ pub(super) fn take_back(
     }
 }
 
+/// A project's own `research_web` in its `project.toml`.
+fn own_research_web(store: &ConfigStore, slug: &str) -> Option<bool> {
+    store
+        .read_project(slug)
+        .ok()
+        .flatten()?
+        .doppel?
+        .research_web
+}
+
+/// Fill in what leaving the web out of research doppel starts on its own
+/// owes the config. A chat turn only ever switches it off: where it is on,
+/// a write to `off` is owed, place by place; where it is off already,
+/// nothing is written and the receipt says so. For every project, the
+/// global value and each project's own `on` are switched off. Switching it
+/// on again is the developer's own act: Undo on this receipt, or the config.
+pub(super) fn take_web_back(
+    store: &ConfigStore,
+    slug: &str,
+    scope: MessageScope,
+    e: &mut MessageEffect,
+) {
+    let (on, off) = (effects::WEB_ON, effects::WEB_OFF);
+    let effective =
+        |slug: &str| crate::commands::doppel::config_for_project(store, slug).research_web;
+    let mut before = serde_json::Map::new();
+    let mut after = serde_json::Map::new();
+    match scope {
+        MessageScope::Project => {
+            if effective(slug) {
+                before.insert(slug.into(), on.into());
+                after.insert(slug.into(), off.into());
+            }
+        }
+        MessageScope::All => {
+            let Ok(global) = store.read_config().map(|c| c.doppel) else {
+                e.state = EffectState::Failed;
+                e.note = Some("the settings could not be read".to_string());
+                return;
+            };
+            // The global value first: undoing restores it first too.
+            if global.research_web {
+                before.insert(effects::EVERY_PROJECT.into(), on.into());
+                after.insert(effects::EVERY_PROJECT.into(), off.into());
+            }
+            for other in store.list_project_slugs().unwrap_or_default() {
+                if own_research_web(store, &other) == Some(true) && effective(&other) {
+                    before.insert(other.clone(), on.into());
+                    after.insert(other, off.into());
+                }
+            }
+        }
+    }
+    e.state = EffectState::Applied;
+    if before.is_empty() {
+        e.before = None;
+        e.after = None;
+        e.pending_write = false;
+    } else {
+        e.before = Some(serde_json::Value::Object(before));
+        e.after = Some(serde_json::Value::Object(after));
+        e.pending_write = true;
+    }
+}
+
 /// An instruction for every project: what it owes `config.toml`, given the
 /// global lists as they will be once the effects before it are written
 /// (`planned`, updated), so a second identical one in a message is a
@@ -552,6 +617,7 @@ pub(super) fn owe_config(
             Effect::Ask { capability, scope } => {
                 take_back(store, slug, project, capability, scope, e);
             }
+            Effect::WebOff { scope } => take_web_back(store, slug, scope, e),
             Effect::Instruction { .. } => owe_global_instruction(planned, e),
             Effect::Unrule { .. } => owe_global_unrule(planned, e),
             _ => {}

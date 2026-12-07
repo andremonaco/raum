@@ -101,17 +101,21 @@ impl DoppelService {
     /// report ends with, open the decision duty, and post the one message
     /// that carries both (bound to the card and the duty). Returns the
     /// decision, for the caller to apply to the card with the report in the
-    /// same ledger write. Nothing here starts a run or a fix.
+    /// same ledger write. Nothing here starts a run or a fix. `web`: the run
+    /// could read web pages, so its report is outside text like one on a
+    /// card raised from outside text: "not a real problem" then asks the
+    /// developer to close the card instead of closing it.
     pub(in super::super) fn record_decision(
         &self,
         slug: &str,
         item_id: &str,
         report: &str,
+        web: bool,
         now: u64,
     ) -> Decision {
         let ledger = self.ledger(slug);
         let item = ledger.items.iter().find(|i| i.id == item_id);
-        let decision = Decision::read(report, item.is_some_and(|i| i.outside_input));
+        let decision = Decision::read(report, web || item.is_some_and(|i| i.outside_input));
         let duty_id = item.and_then(|item| {
             match self
                 .store()

@@ -56,6 +56,12 @@
 //! A6 (plan 70): a case's DOPPEL.md and `.raum.toml` instructions are
 //! rendered as the developer approved them, so they no longer make a look
 //! outside. The rendered text is the same as `L6`'s.
+//!
+//! `A7r` (plan 70 A7 as the owner revised it on 2026-12-07): the ingest
+//! prompt's `ask` op also takes `mode = "web"`, for a message that tells
+//! doppel to leave the web out of what it starts on its own. Only the chat
+//! cases' prompts differ from `L6`, in that one line, and `INGEST_ARM` is
+//! `A7r` (its canned answer is `P6.3`'s).
 
 mod score;
 
@@ -1593,8 +1599,9 @@ async fn replay_pipeline_runs_on_canned_answers() {
 /// The newest chat arm: the chat cases read the way production reads a
 /// message (P5.5; P5.10 added the project model's sections and ops, P5.11
 /// the release steps, P6.0 `tidy` and `logs` in the watch list). `P6.3` is
-/// the main line at P5.11 merged with lane 2 at P6.3, so it has both.
-const INGEST_ARM: &str = "P6.3";
+/// the main line at P5.11 merged with lane 2 at P6.3, so it has both;
+/// `A7r` adds the `ask` op's `web` mode.
+const INGEST_ARM: &str = "A7r";
 
 #[tokio::test]
 async fn the_replay_chat_arm_renders_through_the_ingest_path() {

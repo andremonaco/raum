@@ -172,7 +172,7 @@ pub use harness::{
 pub use headless::plan_utilization;
 pub use headless::{
     HeadlessMode, HeadlessOutput, HeadlessSpec, RunUsage, default_observer_model, headless_spec,
-    parse_answer, parse_research,
+    parse_answer, parse_research, research_web,
 };
 pub use hydrate::{
     HYDRATE_SYSTEM_PROMPT, Hydration, HydrationPhase, HydrationRead, HydrationScope,

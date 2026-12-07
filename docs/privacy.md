@@ -96,7 +96,11 @@ that harness already talks to.
 
 With Claude Code and Codex the harness may additionally read files in the
 repository through its read-only tools; the stronger agent may also search
-the web. A headless doppel run cannot write files or run commands. Code is
+the web, in an investigation you click and, unless you set `[doppel]
+research_web = false` (or tell doppel in the chat not to), in one doppel
+starts on its own. The harness then sends its own search queries, which
+may draw on what it read in the project. A headless doppel run cannot write
+files or run commands. Code is
 only ever changed by a normal, visible harness pane — the one you (or, if you
 set *fix* to `auto`, doppel) start in a worktree.
 

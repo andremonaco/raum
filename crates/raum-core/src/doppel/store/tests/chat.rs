@@ -634,6 +634,9 @@ fn every_kind() -> Vec<Effect> {
             capability: Capability::Fix,
             scope: MessageScope::All,
         },
+        Effect::WebOff {
+            scope: MessageScope::Project,
+        },
         Effect::Verdict {
             verdict: VerdictKind::Corrected,
             item_id: Some("ab12cd".into()),
@@ -698,6 +701,7 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Task { .. }
             | Effect::Start { .. }
             | Effect::Ask { .. }
+            | Effect::WebOff { .. }
             | Effect::Verdict { .. }
             | Effect::Learned { .. }
             | Effect::Focus { .. }
@@ -776,6 +780,7 @@ fn every_effect_kind_round_trips_through_its_row() {
             "task",
             "start",
             "ask",
+            "web_off",
             "verdict",
             "learned",
             "focus",

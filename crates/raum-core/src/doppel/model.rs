@@ -128,8 +128,9 @@ pub struct DoppelItem {
     pub research: Option<String>,
     /// Who stands behind `research` (plan 70 A7): `ModelFromProject` for an
     /// investigation without the web on a card from the project,
-    /// `ModelFromOutsideText` when it read web pages or the card came from
-    /// outside text. `Unknown` before A7 or without a report.
+    /// `ModelFromOutsideText` when it could read web pages (a click, or one
+    /// doppel started on its own where `research_web` is on) or the card
+    /// came from outside text. `Unknown` before A7 or without a report.
     #[serde(skip_serializing_if = "Origin::is_unknown")]
     pub research_origin: Origin,
     /// Watch that produced the fact behind this item (`security_alerts`, …).

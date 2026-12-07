@@ -64,7 +64,8 @@ pub(in super::super) trait StepEnv: Clone + Send + Sync + 'static {
     fn auto_fix(&self, slug: &str, item_id: &str);
     /// A step asked for a fix with no place code could confirm: start the
     /// read-only investigation of `item_id` doppel may start on its own
-    /// (no web, plan 70 A7; its own gates in `plan_research`).
+    /// (the web unless `research_web` is off, plan 70 A7; its own gates in
+    /// `plan_research`).
     fn auto_research(&self, slug: &str, item_id: &str);
     /// What the step is shown besides its duty, read by code first.
     fn material(

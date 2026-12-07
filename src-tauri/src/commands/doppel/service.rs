@@ -55,7 +55,7 @@ use raum_core::doppel::{
     ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
     RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite, TurnWritten, WATCH_DEPENDABOT_PRS,
     WATCH_IDEAS, WATCH_SESSIONS, build_look, build_research_prompt, default_observer_model,
-    headless_spec, look_system_prompt, new_run_id, ops_schema, parse_research,
+    headless_spec, look_system_prompt, new_run_id, ops_schema, parse_research, research_web,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
 use raum_core::doppel::{Actor, DutyFilter, DutyKind, Episode, learning};
@@ -3683,8 +3683,10 @@ impl DoppelService {
                     ) =>
                 {
                     let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
-                    // Started on its own: `research_mode(false)`, so it reads
-                    // the project and never the web (plan 70 A7).
+                    // Started on its own: it reads the project and, unless
+                    // the project switched that off (`research_web`), the
+                    // web; a report with the web is outside text (plan 70
+                    // A7, revised 2026-12-07).
                     tauri::async_runtime::spawn(async move {
                         let what = Research::Item(escalation.item_id);
                         if let Err(skip) = svc.research(&handle, &owned, what, false).await {
@@ -3729,7 +3731,10 @@ impl DoppelService {
     }
 
     /// Dispatch the stronger agent, read-only. `manual` (the user pressed the
-    /// button) bypasses the autonomy setting and the daily budget.
+    /// button) bypasses the autonomy setting and the daily budget, and keeps
+    /// the web whatever `research_web` says. One doppel starts on its own
+    /// has the web unless the project switched that off. A report from a run
+    /// with the web is outside text (`research_origin`).
     pub async fn research<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -3746,7 +3751,7 @@ impl DoppelService {
         );
         let (svc, handle, owned, target) =
             (self.clone(), app.clone(), slug.to_string(), what.clone());
-        let (job, cap) = tauri::async_runtime::spawn_blocking(move || {
+        let PlannedResearch { job, cap, web } = tauri::async_runtime::spawn_blocking(move || {
             svc.plan_research(&handle, &owned, &target, manual)
         })
         .await
@@ -3805,7 +3810,7 @@ impl DoppelService {
                 // The full report lives on the card; the thread gets the
                 // decision and the gist, in the one message that carries
                 // the decision duty (`duties/decision.rs`).
-                decided = Some(self.record_decision(slug, &id, report, now_ms()));
+                decided = Some(self.record_decision(slug, &id, report, web, now_ms()));
             }
             Err(e) => {
                 warn!(project = slug, error = %e, "doppel: research failed");
@@ -3825,7 +3830,9 @@ impl DoppelService {
             svc.mutate(&owned, |ledger, now| {
                 if let Some(report) = &attach {
                     let card_outside = ledger.items.iter().any(|i| i.id == id && i.outside_input);
-                    let origin = research_origin(manual, card_outside);
+                    // Whether it had the web, not who started it: one doppel
+                    // started on its own reads it too unless switched off.
+                    let origin = research_origin(web, card_outside);
                     ledger.set_research(&id, report, origin, now);
                     // A fix it recommends is only marked: the developer
                     // starts it. "Not a real problem" closes the card.
@@ -4396,15 +4403,17 @@ impl DoppelService {
             .map_or(0, |r| r.iter().filter(|(s, _)| s == slug).count())
     }
 
-    /// The run for an investigation, and the daily cap it keeps to (`None`:
-    /// the user asked, no cap).
+    /// The run for an investigation, the daily cap it keeps to (`None`: the
+    /// user asked, no cap), and whether it may use the web
+    /// (`raum_core::doppel::research_web`: a click always, one doppel starts
+    /// on its own unless the project switched that off).
     fn plan_research<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         slug: &str,
         what: &Research,
         manual: bool,
-    ) -> Result<(Job, Option<usize>), RunSkip> {
+    ) -> Result<PlannedResearch, RunSkip> {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let (cfg, project) = {
             let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
@@ -4485,9 +4494,10 @@ impl DoppelService {
             }
         };
         let scratch = self.run_dir(slug);
+        let web = research_web(manual, &cfg);
         let spec = headless_spec(
             harness,
-            research_mode(manual),
+            HeadlessMode::Research { web },
             cfg.strong
                 .model_override()
                 .or_else(|| harness_for(harness)?.default_model(ModelTier::Strong))
@@ -4498,15 +4508,25 @@ impl DoppelService {
             &scratch,
         )
         .ok_or(RunSkip::NoHarness)?;
-        Ok((
-            Job {
+        Ok(PlannedResearch {
+            job: Job {
                 harness,
                 spec,
                 scratch,
             },
-            (!manual).then_some(cfg.daily_strong_cap as usize),
-        ))
+            cap: (!manual).then_some(cfg.daily_strong_cap as usize),
+            web,
+        })
     }
+}
+
+/// An investigation ready to run ([`DoppelService::plan_research`]).
+struct PlannedResearch {
+    job: Job,
+    /// The daily cap it keeps to; `None` when the developer asked.
+    cap: Option<usize>,
+    /// It may search and read the web, so its report is outside text.
+    web: bool,
 }
 
 impl Default for DoppelService {
@@ -5414,6 +5434,15 @@ fn location_now(store: &ConfigStore, e: &MessageEffect, key: &str) -> Option<Str
             };
             Some(autonomy_label(value).to_string())
         }
+        Effect::WebOff { .. } => {
+            let on = if key == effects::EVERY_PROJECT {
+                store.read_config().ok()?.doppel.research_web
+            } else {
+                store.read_project(key).ok().flatten()?;
+                super::config_for_project(store, key).research_web
+            };
+            Some(effects::web_label(on).to_string())
+        }
         Effect::Instruction {
             text,
             watch,
@@ -5466,6 +5495,24 @@ fn write_location(
                 Ok(())
             } else {
                 set_project_autonomy_in(store, key, *capability, to)
+            }
+        }
+        // Off from the message; on again only from its Undo.
+        Effect::WebOff { .. } => {
+            let on = match value {
+                effects::WEB_ON => true,
+                effects::WEB_OFF => false,
+                other => return Err(format!("`{other}` is not on or off")),
+            };
+            if key == effects::EVERY_PROJECT {
+                let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+                if cfg.doppel.research_web != on {
+                    cfg.doppel.research_web = on;
+                    store.write_config(&cfg).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            } else {
+                set_project_research_web_in(store, key, on)
             }
         }
         Effect::Instruction {
@@ -6066,15 +6113,9 @@ pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
     Some(String::from_utf8_lossy(&text).lines().count().max(1))
 }
 
-/// The run an investigation is (plan 70 A7): with the web only on the
-/// developer's click (`manual`); one doppel starts on its own reads the
-/// project and nothing else, on every harness.
-pub(super) fn research_mode(manual: bool) -> HeadlessMode<'static> {
-    HeadlessMode::Research { web: manual }
-}
-
-/// Who stands behind an investigation's report: outside text when it read
-/// web pages or the card it was given was outside text, else the project.
+/// Who stands behind an investigation's report: outside text when it could
+/// read web pages (`web`, whoever started it) or the card it was given was
+/// outside text, else the project.
 pub(super) fn research_origin(web: bool, card_outside: bool) -> raum_core::doppel::Origin {
     raum_core::doppel::Origin::of_run(web || card_outside)
 }
@@ -6483,6 +6524,23 @@ fn set_project_autonomy_in(
     Ok(())
 }
 
+/// Write `[doppel] research_web` into project `slug`'s `project.toml`,
+/// keeping everything else in the file as it is.
+fn set_project_research_web_in(store: &ConfigStore, slug: &str, on: bool) -> Result<(), String> {
+    // Also refuses a slug that is not a plain directory name.
+    store
+        .read_project(slug)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown project")?;
+    let path = store.root.join("projects").join(slug).join("project.toml");
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let updated = raum_core::config::set_overlay_research_web(&raw, on)?;
+    if updated != raw {
+        raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn skip_text(skip: RunSkip) -> &'static str {
     match skip {
         RunSkip::Disabled => "doppel is off",
@@ -6879,20 +6937,29 @@ mod tests {
         assert_eq!(found.blob, approval::blob_of(b"project notes"));
     }
 
-    /// Plan 70 A7: an investigation the developer clicked keeps the web on
-    /// every harness and its report counts as outside text; one doppel
-    /// starts on its own has no web tool and its report is the project's
-    /// (unless the card was outside text already).
+    /// Plan 70 A7, revised by the owner on 2026-12-07: an investigation the
+    /// developer clicked keeps the web on every harness, and one doppel
+    /// starts on its own has it too unless the project switched it off
+    /// (`research_web = false`). Whoever started it, a report from a run
+    /// with the web counts as outside text; one without it is the
+    /// project's (unless the card was outside text already).
     #[test]
-    fn clicked_research_keeps_the_web_and_records_outside_origin() {
+    fn research_has_the_web_unless_switched_off_and_records_outside_origin() {
         use raum_core::doppel::Origin;
         const WEB: [&str; 5] = ["WebSearch", "WebFetch", "--search", "websearch", "webfetch"];
         let scratch = tempfile::tempdir().unwrap();
+        let default = DoppelConfig::default();
+        let opted_out = DoppelConfig {
+            research_web: false,
+            ..DoppelConfig::default()
+        };
         for h in HARNESSES {
-            let spec = |manual| {
+            let spec = |manual, cfg: &DoppelConfig| {
                 let mut spec = headless_spec(
                     h.kind(),
-                    research_mode(manual),
+                    HeadlessMode::Research {
+                        web: research_web(manual, cfg),
+                    },
                     None,
                     RESEARCH_SYSTEM_PROMPT,
                     "QUESTION",
@@ -6906,10 +6973,12 @@ mod tests {
                 }
                 format!("{spec:?}")
             };
-            let clicked = spec(true);
-            assert!(WEB.iter().any(|w| clicked.contains(w)), "{:?}", h.kind());
-            let automatic = spec(false);
-            assert!(!WEB.iter().any(|w| automatic.contains(w)), "{:?}", h.kind());
+            let web = |s: &str| WEB.iter().any(|w| s.contains(w));
+            for cfg in [&default, &opted_out] {
+                assert!(web(&spec(true, cfg)), "{:?} clicked", h.kind());
+            }
+            assert!(web(&spec(false, &default)), "{:?} on its own", h.kind());
+            assert!(!web(&spec(false, &opted_out)), "{:?} opted out", h.kind());
         }
         assert_eq!(research_origin(true, false), Origin::ModelFromOutsideText);
         assert_eq!(research_origin(false, true), Origin::ModelFromOutsideText);
@@ -6919,40 +6988,41 @@ mod tests {
             id: "aa0001".into(),
             ..raum_core::doppel::DoppelItem::default()
         });
-        ledger.set_research("aa0001", "report", research_origin(true, false), 1);
+        // Research doppel started on its own, with the web by default.
+        let own = research_origin(research_web(false, &default), false);
+        ledger.set_research("aa0001", "report", own, 1);
         assert!(ledger.items[0].research_is_outside());
-        ledger.set_research("aa0001", "report", research_origin(false, false), 2);
+        // The same where the project switched the web off.
+        let offline = research_origin(research_web(false, &opted_out), false);
+        ledger.set_research("aa0001", "report", offline, 2);
         assert!(!ledger.items[0].research_is_outside());
-        // `plan_research` and `research` use exactly these.
+        // `plan_research` picks the web this way, and `research` records the
+        // origin and the decision by it, not by who clicked.
         let source = include_str!("service.rs");
-        assert!(source.contains("            research_mode(manual),\n"));
-        assert!(source.contains("let origin = research_origin(manual, card_outside);"));
+        assert!(source.contains("        let web = research_web(manual, &cfg);\n"));
+        assert!(source.contains("            HeadlessMode::Research { web },\n"));
+        assert!(source.contains("let origin = research_origin(web, card_outside);"));
+        assert!(source.contains("self.record_decision(slug, &id, report, web, now_ms())"));
     }
 
-    /// What P6.6 left for after A7 (plan 60, plan 70 A7): a look's
-    /// escalation is research doppel starts on its own, so it runs
-    /// without the web; an exploration doppel starts on its own stays the
-    /// duty's triage-shaped step (code-checked findings, no web: evolve's
+    /// What P6.6 left for after A7 (plan 60, plan 70 A7 as revised on
+    /// 2026-12-07): a look's escalation is research doppel starts on its
+    /// own, so it has the web unless the project switched it off; an
+    /// exploration doppel starts on its own stays the duty's triage-shaped
+    /// step (code-checked findings, no web: evolve's
     /// `an_exploration_started_on_its_own_has_no_web`), and only the
     /// developer's ⋯ Explore runs research, with the web.
     #[test]
-    fn escalations_on_their_own_run_without_the_web_and_explore_only_on_a_click() {
+    fn escalations_on_their_own_follow_the_opt_out_and_explore_only_on_a_click() {
         let source = include_str!("service.rs");
         // The look's escalation: not a click.
         assert!(source.contains(
             "let what = Research::Item(escalation.item_id);\n                        if let \
              Err(skip) = svc.research(&handle, &owned, what, false).await {"
         ));
-        // `plan_research` picks the mode by the click alone …
-        assert!(source.contains("            research_mode(manual),\n"));
-        assert!(matches!(
-            research_mode(false),
-            HeadlessMode::Research { web: false }
-        ));
-        assert!(matches!(
-            research_mode(true),
-            HeadlessMode::Research { web: true }
-        ));
+        // `plan_research` picks the web from the click and the project's
+        // `research_web` …
+        assert!(source.contains("        let web = research_web(manual, &cfg);\n"));
         // … and an exploration is research only on a click.
         assert!(source.contains(
             "Research::Explore(duty_id) => {\n                // The web is the developer's \

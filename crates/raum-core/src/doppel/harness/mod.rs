@@ -524,7 +524,8 @@ impl RunRequest<'_> {
         matches!(self.mode, HeadlessMode::Research { .. })
     }
 
-    /// May use the web: a scout, and research the developer clicked.
+    /// May use the web: a scout, and research with the web (one the
+    /// developer clicked, or one doppel started where `research_web` is on).
     pub fn online(&self) -> bool {
         matches!(
             self.mode,
@@ -945,18 +946,33 @@ mod tests {
         }
     }
 
-    /// Plan 70 A7: an investigation doppel starts on its own gets no web
-    /// tool on any harness (Claude Code: neither offered nor allowed, and
-    /// refused besides; Codex: no `--search`; OpenCode: neither `webfetch`
-    /// nor `websearch`). One the developer clicked keeps the web.
+    /// Plan 70 A7 as the owner revised it on 2026-12-07: research doppel
+    /// starts on its own has the web by default on every harness, and the
+    /// developer's opt-out (`research_web = false`) takes every web tool
+    /// away from it (Claude Code: neither offered nor allowed, and refused
+    /// besides; Codex: no `--search`; OpenCode: neither `webfetch` nor
+    /// `websearch`). One the developer clicked keeps the web either way.
     #[test]
-    fn automatic_research_has_no_web_tools_on_any_harness() {
+    fn research_on_its_own_has_the_web_unless_switched_off_on_every_harness() {
+        use crate::config::DoppelConfig;
+        use crate::doppel::headless::research_web;
         const WEB: [&str; 5] = ["WebSearch", "WebFetch", "--search", "websearch", "webfetch"];
         const DENY: &str = "--disallowedTools";
+        let default = DoppelConfig::default();
+        let opted_out = DoppelConfig {
+            research_web: false,
+            ..DoppelConfig::default()
+        };
+        // (clicked, config) → web.
+        assert!(research_web(false, &default), "on its own: web by default");
+        assert!(!research_web(false, &opted_out), "on its own: the opt-out");
+        assert!(research_web(true, &default) && research_web(true, &opted_out));
         for h in HARNESSES {
-            let spec = |web| {
+            let spec = |clicked, cfg: &DoppelConfig| {
                 h.spec(&RunRequest {
-                    mode: HeadlessMode::Research { web },
+                    mode: HeadlessMode::Research {
+                        web: research_web(clicked, cfg),
+                    },
                     model: None,
                     system_prompt: "SYS",
                     prompt: "PROMPT",
@@ -971,9 +987,23 @@ mod tests {
                 let denied = denies.map(|i| s.args.remove(i)).unwrap_or_default();
                 (format!("{s:?}"), denied)
             };
-            let (off, denied) = offered(spec(false));
+            let has_web = |s: &str| WEB.iter().any(|w| s.contains(w));
+            // On its own, by default: the web.
+            let (own, _) = offered(spec(false, &default));
+            assert!(
+                has_web(&own),
+                "{:?} own research lost the web: {own}",
+                h.kind()
+            );
+            // On its own, switched off: no web tool offered, and a deny
+            // list, where there is one, names both.
+            let (off, denied) = offered(spec(false, &opted_out));
             for w in WEB {
-                assert!(!off.contains(w), "{:?} offline offers {w}: {off}", h.kind());
+                assert!(
+                    !off.contains(w),
+                    "{:?} opted out offers {w}: {off}",
+                    h.kind()
+                );
             }
             if !denied.is_empty() {
                 assert!(
@@ -982,12 +1012,15 @@ mod tests {
                     h.kind()
                 );
             }
-            let (on, _) = offered(spec(true));
-            assert!(
-                WEB.iter().any(|w| on.contains(w)),
-                "{:?} clicked research lost the web: {on}",
-                h.kind()
-            );
+            // Clicked: the web, whatever the opt-out says.
+            for cfg in [&default, &opted_out] {
+                let (clicked, _) = offered(spec(true, cfg));
+                assert!(
+                    has_web(&clicked),
+                    "{:?} clicked research lost the web: {clicked}",
+                    h.kind()
+                );
+            }
         }
     }
 

@@ -50,6 +50,10 @@ pub fn not_in_message(value: &str) -> String {
     format!("Not noted: `{value}` is not in your message, and I do not guess names.")
 }
 
+/// The `ask` op's `mode` that takes the web back from research doppel
+/// starts on its own ([`Effect::WebOff`]).
+pub const WEB_MODE: &str = "web";
+
 /// The ops an ingest can return that change something.
 const RECOGNISED: [&str; 13] = [
     "instruction",
@@ -473,6 +477,11 @@ fn effects_of(
         }
         "ask" => {
             let mode = word(op.mode.as_ref());
+            // Leaving the web out of what doppel starts on its own: a flag,
+            // not an autonomy, and only ever switched off from here.
+            if mode == WEB_MODE {
+                return Some(vec![new(Effect::WebOff { scope: f.scope })]);
+            }
             let capability = Capability::ALL.into_iter().find(|c| c.key() == mode)?;
             vec![new(Effect::Ask {
                 capability,
@@ -735,7 +744,8 @@ fn effects_of(
 /// fix) or a scope only a click may widen. What comes from pasted text, or
 /// answers text written outside the team, waits too. Tasks, asking again
 /// and verdicts never wait: they show themselves and Undo takes them back,
-/// and asking again only lowers. Of the project model, saying a note is
+/// and asking again (or leaving the web out) only lowers. Of the project
+/// model, saying a note is
 /// wrong always waits (it removes what doppel knows, and the model may name
 /// the wrong one), a note waits like a focus, and leaving a check out never
 /// does (it only takes from a question nobody answered yet). Declining
@@ -763,6 +773,7 @@ pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
         Effect::Focus { .. } | Effect::Promise { .. } | Effect::Support { .. } => unsure,
         Effect::Task { .. }
         | Effect::Ask { .. }
+        | Effect::WebOff { .. }
         | Effect::Verdict { .. }
         | Effect::Learned { .. } => false,
     }

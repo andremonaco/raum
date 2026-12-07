@@ -1076,7 +1076,8 @@ pub fn wants_fix(duty: &Duty) -> bool {
 
 /// The step said `fix` but code confirmed no place in the project for it,
 /// and investigations may start on their own here (plan 60 P6.3): one
-/// read-only investigation, without the web (plan 70 A7), once per head.
+/// read-only investigation, once per head. It has the web unless the
+/// project switched `research_web` off (plan 70 A7, revised 2026-12-07).
 #[must_use]
 pub fn wants_investigation(duty: &Duty, research: Autonomy) -> bool {
     let d = MaintainDetail::of(duty);

@@ -10,8 +10,9 @@
 //!   Nothing starts a fix here; the developer does, from the card.
 //! - **ask**: the duty waits on the developer's answer.
 //! - **unfounded**: the card is closed restorably and the duty is done. A
-//!   card raised from text written outside the project is never closed on
-//!   that word: the developer is asked to close it instead.
+//!   card raised from text written outside the project, or a report from a
+//!   run that could read web pages, is never closed on that word: the
+//!   developer is asked to close it instead.
 //! - no line: the developer is asked "Fix it, or close it?".
 //!
 //! A waiting decision settles when the card is acted on (a session took it,
@@ -107,9 +108,9 @@ pub struct Decision {
     pub verdict: Option<Verdict>,
     /// The line after the verdict; the question when there was none.
     pub line: String,
-    /// The card was raised from text written outside the project. Its
-    /// investigation may have been steered by that text, so "not a real
-    /// problem" does not close it on its own.
+    /// The card was raised from text written outside the project, or the
+    /// investigation could read web pages. It may have been steered by that
+    /// text, so "not a real problem" does not close it on its own.
     pub outside: bool,
 }
 
@@ -216,7 +217,8 @@ impl Decision {
 /// The decision duty for one finished investigation of `item`, opened at
 /// `now_ms`: done when code closes the card on it, else waiting on the
 /// developer. Its origin is the run's: a model that read the project, or
-/// one that read outside text when the card came from such text.
+/// one that read outside text when the card came from such text or the run
+/// could read web pages ([`Decision::outside`]).
 #[must_use]
 pub fn new_decision(item: &DoppelItem, decision: &Decision, now_ms: u64) -> NewDuty {
     let state = if decision.closes_card() {
@@ -238,7 +240,7 @@ pub fn new_decision(item: &DoppelItem, decision: &Decision, now_ms: u64) -> NewD
         evidence: vec![decision.evidence(now_ms)],
         result: Some(decision.result()),
         item_id: Some(item.id.clone()),
-        origin: Origin::of_run(item.outside_input),
+        origin: Origin::of_run(item.outside_input || decision.outside),
         observed_at_ms: now_ms,
         ..NewDuty::default()
     }
