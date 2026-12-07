@@ -342,9 +342,6 @@ forgetting it; it does not pick it up from your files again, and checks
 built from it pause until you undo that. "Not the az one" leaves that check
 out of the checks it is asking to run. No message lets it run a check: only
 **Allow** under its question does.
-"Don't check releases that way" stops it checking releases against the
-steps it learned. Only
-**Allow** agrees to such steps.
 
 Under such a question are its answers ("Investigate" / "Not now", "Stop
 watching" / "Keep watching" for pasted text, and for an instruction that
@@ -694,8 +691,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   grouped by where they come from, with the ones not confirmed yet marked
   as such. A session that fixes something gets only the lessons about how
   you want work done that come from what you typed. You see them under
-  *What it has learned about you*, where each can be forgotten with its
-  **×**; a reflection says nothing in the chat. To correct a lesson, say
+  *What it has learned about you*, where each can be forgotten with
+  **forget**; a reflection says nothing in the chat. To correct a lesson, say
   so in your own words, best as an answer to the weekly message: doppel
   thinks it over at once, and what you say outranks everything the lesson
   rested on, so it drops the lesson or rewrites it. A lesson switches nothing off; it shifts what doppel
@@ -1153,8 +1150,10 @@ dumps, and output stripped of credentials before anything keeps it.
 You give instructions by writing them to doppel and take them back the same
 way ("you can flag Dependabot PRs again"); ask it what it was told and it
 lists them — yours for this project, the ones it learned, and the ones for
-all projects. Instructions that make it watch or raise less, and taking one
-back, are confirmed with one click. An instruction is for the project you
+all projects. An instruction, and taking one back, applies at once, with
+**Undo** in the **⋯** menu of the line that says so; only one that looks
+pasted, or that answers a card written from outside text, waits for a
+click (see [What a message changes](#the-chat)). An instruction is for the project you
 wrote to; it is for all projects when you wrote to **@all** or chose **All
 projects** on its question, never because of how it was worded. An
 instruction that names a whole watch switches that watch off
@@ -1462,10 +1461,8 @@ card, already on a card, covered by a session that is working, already
 followed by doppel, done, or nothing to do. A look that leaves one out is not
 used, and the entries are looked at again.
 
-When you open the chat after six hours or more away, it starts with one
-sentence on what happened in between. raum also remembers when you left —
-the window lost focus, or raum quit while you were in it — so coming back
-can be met with a briefing of what doppel raised, what got handled and how
+raum remembers when you left — the window lost focus, or raum quit while
+you were in it — so coming back can be met with a briefing of what doppel raised, what got handled and how
 (a merged pull request, a session, handled elsewhere, dismissed), which pull
 requests merged, what it checked and what it could not see, and what that
 cost. Looks and cost in that briefing cover at most the last two days (the
@@ -1602,7 +1599,7 @@ and their cost. Claude Code and OpenCode report the cost of each run; Codex
 reports tokens only, so raum estimates its cost from those tokens at list
 price.
 
-Sessions started from doppel — a card's ▶, "Fix in a worktree", or a fix it
+Sessions started from doppel — **Start a session here**, **Fix in a worktree**, or a fix it
 dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
@@ -1750,7 +1747,8 @@ pull request; if a reviewer changes something, the new commit is reviewed
 again. A fix you click on an agent that cannot be kept from pushing is your
 own session: raum does not push it. When the fix
 changes how CI runs, how releases are published, what your agents read, git
-hooks or doppel's settings, or when it was based on outside text, doppel asks
+hooks or doppel's settings, adds something that looks like a secret, or
+when it was based on outside text, doppel asks
 you first, and Allow pushes that one commit. If none of your agents can run
 in such a sandbox, doppel does not start fixes itself; the card recommends
 the fix, and a click starts it as your own session.
@@ -1869,8 +1867,8 @@ auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 # model   = "gpt-6.2-sol"
 ```
 
-Pause a single project from the thread's menu; that is stored in the
-project's ledger, not in `config.toml`.
+Switching a single project off in Settings → doppel pauses it there; that
+is stored in the project's ledger, not in `config.toml`.
 
 `ideas_days` is a leftover you set by hand: without a focus, doppel asks for
 general ideas every that many days. With a focus it explores toward that
@@ -1893,7 +1891,7 @@ this order:
 ```toml
 [doppel]
 enabled               = false           # off for this project
-paused                = true            # like the thread's pause
+paused                = true            # like switching the project off in Settings
 max_open              = 3
 quiet_secs            = 90
 heartbeat_minutes     = 60              # 0 = no heartbeat here
@@ -2007,10 +2005,10 @@ ledger that no longer parses is moved to the `quarantine` table.
   recovered while raum was closed is not seen. A small helper that would
   keep following what comes due while raum is closed is planned, not
   built.
-- doppel starts a fix itself, on its own or from your click, only with an
-  agent it can keep from pushing: today only Codex. With only Claude Code
-  or OpenCode installed, a fix is always a brief for you to start in your
-  own session.
+- doppel starts a fix on its own only with an agent it can keep from
+  pushing: today only Codex. With only Claude Code or OpenCode installed, a
+  fix starts on your click, as a session with your own flags, and you push
+  it yourself.
 - Errors are read from Kubernetes, Fly, Application Insights and Log
   Analytics only. Sentry, Datadog, New Relic, Grafana, Prometheus,
   CloudWatch, OpenTelemetry collectors and uptime monitors come later.
@@ -2071,7 +2069,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   (where a project stands), `settings-modal/doppel-understanding.tsx` (how
   doppel understands a project), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
-  `doppel-sources.tsx` (custom watches, routines, consent, project settings),
   `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
 
 `RAUM_DOPPEL_LIVE=claude-code|codex|opencode cargo test -p raum doppel -- --ignored`
@@ -2096,7 +2093,7 @@ polls every built-in watch read-only against that repository with your own
 public repository's real payloads.
 
 Changes to the look's prompt are measured with the replay set in
-`src-tauri/src/commands/doppel/service/replay/`: 29 hand-written cases in
+`src-tauri/src/commands/doppel/service/replay/`: 28 hand-written cases in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
 shown, no planted secret, and a schema that asks for a decision on exactly the
@@ -2104,8 +2101,8 @@ case's inputs; `replay_pipeline_runs_on_canned_answers` applies and scores the
 canned answers in `replay_cases/canned/`. The replay keeps two snapshots of
 the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt of
 44589c8 and is never rewritten: every case is a look there, and cases 26 to
-29 are not in it. `current/` is what the code renders now: a chat case (20 to
-29) is read the way a message is, a case with only outside text goes to the
+28 are not in it. `current/` is what the code renders now: a chat case (20 to
+28) is read the way a message is, a case with only outside text goes to the
 outside run, the rest are looks. A test fails when the code renders something
 else; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
 `the_current_snapshot_is_what_the_code_renders` rewrites it, so a prompt

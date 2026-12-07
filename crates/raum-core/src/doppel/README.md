@@ -72,8 +72,9 @@ Each names the code that enforces it. Never loosen one without a test.
 - Keep the "Preview" mark in the chat header and the docs.
 - One chat for all projects (`doppel-chat.tsx`), plain bubbles, actions in a
   message's ⋯ menu. Only a question doppel asks has buttons.
-- Settings → doppel holds the switch, the harness, the budget with a
-  read-only line of last week's cost, and the projects with a switch each.
+- Settings → doppel holds the switch, urgent desktop notifications, the
+  harness, the budget with a read-only line of last week's cost, and the
+  projects with a switch each.
   What doppel knows of a project is in that project's settings. Never add a
   behaviour toggle or a list of what it was told.
 - Where it is switched on, show `DOPPEL_USAGE_DISCLAIMER`.
