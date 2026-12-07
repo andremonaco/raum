@@ -25,8 +25,6 @@ pub struct Reads {
     pub branches: BTreeSet<String>,
     /// Worktrees whose revision is read.
     pub worktrees: BTreeSet<String>,
-    /// Commits whose workflow files are read (verify rows in step `ci`).
-    pub workflow_heads: BTreeSet<String>,
     /// The default branch and its runs.
     pub default_branch: bool,
     pub deployments: bool,
@@ -180,8 +178,6 @@ pub struct Seen {
     /// `(base, head)`: whether head includes base.
     pub contains: BTreeMap<(String, String), bool>,
     pub worktrees: BTreeMap<String, Look<Revision>>,
-    /// Head → `(path, text)` of its `.github/workflows/*`.
-    pub workflows: BTreeMap<String, Look<Vec<(String, String)>>>,
     /// Pull request number → merge commit, where the item lacked it.
     pub merge_commits: BTreeMap<u64, Option<String>>,
     /// The newest deployment per environment.
@@ -191,6 +187,20 @@ pub struct Seen {
     pub replied: BTreeSet<u64>,
     /// Subject → due date, from the situation's promises.
     pub due_for: BTreeMap<String, u64>,
+}
+
+impl Seen {
+    /// Whether `head` includes `base`: the same commit, or this beat saw it
+    /// ([`Seen::contains`]).
+    #[must_use]
+    pub fn includes(&self, base: &str, head: &str) -> bool {
+        base == head
+            || self
+                .contains
+                .get(&(base.to_string(), head.to_string()))
+                .copied()
+                .unwrap_or(false)
+    }
 }
 
 /// Whether the engine steps duties of this kind. Conditions are synced on
@@ -273,16 +283,16 @@ pub fn reads(
 }
 
 /// `(base, head)` pairs whose ancestry the verify and fix duties need, once
-/// the beat's runs and deployments are in.
+/// the beat's runs and deployments are in: a verify duty asks about the one
+/// run a look named for it ([`verify::pair`]).
 #[must_use]
 pub fn pairs_to_check(store: &DoppelStore, slug: &str, seen: &Seen) -> Vec<(String, String)> {
-    let duties = store.duties(slug, DutyFilter::All);
-    let receipts = verify::receipts(&duties);
+    let duties = store.duties(slug, DutyFilter::Live);
     let mut pairs: Vec<(String, String)> = duties
         .iter()
         .filter(|d| d.state.is_live())
         .flat_map(|d| match d.kind {
-            DutyKind::Verify => verify::pairs(d, &seen.ci, &receipts),
+            DutyKind::Verify => verify::pair(d).into_iter().collect(),
             DutyKind::Fix => fix::pairs(d, seen),
             DutyKind::Condition
             | DutyKind::Decision
@@ -318,26 +328,16 @@ pub fn advance(
     ledger: &Ledger,
     seen: &Seen,
 ) -> Result<Vec<Tell>, StoreError> {
-    let all = store.duties(slug, DutyFilter::All);
-    let receipts = verify::receipts(&all);
-    let held = fix::held(&all);
+    let held = fix::held(&store.duties(slug, DutyFilter::All));
     advance_with(store, slug, ledger, seen, &|duty, ledger, seen| {
-        step_kind(duty, ledger, seen, &receipts, &held)
+        step_kind(duty, ledger, seen, &held)
     })
 }
 
-/// `receipts`: the settled verify duties a session's own words closed
-/// ([`verify::receipts`]); `held`: the items whose push waits for the
-/// developer ([`fix::held`]).
-fn step_kind(
-    duty: &Duty,
-    ledger: &Ledger,
-    seen: &Seen,
-    receipts: &[Duty],
-    held: &BTreeSet<String>,
-) -> Step {
+/// `held`: the items whose push waits for the developer ([`fix::held`]).
+fn step_kind(duty: &Duty, ledger: &Ledger, seen: &Seen, held: &BTreeSet<String>) -> Step {
     match duty.kind {
-        DutyKind::Verify => verify::step(duty, ledger, seen, receipts),
+        DutyKind::Verify => verify::step(duty, ledger, seen),
         DutyKind::Fix => fix::step(duty, ledger, seen, held),
         DutyKind::Decision => decision::step(duty, ledger, seen),
         DutyKind::Publish => super::publish::step(duty, ledger, seen),

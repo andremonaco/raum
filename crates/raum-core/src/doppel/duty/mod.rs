@@ -10,8 +10,8 @@
 //! The record is stored in the `duties` table ([`DoppelStore::open_duty`],
 //! [`DoppelStore::update_duty`], [`DoppelStore::duties`]); this module holds
 //! the types and the pure rules: subjects and ids, the revision of a
-//! worktree, check keys, when a duty tells the developer, and the budget a
-//! paid step's gate reads. [`engine`] steps the live duties once a beat;
+//! worktree, when a duty tells the developer, and the budget a paid step's
+//! gate reads. [`engine`] steps the live duties once a beat;
 //! [`condition`] keeps the standing failures (gap 1); [`verify`], [`fix`]
 //! and [`decision`] are the per-kind steps. [`work`] holds what the five
 //! kinds beyond them share (an issue, a hard dependency update, a tidy
@@ -80,8 +80,6 @@ const BACKOFF_FIRST_MS: u64 = 30 * MINUTE_MS;
 const BACKOFF_MAX_MS: u64 = 6 * HOUR_MS;
 /// Paid attempts after which a duty step is no longer started.
 const MAX_ATTEMPTS: u32 = 3;
-/// Longest check key.
-const MAX_CHECK_KEY: usize = 60;
 
 /// What kind of thing is owed. Later packages add kinds as variants plus a
 /// step of their own; a row of a kind this build does not know loads as
@@ -329,9 +327,6 @@ pub struct Anchor {
     /// Verify: the one check, as the session named it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
-    /// Verify: [`check_key`] of `check`, part of the subject.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check_key: Option<String>,
     /// Fix: where a deployment is owed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
@@ -702,15 +697,15 @@ pub fn duty_id(kind: DutyKind, subject: &str, now_ms: u64) -> String {
 }
 
 /// One obligation per check, worktree and revision:
-/// `verify:<worktree>@<head>[+dirty]#<check key>`, or `@unknown` outside
-/// git.
+/// `verify:<worktree>@<head>[+dirty]#<check>`, or `@unknown` outside git;
+/// `check` as the session said it (`verify::VerifyClaim::key`).
 #[must_use]
-pub fn verify_subject(worktree: &str, revision: Option<&Revision>, check_key: &str) -> String {
+pub fn verify_subject(worktree: &str, revision: Option<&Revision>, check: &str) -> String {
     let at = revision.map_or_else(
         || "unknown".to_string(),
         |r| format!("{}{}", r.head, if r.dirty { "+dirty" } else { "" }),
     );
-    format!("verify:{worktree}@{at}#{check_key}")
+    format!("verify:{worktree}@{at}#{check}")
 }
 
 /// A fix is owed once per dispatch.
@@ -774,40 +769,6 @@ pub fn parse_revision(porcelain_v2: &str) -> Option<Revision> {
         head: head?,
         dirty,
     })
-}
-
-/// One key for one check however a session words it: lowercase, letters,
-/// digits and `:._/-` kept, any other mark a space, spaces collapsed, a
-/// leading "the" and a trailing "tests", "suite" or "checks" dropped while
-/// other words remain, at most 60 characters. "The E2E tests" and "e2e" are
-/// one key; a command ("cargo test") stays as it is. A wording it does not
-/// join leaves two keys, so a receipt for one never settles the other.
-#[must_use]
-pub fn check_key(note: &str) -> String {
-    let cleaned: String = note
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, ':' | '.' | '_' | '/' | '-') {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let mut words: Vec<&str> = cleaned.split_whitespace().collect();
-    if words.len() > 1 && words[0] == "the" {
-        words.remove(0);
-    }
-    if words.len() > 1 && matches!(words[words.len() - 1], "tests" | "suite" | "checks") {
-        words.pop();
-    }
-    let key = words.join(" ");
-    key.chars()
-        .take(MAX_CHECK_KEY)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
 }
 
 // ---- telling the developer ---------------------------------------------

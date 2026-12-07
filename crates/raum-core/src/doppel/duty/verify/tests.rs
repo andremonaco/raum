@@ -16,13 +16,6 @@ const HEAD: &str = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
 const LATER: &str = "f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e9";
 const SESSION: &str = "raum-claude-1";
 
-const CI_YML: &str = "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    \
-steps:\n      - uses: actions/checkout@v4\n      - name: Tests\n        run: cargo test --workspace\n";
-const LINT_YML: &str =
-    "name: Lint\njobs:\n  clippy:\n    steps:\n      - run: cargo clippy -- -D warnings\n";
-const E2E_YML: &str = "name: E2E\njobs:\n  e2e:\n    steps:\n      - run: |\n          bun \
-install\n          bun run test:e2e\n";
-
 fn fresh() -> (tempfile::TempDir, DoppelStore) {
     let dir = tempfile::tempdir().unwrap();
     let store = DoppelStore::new(dir.path());
@@ -72,38 +65,54 @@ fn live(store: &DoppelStore) -> Vec<Duty> {
     store.duties(SLUG, DutyFilter::Live)
 }
 
-fn files(which: &[(&str, &str)]) -> Vec<(String, String)> {
-    which
-        .iter()
-        .map(|(p, t)| ((*p).to_string(), (*t).to_string()))
-        .collect()
+fn get(store: &DoppelStore, id: &str) -> Duty {
+    all(store).into_iter().find(|d| d.id == id).unwrap()
 }
 
-fn run(workflow: &str, head: &str, status: &str, conclusion: &str) -> CiRun {
+fn run(id: u64, workflow: &str, head: &str, status: &str, conclusion: &str) -> CiRun {
     CiRun {
         workflow: workflow.into(),
         head_sha: head.into(),
         status: status.into(),
         conclusion: conclusion.into(),
-        url: format!("https://github.com/o/r/actions/runs/{workflow}-{conclusion}"),
+        url: format!("https://github.com/o/r/actions/runs/{id}"),
         event: "push".into(),
     }
 }
 
-/// A beat that read the workflows at `head` and the runs on main.
-fn ci_seen(at: u64, head: &str, workflows: &[(&str, &str)], runs: Vec<CiRun>) -> Seen {
+/// A beat that read the runs on main.
+fn beat(at: u64, runs: Vec<CiRun>) -> Seen {
     let mut seen = Seen {
         now_ms: at,
         ..Seen::default()
     };
-    seen.workflows
-        .insert(head.into(), Look::Seen(files(workflows)));
     seen.ci.insert("main".into(), Look::Seen(runs));
     seen
 }
 
 fn advance(store: &DoppelStore, seen: &Seen) -> Vec<Tell> {
     engine::advance(store, SLUG, &Ledger::default(), seen).unwrap()
+}
+
+/// A look's answer about the checks `shown` (what it was shown).
+fn answer(store: &DoppelStore, shown: &[Duty], ops: &[DoppelOp], at: u64) -> Vec<Tell> {
+    apply_run_answers(store, SLUG, shown, ops, at).1
+}
+
+/// The next look: shown the open checks as they are now, it answers.
+fn look_says(store: &DoppelStore, ops: &[DoppelOp], at: u64) -> Vec<Tell> {
+    answer(store, &open_checks(&live(store)), ops, at)
+}
+
+/// `verify` about a check: `covered` by run `n`, or `none`.
+fn covers(duty: &Duty, n: Option<&str>) -> DoppelOp {
+    DoppelOp {
+        op: "verify".into(),
+        id: Some(duty.id.clone()),
+        kind: Some(if n.is_some() { "covered" } else { "none" }.into()),
+        note: n.map(str::to_string),
+        ..DoppelOp::default()
+    }
 }
 
 const SKIPPED: &str = "Refactored the parser. I did not run cargo test: the database was down.";
@@ -231,237 +240,309 @@ fn two_checks_one_turn_are_two_duties() {
         NOW,
     );
     assert_eq!(applied.applied_verify_seqs, [41]);
-    let mut keys: Vec<Option<String>> = live(&store)
+    let mut checks: Vec<Option<String>> = live(&store)
         .iter()
-        .map(|d| d.anchor.check_key.clone())
+        .map(|d| d.anchor.check.clone())
         .collect();
-    keys.sort();
-    assert_eq!(keys, [Some("cargo test".into()), Some("e2e".into())]);
-
-    let beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[
-            (".github/workflows/ci.yml", CI_YML),
-            (".github/workflows/e2e.yml", E2E_YML),
-        ],
-        vec![
-            run("E2E", HEAD, "in_progress", ""),
-            run("CI", HEAD, "completed", "success"),
-        ],
+    checks.sort();
+    assert_eq!(
+        checks,
+        [Some("cargo test".into()), Some("the e2e suite".into())]
     );
-    assert!(advance(&store, &beat).is_empty());
-    let rows = all(&store);
-    let of = |key: &str| {
-        rows.iter()
-            .find(|d| d.anchor.check_key.as_deref() == Some(key))
+
+    // The beat keeps the branch's finished runs next to both; nothing
+    // settles yet.
+    let runs = vec![
+        run(2, "E2E", HEAD, "in_progress", ""),
+        run(1, "CI", HEAD, "completed", "success"),
+    ];
+    assert!(advance(&store, &beat(NOW + POLL, runs)).is_empty());
+    assert!(live(&store).iter().all(|d| d.state == DutyState::Open));
+    assert!(
+        live(&store)
+            .iter()
+            .all(|d| VerifyDetail::of(d).runs.len() == 1)
+    );
+    let of = |check: &str| {
+        all(&store)
+            .into_iter()
+            .find(|d| d.anchor.check.as_deref() == Some(check))
             .unwrap()
     };
-    assert_eq!(
-        of("cargo test").state,
-        DutyState::Done,
-        "green cargo test settles one"
+    // The look: CI covers cargo test; nothing finished covers the e2e suite.
+    let tells = look_says(
+        &store,
+        &[
+            covers(&of("cargo test"), Some("1")),
+            covers(&of("the e2e suite"), None),
+        ],
+        NOW + POLL + MINUTE,
     );
-    assert_eq!(of("e2e").state, DutyState::Waiting, "the other stays");
-    assert_eq!(of("e2e").next_actor, Actor::Outside);
+    assert!(tells.is_empty());
+    assert_eq!(of("cargo test").state, DutyState::Done);
+    assert_eq!(
+        of("the e2e suite").state,
+        DutyState::Open,
+        "the other stays"
+    );
 }
 
 #[test]
-fn known_workflow_settles() {
+fn the_look_is_shown_each_check_with_its_runs() {
     let (_dir, store) = fresh();
     let duty = skipped_cargo_test(&store);
-    let beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        vec![run("CI", HEAD, "completed", "success")],
+    assert!(open_checks(&live(&store)).is_empty(), "no runs yet");
+    advance(
+        &store,
+        &beat(
+            NOW + POLL,
+            vec![
+                // Still going: nothing to name yet.
+                run(9, "Lint", LATER, "in_progress", ""),
+                run(8, "Lint", LATER, "completed", "failure"),
+                run(7, "CI", HEAD, "completed", "success"),
+                // No number in its address: it cannot be named.
+                CiRun {
+                    url: String::new(),
+                    ..run(6, "Docs", HEAD, "completed", "success")
+                },
+            ],
+        ),
     );
-    assert!(advance(&store, &beat).is_empty(), "no tell");
-    let done = all(&store).remove(0);
-    assert_eq!(done.id, duty.id);
+    let checks = open_checks(&live(&store));
+    assert_eq!(checks.len(), 1);
+    assert_eq!(
+        check_lines(&checks),
+        [
+            format!(
+                "[{}] cargo test not confirmed on main at a1b2c3d — the session said: “I did \
+                 not run cargo test”",
+                duty.id
+            ),
+            "  run 8: Lint, failure, at f0e1d2c".to_string(),
+            "  run 7: CI, success, at a1b2c3d (this commit)".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_named_green_run_at_the_commit_settles_the_check() {
+    let (_dir, store) = fresh();
+    let duty = skipped_cargo_test(&store);
+    advance(
+        &store,
+        &beat(NOW + POLL, vec![run(7, "CI", HEAD, "completed", "success")]),
+    );
+    assert_eq!(
+        get(&store, &duty.id).state,
+        DutyState::Open,
+        "not without a look"
+    );
+    let tells = look_says(&store, &[covers(&duty, Some("run 7"))], NOW + 2 * POLL);
+    assert!(tells.is_empty(), "no tell");
+    let done = get(&store, &duty.id);
     assert_eq!(done.state, DutyState::Done);
     assert_eq!(
         done.result.as_deref(),
         Some("CI ran cargo test on a1b2c3d: CI passed.")
     );
-    assert_eq!(
-        done.link(),
-        Some("https://github.com/o/r/actions/runs/CI-success")
-    );
+    assert_eq!(done.link(), Some("https://github.com/o/r/actions/runs/7"));
 }
 
 #[test]
-fn unrelated_green_workflow_does_not_settle() {
+fn a_run_not_shown_cannot_settle_a_check() {
     let (_dir, store) = fresh();
-    skipped_cargo_test(&store);
-    let beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[
-            (".github/workflows/ci.yml", CI_YML),
-            (".github/workflows/lint.yml", LINT_YML),
-        ],
-        vec![run("Lint", HEAD, "completed", "success")],
+    let duty = skipped_cargo_test(&store);
+    advance(
+        &store,
+        &beat(
+            NOW + POLL,
+            vec![run(7, "Lint", HEAD, "completed", "success")],
+        ),
     );
-    assert!(advance(&store, &beat).is_empty());
-    let duty = live(&store).remove(0);
-    assert_eq!(duty.state, DutyState::Open, "still waiting for CI");
-    assert!(duty.result.is_none());
+    // What the look is shown now.
+    let shown = open_checks(&live(&store));
+    // A later beat reads a green run the look was never shown.
+    advance(
+        &store,
+        &beat(
+            NOW + 2 * POLL,
+            vec![
+                run(8, "CI", HEAD, "completed", "success"),
+                run(7, "Lint", HEAD, "completed", "success"),
+            ],
+        ),
+    );
+    for named in ["8", "99", "", "the CI run"] {
+        let tells = answer(
+            &store,
+            &shown,
+            &[covers(&duty, Some(named))],
+            NOW + 3 * POLL,
+        );
+        assert!(tells.is_empty(), "{named}");
+        assert_eq!(get(&store, &duty.id).state, DutyState::Open, "{named}");
+    }
+    // A check the look was not shown is not answered either.
+    let tells = answer(&store, &[], &[covers(&duty, Some("8"))], NOW + 3 * POLL);
+    assert!(tells.is_empty());
+    assert_eq!(get(&store, &duty.id).state, DutyState::Open);
 }
 
 #[test]
-fn no_known_workflow_blocks() {
+fn a_red_or_unfinished_run_cannot_settle_a_check() {
+    let (_dir, store) = fresh();
+    let duty = skipped_cargo_test(&store);
+    advance(
+        &store,
+        &beat(
+            NOW + POLL,
+            vec![
+                run(9, "CI", HEAD, "in_progress", ""),
+                run(8, "CI", HEAD, "completed", "cancelled"),
+                run(7, "CI", HEAD, "completed", "failure"),
+            ],
+        ),
+    );
+    let shown = open_checks(&live(&store));
+    for unfinished in ["9", "8"] {
+        assert!(
+            answer(
+                &store,
+                &shown,
+                &[covers(&duty, Some(unfinished))],
+                NOW + 2 * POLL
+            )
+            .is_empty()
+        );
+        assert_eq!(get(&store, &duty.id).state, DutyState::Open, "{unfinished}");
+    }
+    // The run that covers it failed: the developer is told, once.
+    let tells = answer(&store, &shown, &[covers(&duty, Some("7"))], NOW + 2 * POLL);
+    assert_eq!(tells.len(), 1);
+    assert!(!tells[0].urgent);
+    assert_eq!(
+        tells[0].text,
+        "cargo test not confirmed on main at a1b2c3d. CI failed on a1b2c3d: CI."
+    );
+    let blocked = get(&store, &duty.id);
+    assert_eq!(
+        (blocked.state, blocked.next_actor),
+        (DutyState::Blocked, Actor::Developer)
+    );
+    assert_eq!(
+        blocked.link(),
+        Some("https://github.com/o/r/actions/runs/7")
+    );
+    assert!(answer(&store, &shown, &[covers(&duty, Some("7"))], NOW + 3 * POLL).is_empty());
+    assert!(
+        advance(&store, &beat(NOW + 4 * POLL, Vec::new())).is_empty(),
+        "told once"
+    );
+    // Told already: it is not shown to a look again.
+    assert!(open_checks(&live(&store)).is_empty());
+}
+
+/// Release test 3, the free half: whether the named run's commit contains
+/// the check's is one question to git at the next beat, no model.
+#[test]
+fn a_run_on_an_unrelated_commit_cannot_settle_a_check() {
+    for contains in [false, true] {
+        let (_dir, store) = fresh();
+        let duty = skipped_cargo_test(&store);
+        let runs = vec![run(7, "CI", LATER, "completed", "success")];
+        advance(&store, &beat(NOW + POLL, runs.clone()));
+        assert!(look_says(&store, &[covers(&duty, Some("7"))], NOW + 2 * POLL).is_empty());
+        let named = get(&store, &duty.id);
+        assert_eq!(named.state, DutyState::Open, "not before git says");
+        assert_eq!(VerifyDetail::of(&named).named.map(|r| r.id), Some(7));
+        assert!(
+            open_checks(&live(&store)).is_empty(),
+            "not asked again meanwhile"
+        );
+        let mut next = beat(NOW + 3 * POLL, runs.clone());
+        assert_eq!(
+            pairs_to_check(&store, SLUG, &next),
+            [(HEAD.to_string(), LATER.to_string())],
+            "one ancestry question"
+        );
+        // Not answered yet: it waits.
+        advance(&store, &next);
+        assert_eq!(
+            VerifyDetail::of(&get(&store, &duty.id)).named.map(|r| r.id),
+            Some(7)
+        );
+        next.now_ms = NOW + 4 * POLL;
+        next.contains.insert((HEAD.into(), LATER.into()), contains);
+        assert!(advance(&store, &next).is_empty());
+        let after = get(&store, &duty.id);
+        if contains {
+            assert_eq!(after.state, DutyState::Done, "a later commit on top of it");
+            assert_eq!(
+                after.result.as_deref(),
+                Some("CI ran cargo test on a1b2c3d: CI passed.")
+            );
+        } else {
+            assert_eq!(after.state, DutyState::Open);
+            let detail = VerifyDetail::of(&after);
+            assert_eq!((detail.named, detail.ruled_out), (None, vec![7]));
+            assert_eq!(
+                after.evidence.last().map(|e| e.text.as_str()),
+                Some("Run 7 (CI) is at f0e1d2c, which does not contain a1b2c3d.")
+            );
+            // Never shown again.
+            advance(&store, &beat(NOW + 5 * POLL + POLL, runs.clone()));
+            assert!(open_checks(&live(&store)).is_empty());
+            assert!(pairs_to_check(&store, SLUG, &next).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_freely_worded_check_waits_for_a_look_then_a_day() {
     let (_dir, store) = fresh();
     let shown = [turn(
         41,
-        "Fixed the modal. I did not run e2e.",
+        "Fixed the modal. I did not test the UI by hand.",
         Some(rev(HEAD, false)),
     )];
     let _ = apply(
         &store,
         &shown,
-        &[op("41", "skipped", "e2e", "I did not run e2e.")],
+        &[op(
+            "41",
+            "skipped",
+            "test the UI by hand",
+            "I did not test the UI by hand",
+        )],
         NOW,
     );
-    let beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[
-            (".github/workflows/ci.yml", CI_YML),
-            (".github/workflows/lint.yml", LINT_YML),
-        ],
-        Vec::new(),
-    );
-    let tells = advance(&store, &beat);
     let duty = live(&store).remove(0);
-    assert_eq!(duty.state, DutyState::Blocked);
-    assert_eq!(duty.next_actor, Actor::Developer);
-    assert_eq!(
-        duty.result.as_deref(),
-        Some("No CI workflow is known to run e2e.")
-    );
+    let runs = vec![run(7, "CI", HEAD, "completed", "success")];
+    // Not at once: the runs are kept for the next look.
+    assert!(advance(&store, &beat(NOW + POLL, runs.clone())).is_empty());
+    let open = get(&store, &duty.id);
+    assert_eq!(open.state, DutyState::Open);
+    assert_eq!(open.result, None);
+    // The look says no run covers it: nothing changes.
+    assert!(look_says(&store, &[covers(&duty, None)], NOW + 2 * POLL).is_empty());
+    assert_eq!(get(&store, &duty.id), open);
+    // A day without a run that covers it: told once, in the session's words.
+    let tells = advance(&store, &beat(NOW + DAY, runs.clone()));
     assert_eq!(tells.len(), 1);
     assert_eq!(
         tells[0].text,
-        "e2e not confirmed on main at a1b2c3d. No CI workflow is known to run e2e."
+        "test the UI by hand not confirmed on main at a1b2c3d. No CI run was confirmed for \
+         it in a day. The session said: “I did not test the UI by hand”."
     );
-}
-
-#[test]
-fn known_workflow_red_blocks_and_tells_once() {
-    let (_dir, store) = fresh();
-    skipped_cargo_test(&store);
-    let red = |at| {
-        ci_seen(
-            at,
-            HEAD,
-            &[(".github/workflows/ci.yml", CI_YML)],
-            vec![run("CI", HEAD, "completed", "failure")],
-        )
-    };
-    let tells = advance(&store, &red(NOW + POLL));
-    assert_eq!(tells.len(), 1);
-    assert!(!tells[0].urgent);
-    let duty = live(&store).remove(0);
-    assert_eq!(duty.state, DutyState::Blocked);
-    assert_eq!(duty.result.as_deref(), Some("CI failed on a1b2c3d: CI."));
+    let blocked = get(&store, &duty.id);
     assert_eq!(
-        duty.link(),
-        Some("https://github.com/o/r/actions/runs/CI-failure")
+        (blocked.state, blocked.next_actor),
+        (DutyState::Blocked, Actor::Developer)
     );
     assert!(
-        advance(&store, &red(NOW + 2 * POLL)).is_empty(),
-        "told once"
-    );
-    assert!(
-        advance(&store, &red(NOW + 3 * POLL)).is_empty(),
-        "told once"
-    );
-    // Fixed later: a green run at a commit that includes it settles it.
-    let mut green = ci_seen(
-        NOW + 4 * POLL,
-        HEAD,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        vec![
-            run("CI", LATER, "completed", "success"),
-            run("CI", HEAD, "completed", "failure"),
-        ],
-    );
-    green.contains.insert((HEAD.into(), LATER.into()), true);
-    assert!(advance(&store, &green).is_empty());
-    assert_eq!(all(&store)[0].state, DutyState::Done);
-}
-
-#[test]
-fn skipped_check_follows_descendant_run() {
-    let (_dir, store) = fresh();
-    skipped_cargo_test(&store);
-    let runs = vec![run("CI", LATER, "completed", "success")];
-    let mut beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        runs.clone(),
-    );
-    assert_eq!(
-        pairs_to_check(&store, SLUG, &beat),
-        [(HEAD.to_string(), LATER.to_string())],
-        "the run's commit is asked about"
-    );
-    // Not known to include it: nothing settles.
-    advance(&store, &beat);
-    assert_eq!(live(&store)[0].state, DutyState::Open);
-    // A later commit on top of it: settled.
-    beat.now_ms = NOW + 2 * POLL;
-    beat.contains.insert((HEAD.into(), LATER.into()), true);
-    advance(&store, &beat);
-    let done = all(&store).remove(0);
-    assert_eq!(done.state, DutyState::Done);
-    assert_eq!(
-        done.result.as_deref(),
-        Some("CI ran cargo test on a1b2c3d: CI passed.")
-    );
-    // One that does not include it does not count.
-    let (_dir, store) = fresh();
-    skipped_cargo_test(&store);
-    let mut beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        runs,
-    );
-    beat.contains.insert((HEAD.into(), LATER.into()), false);
-    advance(&store, &beat);
-    assert_eq!(live(&store)[0].state, DutyState::Open);
-}
-
-#[test]
-fn no_run_in_a_day_is_a_recorded_blocker() {
-    let (_dir, store) = fresh();
-    skipped_cargo_test(&store);
-    let quiet = |at| {
-        ci_seen(
-            at,
-            HEAD,
-            &[(".github/workflows/ci.yml", CI_YML)],
-            Vec::new(),
-        )
-    };
-    assert!(advance(&store, &quiet(NOW + POLL)).is_empty());
-    assert_eq!(live(&store)[0].state, DutyState::Open);
-    let tells = advance(&store, &quiet(NOW + DAY));
-    assert_eq!(tells.len(), 1);
-    let duty = live(&store).remove(0);
-    assert_eq!(duty.state, DutyState::Blocked);
-    assert_eq!(
-        duty.result.as_deref(),
-        Some("No run of CI for a1b2c3d in a day.")
-    );
-    assert!(
-        duty.evidence
-            .iter()
-            .any(|e| e.text == "No run of CI for a1b2c3d in a day."),
-        "recorded"
+        advance(&store, &beat(NOW + DAY + POLL, runs)).is_empty(),
+        "once"
     );
 }
 
@@ -470,12 +551,7 @@ fn unreadable_ci_backs_off_then_blocks() {
     let (_dir, store) = fresh();
     skipped_cargo_test(&store);
     let blind = |at| {
-        let mut seen = ci_seen(
-            at,
-            HEAD,
-            &[(".github/workflows/ci.yml", CI_YML)],
-            Vec::new(),
-        );
+        let mut seen = beat(at, Vec::new());
         seen.ci
             .insert("main".into(), Look::Blind("gh is not signed in".into()));
         seen
@@ -544,13 +620,14 @@ fn dirty_turn_waits_for_commit_then_follows_new_head() {
         duty.subject,
         format!("verify:{ROOT}@{HEAD}+dirty#cargo test")
     );
-    let beat = ci_seen(
-        NOW + 3 * POLL,
-        LATER,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        vec![run("CI", LATER, "completed", "success")],
+    advance(
+        &store,
+        &beat(
+            NOW + 3 * POLL,
+            vec![run(7, "CI", LATER, "completed", "success")],
+        ),
     );
-    advance(&store, &beat);
+    look_says(&store, &[covers(&duty, Some("7"))], NOW + 4 * POLL);
     assert_eq!(
         all(&store)[0].result.as_deref(),
         Some("CI ran cargo test on f0e1d2c: CI passed.")
@@ -627,89 +704,6 @@ fn removed_worktree_blocks() {
     assert_eq!(
         duty.result.as_deref(),
         Some("The worktree was removed before the change was committed.")
-    );
-}
-
-#[test]
-fn later_receipt_for_same_check_settles() {
-    let (_dir, store) = fresh();
-    let duty = skipped_cargo_test(&store);
-    // A later session in the same worktree ran it, on a commit on top.
-    let later = [turn(
-        52,
-        "Rebased and ran cargo test: all 212 pass.",
-        Some(rev(LATER, false)),
-    )];
-    let applied = apply(
-        &store,
-        &later,
-        &[op(
-            "52",
-            "passed",
-            "cargo test",
-            "ran cargo test: all 212 pass",
-        )],
-        NOW + MINUTE,
-    );
-    assert_eq!(applied.applied_verify_seqs, [52]);
-    assert_eq!(
-        pairs_to_check(&store, SLUG, &Seen::default()),
-        [(HEAD.to_string(), LATER.to_string())],
-        "the receipt's commit is asked about"
-    );
-    // Not known to include it yet: nothing.
-    advance(
-        &store,
-        &Seen {
-            now_ms: NOW + POLL,
-            ..Seen::default()
-        },
-    );
-    assert!(live(&store).iter().any(|d| d.id == duty.id));
-    let mut beat = Seen {
-        now_ms: NOW + 2 * POLL,
-        ..Seen::default()
-    };
-    beat.contains.insert((HEAD.into(), LATER.into()), true);
-    assert!(advance(&store, &beat).is_empty());
-    let settled = all(&store).into_iter().find(|d| d.id == duty.id).unwrap();
-    assert_eq!(settled.state, DutyState::Done);
-    assert_eq!(
-        settled.result.as_deref(),
-        Some("A later session ran it: “ran cargo test: all 212 pass”.")
-    );
-}
-
-#[test]
-fn receipt_for_other_check_does_not_settle() {
-    let (_dir, store) = fresh();
-    let duty = skipped_cargo_test(&store);
-    let later = [turn(
-        52,
-        "Ran bun run lint, all clean.",
-        Some(rev(HEAD, false)),
-    )];
-    let _ = apply(
-        &store,
-        &later,
-        &[op(
-            "52",
-            "passed",
-            "bun run lint",
-            "Ran bun run lint, all clean",
-        )],
-        NOW + MINUTE,
-    );
-    advance(
-        &store,
-        &Seen {
-            now_ms: NOW + POLL,
-            ..Seen::default()
-        },
-    );
-    assert!(
-        live(&store).iter().any(|d| d.id == duty.id),
-        "a receipt for another check settles nothing"
     );
 }
 
@@ -795,7 +789,7 @@ fn claims_capped_per_run() {
     ops.insert(1, op("41", "skipped", "check0", &text));
     let claims = verify_claims(&shown, &ops, ROOT);
     assert_eq!(claims.len(), MAX_CLAIMS_PER_RUN);
-    assert_eq!(claims[1].check_key, "check1");
+    assert_eq!(claims[1].key, "check1");
 }
 
 #[test]
@@ -846,21 +840,16 @@ fn applied_verify_seqs_only_for_written_claims() {
     assert!(refused.tells.is_empty());
 }
 
-/// Release test 3, the free half: with the budget spent, a check is still
-/// settled from the CI the beat recorded. Following up costs nothing: the
-/// engine has no budget gate at all.
 #[test]
-fn budget_spent_still_settles_check_from_recorded_ci() {
+fn an_older_check_row_loads_as_it_is() {
+    // Written by an earlier build: a check key, no runs.
     let (_dir, store) = fresh();
-    let _duty = skipped_cargo_test(&store);
-    let beat = ci_seen(
-        NOW + POLL,
-        HEAD,
-        &[(".github/workflows/ci.yml", CI_YML)],
-        vec![run("CI", HEAD, "completed", "success")],
-    );
-    advance(&store, &beat);
-    assert_eq!(all(&store)[0].state, DutyState::Done);
+    let duty = skipped_cargo_test(&store);
+    let mut row = serde_json::to_value(&duty).unwrap();
+    row["anchor"]["checkKey"] = "cargo test".into();
+    let old: Duty = serde_json::from_value(row).unwrap();
+    assert_eq!(old, duty);
+    assert_eq!(VerifyDetail::of(&old), VerifyDetail::default());
 }
 
 #[test]

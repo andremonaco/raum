@@ -629,8 +629,8 @@ fn the_chat_prompt_shows_where_the_project_stands_and_what_was_held_back() {
     let mut b = base(&ledger);
     b.situation = &stands;
     b.follows = Follows {
-        unjudged: &[],
         owed: &owed,
+        ..Follows::default()
     };
     let p = build_chat_prompt(
         &b,

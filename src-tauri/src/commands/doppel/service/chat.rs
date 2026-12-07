@@ -1378,6 +1378,7 @@ impl DoppelService {
             follows: raum_core::doppel::prompt::Follows {
                 unjudged: &[],
                 owed: &owed,
+                checks: &[],
             },
             cfg: Some(&cfg),
         };

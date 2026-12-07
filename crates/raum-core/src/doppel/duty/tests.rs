@@ -27,11 +27,11 @@ fn rev(head: &str, dirty: bool) -> Revision {
 #[test]
 fn two_checks_one_turn_are_two_subjects() {
     let r = rev("abc1234def", false);
-    let a = verify_subject("/w/app", Some(&r), &check_key("cargo test"));
-    let b = verify_subject("/w/app", Some(&r), &check_key("the e2e suite"));
+    let a = verify_subject("/w/app", Some(&r), "cargo test");
+    let b = verify_subject("/w/app", Some(&r), "the e2e suite");
     assert_ne!(a, b);
     assert_eq!(a, "verify:/w/app@abc1234def#cargo test");
-    assert_eq!(b, "verify:/w/app@abc1234def#e2e");
+    assert_eq!(b, "verify:/w/app@abc1234def#the e2e suite");
     // Outside git the revision is unknown, but still one per check.
     assert_eq!(
         verify_subject("/w/app", None, "e2e"),
@@ -41,35 +41,15 @@ fn two_checks_one_turn_are_two_subjects() {
 
 #[test]
 fn same_check_other_revision_is_a_new_subject() {
-    let key = check_key("cargo test");
-    let first = verify_subject("/w/app", Some(&rev("aaa", false)), &key);
-    let later = verify_subject("/w/app", Some(&rev("bbb", false)), &key);
-    let dirty = verify_subject("/w/app", Some(&rev("aaa", true)), &key);
-    let elsewhere = verify_subject("/w/other", Some(&rev("aaa", false)), &key);
+    let key = "cargo test";
+    let first = verify_subject("/w/app", Some(&rev("aaa", false)), key);
+    let later = verify_subject("/w/app", Some(&rev("bbb", false)), key);
+    let dirty = verify_subject("/w/app", Some(&rev("aaa", true)), key);
+    let elsewhere = verify_subject("/w/other", Some(&rev("aaa", false)), key);
     assert_ne!(first, later);
     assert_ne!(first, dirty);
     assert!(dirty.contains("@aaa+dirty#"));
     assert_ne!(first, elsewhere);
-}
-
-#[test]
-fn check_key_normalises() {
-    assert_eq!(check_key("The E2E tests"), "e2e");
-    assert_eq!(check_key("e2e"), "e2e");
-    assert_eq!(check_key("the e2e suite"), "e2e");
-    assert_eq!(check_key("cargo test"), "cargo test");
-    assert_eq!(check_key("`cargo test`"), "cargo test");
-    assert_eq!(check_key("  bun   run test:e2e "), "bun run test:e2e");
-    assert_eq!(
-        check_key("cargo test --workspace"),
-        "cargo test --workspace"
-    );
-    // A word alone is never dropped.
-    assert_eq!(check_key("tests"), "tests");
-    assert_eq!(check_key("the tests"), "tests");
-    assert_eq!(check_key("Lint checks"), "lint");
-    let long = check_key(&"x".repeat(200));
-    assert_eq!(long.chars().count(), 60);
 }
 
 #[test]

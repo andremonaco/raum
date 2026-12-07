@@ -186,7 +186,7 @@ its title.
 | ------- | -------------------- |
 | ideate  | Explorations toward your focus (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
-| build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
+| build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until a CI run a look names for it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
 | ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
@@ -431,13 +431,16 @@ Some things doppel does not just report; it keeps them until they are
 settled:
 
 - **A check a session did not run.** When an agent ends a turn saying it
-  skipped a check, doppel notes that check, the worktree and the commit,
-  uncommitted changes included. Each skipped check is followed on its own.
-  It is settled when a later session runs that check on the same work, or
-  when a CI workflow that runs that check passes at that commit; another
-  green workflow does not count. It says so in your next briefing. The
-  workflow fails, no CI workflow runs that check, nothing ran after a day,
-  or the session could not run it: one message, pinned until you answer it.
+  skipped a check, doppel notes that check in the session's words, the
+  worktree and the commit, uncommitted changes included. Each skipped check
+  is followed on its own. Once the change is committed, the next look is
+  shown the newest CI runs on its branch (workflow, result, commit) and
+  says which run covers the check, or that none does. raum settles it only
+  when that run was shown, passed, and ran at that commit or at a later one
+  that contains it; it says so in your next briefing. The run fails, no run
+  is confirmed for it within a day, or the session left it failing or could
+  not run it: one message in the session's words, pinned until you answer
+  it.
 - **A failure.** A red default branch, a failing deployment or health
   check, an open security alert or audit finding stays open until a watch
   that looked at it reports it gone. A watch doppel could not read, or one
@@ -562,8 +565,10 @@ doppel ("What doppel owes": waiting on you, doppel is following, an agent is
 on it, waiting on others, settled this week). A message about one of these
 has its own entries in its ⋯ menu (above), with **Already done** and **Not
 needed** where they apply. Following up uses
-`git` and `gh` only and costs nothing; it runs when the budget is spent. A
-message interrupts you only when something is about to miss its date.
+`git` and `gh` only and costs nothing; it runs when the budget is spent.
+Only which CI run covers a skipped check is said by a look, so with the
+budget spent such a check waits. A message interrupts you only when
+something is about to miss its date.
 
 ## The thread
 

@@ -204,6 +204,10 @@ pub struct Follows<'a> {
     /// owed in this project"; in a look only the checks and fixes, after
     /// the first rule.
     pub owed: &'a [String],
+    /// `duty::verify::check_lines`: in a look, the checks doppel follows
+    /// with the CI runs on their branch, under "# Checks and their CI
+    /// runs"; the look says which run covers each.
+    pub checks: &'a [String],
 }
 
 /// File a project can keep to tell doppel what to watch for and how to
@@ -694,6 +698,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // overall prompt cap cannot cut an input.
     let inputs = look_inputs_of(ctx);
     render_inputs(&mut p, &inputs, ctx);
+    render_checks(&mut p, ctx);
     let mut authority = render_shared(&mut p, ctx, OutsideText::AsReferences);
     let cfg = ctx.doppel_cfg();
     if ctx
@@ -1198,6 +1203,19 @@ fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>
     p.push('\n');
 }
 
+/// "# Checks and their CI runs": the checks doppel follows, each with the
+/// runs a look may name for it. Nothing when there are none.
+fn render_checks(p: &mut String, ctx: &ObserverContext<'_>) {
+    if ctx.follows.checks.is_empty() {
+        return;
+    }
+    p.push_str("# Checks and their CI runs — say for each which run covers it, with `verify`\n");
+    for line in ctx.follows.checks {
+        let _ = writeln!(p, "{line}");
+    }
+    p.push('\n');
+}
+
 /// The ops a look can use besides `add` (rule 2 of its job), each with what
 /// it needs.
 fn other_ops(ctx: &ObserverContext<'_>) -> String {
@@ -1219,6 +1237,15 @@ names it: the command when it gives one, e.g. \"cargo test\", \"bun run test:e2e
 `evidence` (one quote copied exactly from that final message). One `verify` per check. A turn \
 whose checks you report this way is `followed`, or `done` when every check passed.\n",
     );
+    if !ctx.follows.checks.is_empty() {
+        p.push_str(
+            "  When you are later shown the CI runs for that commit, say which run covers the \
+check, or that none does. Never call a check settled without a run you can name; if nothing \
+covers it after a day, the developer is told once. For each check under \"Checks and their CI \
+runs\": `id` (the check's id, `d…`), `kind` `covered` with `note` the run's number, or `kind` \
+`none`.\n",
+        );
+    }
     let escalate = match (ctx.may_research, ctx.may_fix) {
         (true, true) => "`research` or `fix`",
         (true, false) => "`research`",
