@@ -36,7 +36,7 @@ use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use raum_core::config::{DependabotMerge, DoppelConfig, REVIEW_GATE_STATUS_CONTEXT};
+use raum_core::config::{DependabotMerge, DoppelConfig};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::knowledge::redact_output;
 use raum_core::doppel::routines::parse_utc_offset;
@@ -84,7 +84,6 @@ pub struct DependabotPr {
     pub mergeable: bool,
     pub draft: bool,
     pub checks: Checks,
-    checks_before_gate: Checks,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -846,10 +845,6 @@ pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
                 mergeable: str_at(pr, &["mergeable"]) == "MERGEABLE",
                 draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
                 checks: rollup(checks),
-                checks_before_gate: rollup_checks(
-                    check_items(checks)
-                        .filter(|item| str_at(item, &["context"]) != REVIEW_GATE_STATUS_CONTEXT),
-                ),
             })
         })
         .collect()
@@ -1250,12 +1245,6 @@ pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
     pr.checks == Checks::Green && mergeable_dependabot_bump(pr, policy)
 }
 
-/// A pending status left by an interrupted review must not prevent the
-/// gate from seeing the candidate again. Actual merges still require green.
-pub fn can_enter_merge_gate(pr: &DependabotPr, policy: DependabotMerge) -> bool {
-    pr.checks_before_gate == Checks::Green && mergeable_dependabot_bump(pr, policy)
-}
-
 fn mergeable_dependabot_bump(pr: &DependabotPr, policy: DependabotMerge) -> bool {
     !pr.draft
         && pr.mergeable
@@ -1281,7 +1270,6 @@ mod tests {
             mergeable: true,
             draft: false,
             checks,
-            checks_before_gate: checks,
         }
     }
 
@@ -1474,22 +1462,6 @@ mod tests {
         assert!(numbers(DependabotMerge::Off).is_empty());
         assert_eq!(numbers(DependabotMerge::Patch), vec![1]);
         assert_eq!(numbers(DependabotMerge::Minor), vec![1, 2]);
-    }
-
-    #[test]
-    fn interrupted_review_does_not_prevent_a_candidate_from_reentering_the_gate() {
-        let prs = parse_dependabot_prs(&json!([{
-            "number": 7,
-            "title": "Bump a from 1.0.0 to 1.0.1",
-            "headRefOid": "1111111111111111111111111111111111111111",
-            "mergeable": "MERGEABLE",
-            "statusCheckRollup": [
-                { "status": "COMPLETED", "conclusion": "SUCCESS" },
-                { "context": REVIEW_GATE_STATUS_CONTEXT, "state": "PENDING" }
-            ]
-        }]));
-        assert!(can_enter_merge_gate(&prs[0], DependabotMerge::Patch));
-        assert!(!can_auto_merge(&prs[0], DependabotMerge::Patch));
     }
 
     #[test]

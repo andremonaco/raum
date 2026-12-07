@@ -3,10 +3,10 @@
  *
  * Top to bottom: the repo's deployments, one line per environment; this
  * branch's own pull request — title, one line each for
- * checks, review, merge and the review gate (a mark and the state in words),
+ * checks, review and merge (a mark and the state in words),
  * and the merge button — then the repo-wide sections: other pull requests
  * and releases. Each section is a single header line carrying a
- * summary, and detail (the checks by workflow, the gate's reviewers) sits
+ * summary, and detail (the checks by workflow) sits
  * behind the line it belongs to, so the view stays a short list until
  * something is opened or needs acting on.
  *
@@ -20,11 +20,9 @@ import {
   Component,
   For,
   Show,
-  createEffect,
   createMemo,
   createSignal,
   lazy,
-  onCleanup,
   Suspense,
   type ComponentProps,
   type JSX,
@@ -38,18 +36,6 @@ import {
   prsForProject,
   releasesForProject,
 } from "../../stores/githubStore";
-import {
-  gateActive,
-  gateBlocker,
-  gateBucket,
-  gateForPath,
-  gateForPr,
-  gateLabel,
-  gateLog,
-  rerunGate,
-  reviewerBucket,
-  skipGate,
-} from "../../stores/reviewGateStore";
 import { bucketDotClass } from "../../lib/githubAttention";
 import type {
   Check,
@@ -59,8 +45,6 @@ import type {
   PullRequest,
   PullRequestSummary,
   Release,
-  ReviewGate,
-  ReviewerRun,
 } from "../../lib/githubTypes";
 import { ChevronDownIcon, ChevronRightIcon, LoaderIcon } from "../icons";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "../ui/tooltip";
@@ -100,22 +84,14 @@ function mergeableNow(state: MergeStateStatus): boolean {
 
 /**
  * What the primary button says, what its tooltip explains, and whether it may
- * be pressed. `gate` is the review gate's objection, if it has one: it
- * outranks "mergeable" and "auto-merge" alike, because a PR is only mergeable
- * after the gate — queueing the merge for later would merge around it.
+ * be pressed.
  */
-function mergeAction(
-  pr: PullRequest,
-  gate: string | null,
-): { label: string; hint: string; disabled: boolean } {
+function mergeAction(pr: PullRequest): { label: string; hint: string; disabled: boolean } {
   if (pr.mergeStateStatus === "DIRTY") {
     return { label: "Conflicts", hint: `Rebase onto ${pr.baseRefName} first`, disabled: true };
   }
   if (pr.isDraft || pr.mergeStateStatus === "DRAFT") {
     return { label: "Draft", hint: "Mark the pull request ready for review first", disabled: true };
-  }
-  if (gate) {
-    return { label: "Review gate", hint: gate, disabled: true };
   }
   if (mergeableNow(pr.mergeStateStatus)) {
     return { label: "Merge", hint: "Merge this pull request now", disabled: false };
@@ -256,8 +232,8 @@ const Section: Component<{
 
 /**
  * One line of a pull request's state: what it is about, a mark, and the state
- * in words. With `onToggle` the line folds the detail behind it (the checks,
- * the gate's reviewers).
+ * in words. With `onToggle` the line folds the detail behind it (the
+ * checks).
  */
 const StatusRow: Component<{
   title: string;
@@ -374,149 +350,6 @@ const CheckGroupRow: Component<{ group: CheckGroup }> = (p) => {
   );
 };
 
-/* ---------- review gate ---------- */
-
-function reviewerDuration(run: ReviewerRun): string {
-  if (run.status === "queued") return "queued";
-  if (run.startedAt === null) return "";
-  const end = run.finishedAt ?? Date.now();
-  return formatSeconds(Math.max(0, Math.floor((end - run.startedAt) / 1000)));
-}
-
-/** Only the end of a transcript is worth the sidebar's width. */
-const LOG_LINES = 80;
-
-/**
- * One reviewer of the gate. It runs in the background, not in a pane, so its
- * transcript is what unfolds here — re-read every few seconds while it runs.
- */
-const ReviewerRow: Component<{ path: string; number: number; run: ReviewerRun }> = (p) => {
-  const [open, setOpen] = createSignal(false);
-  const [log, setLog] = createSignal<string | null>(null);
-  const load = () => {
-    void gateLog(p.path, p.run.id, p.number)
-      .then((text) => setLog(text.trimEnd().split("\n").slice(-LOG_LINES).join("\n")))
-      .catch(() => setLog(""));
-  };
-  createEffect(() => {
-    if (!open()) return;
-    // Tracked: a status change means the transcript moved on.
-    const running = p.run.status === "running";
-    load();
-    if (!running) return;
-    const timer = window.setInterval(load, 3000);
-    onCleanup(() => window.clearInterval(timer));
-  });
-  return (
-    <li>
-      <button
-        type="button"
-        class="focus-ring flex h-6 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left text-[11px] hover:bg-hover"
-        aria-expanded={open()}
-        title={`${p.run.label} · ${p.run.status}${p.run.detail ? `\n${p.run.detail}` : ""}\n${p.run.logPath}`}
-        onClick={() => setOpen(!open())}
-      >
-        <Chevron open={open()} />
-        <Mark bucket={reviewerBucket(p.run.status)} />
-        <span class="min-w-0 truncate text-foreground-subtle">{p.run.label}</span>
-        <span class="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
-          {reviewerDuration(p.run)}
-        </span>
-      </button>
-      <Show when={open()}>
-        <div class="pb-1 pl-12 pr-2">
-          <Show when={p.run.detail}>
-            <p class="text-[10px] text-foreground-dim">{p.run.detail}</p>
-          </Show>
-          <Show
-            when={log()}
-            fallback={
-              <p class="text-[10px] text-foreground-dim">
-                {log() === null ? "Loading…" : "No output yet"}
-              </p>
-            }
-          >
-            <pre class="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-sunken px-1.5 py-1 font-mono text-[9px] leading-snug text-foreground-subtle">
-              {log()}
-            </pre>
-          </Show>
-        </div>
-      </Show>
-    </li>
-  );
-};
-
-const GateButton: Component<{ label: string; hint: string; onClick: () => void }> = (p) => (
-  <button
-    type="button"
-    class="focus-ring rounded-md px-1.5 py-0.5 text-[10px] text-foreground-dim hover:bg-hover hover:text-foreground"
-    title={p.hint}
-    onClick={() => p.onClick()}
-  >
-    {p.label}
-  </button>
-);
-
-/**
- * Behind the gate's status line: who reviews this pull request, and the two
- * things the user may do about it — run it again, or wave this head through.
- * Skipping asks twice; it is the one way around the gate.
- */
-const GateBody: Component<{ path: string; gate: ReviewGate | undefined }> = (p) => {
-  const [confirmSkip, setConfirmSkip] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
-  const act = (run: (path: string) => Promise<void>) => {
-    setConfirmSkip(false);
-    setError(null);
-    void run(p.path).catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  };
-  const skippable = () => p.gate?.status !== "passed" && p.gate?.status !== "overridden";
-  return (
-    <>
-      <ul class="flex flex-col">
-        <For each={p.gate?.reviewers ?? []}>
-          {(run) => <ReviewerRow path={p.path} number={p.gate?.number ?? 0} run={run} />}
-        </For>
-      </ul>
-      <div class="flex items-center pl-[22px]">
-        <Show
-          when={!confirmSkip()}
-          fallback={
-            <>
-              <GateButton
-                label="Skip the gate"
-                hint="Let this pull request merge without a passing review"
-                onClick={() => act(skipGate)}
-              />
-              <GateButton
-                label="Cancel"
-                hint="Keep the gate"
-                onClick={() => setConfirmSkip(false)}
-              />
-            </>
-          }
-        >
-          <GateButton
-            label={p.gate?.status === "running" ? "Restart" : "Run again"}
-            hint="Review this pull request again, from scratch"
-            onClick={() => act(rerunGate)}
-          />
-          <Show when={skippable()}>
-            <GateButton
-              label="Skip…"
-              hint="Merge without a passing review"
-              onClick={() => setConfirmSkip(true)}
-            />
-          </Show>
-        </Show>
-      </div>
-      <Show when={error()}>
-        <p class="py-0.5 pl-7 pr-2 text-[10px] text-destructive">{error()}</p>
-      </Show>
-    </>
-  );
-};
-
 /* ---------- view ---------- */
 
 /** Jump to the worktree that has this PR checked out, or open it on GitHub. */
@@ -572,26 +405,13 @@ const PrRow: Component<{ pr: PullRequestSummary }> = (p) => (
 /** This worktree's own pull request: what it is, where it stands, the merge. */
 const PrDetail: Component<{
   pr: PullRequest;
-  path: string;
   onMerge: () => void;
 }> = (props) => {
   const groups = createMemo(() => groupChecks(props.pr.checks));
   const cells = createMemo(() => statusCells(props.pr));
-  /** This PR's record, and the part of it that answers for the PR's current
-   *  head — a verdict about an earlier push shows as waiting, not as passed. */
-  const record = createMemo(() => gateForPath(props.path, props.pr.number));
-  const gate = createMemo(() => gateForPr(props.pr, record()));
-  /** Gated at all: the gate is on and this is a PR it reviews. */
-  const gated = createMemo(() => gateActive() && props.pr.state === "OPEN" && !props.pr.isDraft);
-  const gateCell = createMemo<Cell>(() => ({
-    bucket: gateBucket(gate()),
-    ...gateLabel(gate()),
-    sub: "",
-  }));
-  const action = createMemo(() => mergeAction(props.pr, gateBlocker(props.pr, record())));
+  const action = createMemo(() => mergeAction(props.pr));
   // Detail unfolds by itself only when it holds something to act on.
   const [checksOpen, toggleChecks] = createFold(() => cells().checks.bucket === "fail");
-  const [gateOpen, toggleGate] = createFold(() => gateCell().bucket === "fail");
   return (
     <section class="px-1 pb-1 pt-2">
       <div class="flex items-start gap-1 pl-2">
@@ -645,13 +465,6 @@ const PrDetail: Component<{
         </Show>
         <StatusRow title="Review" cell={cells().review} />
         <StatusRow title="Merge" cell={cells().merge} />
-        {/* The review gate: background reviewers, not panes. */}
-        <Show when={gated()}>
-          <StatusRow title="Gate" cell={gateCell()} open={gateOpen()} onToggle={toggleGate} />
-          <Show when={gateOpen()}>
-            <GateBody path={props.path} gate={gate()} />
-          </Show>
-        </Show>
       </div>
 
       <div class="mt-2 px-2">
@@ -758,9 +571,7 @@ export const GithubView: Component<GithubViewProps> = (props) => {
             </p>
           }
         >
-          {(p) => (
-            <PrDetail pr={p()} path={props.worktree.path} onMerge={() => setMergeOpen(true)} />
-          )}
+          {(p) => <PrDetail pr={p()} onMerge={() => setMergeOpen(true)} />}
         </Show>
 
         {/* Every other open PR of the repo: one line until opened. On the base

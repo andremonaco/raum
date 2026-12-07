@@ -83,8 +83,8 @@ describe("describeRequest", () => {
     expect(
       describeRequest({ tool_name: "Task", tool_input: { description: "Map the hooks" } }),
     ).toEqual(permission("wants to start a subagent", "Map the hooks"));
-    expect(describeRequest({ tool_name: "Skill", tool_input: { skill: "raum-ship" } })).toEqual(
-      permission("wants to use a skill", "raum-ship"),
+    expect(describeRequest({ tool_name: "Skill", tool_input: { skill: "raum" } })).toEqual(
+      permission("wants to use a skill", "raum"),
     );
   });
 

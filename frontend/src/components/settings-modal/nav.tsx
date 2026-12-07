@@ -167,32 +167,6 @@ export const SECTIONS: (Section & { group: GroupLabel })[] = [
     ),
   },
   {
-    id: "pull-requests",
-    group: "Workflow",
-    label: "Pull requests",
-    description: "The review gate every pull request passes before merge.",
-    icon: () => (
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        class="size-4 shrink-0"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.75"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      >
-        {/* Pull-request glyph: a branch node feeding into the base line. */}
-        <circle cx="6" cy="6" r="2" />
-        <circle cx="6" cy="18" r="2" />
-        <circle cx="18" cy="18" r="2" />
-        <path d="M6 8v8" />
-        <path d="M18 16V9a3 3 0 0 0-3-3h-3" />
-        <path d="M14 3.5 11.5 6 14 8.5" />
-      </svg>
-    ),
-  },
-  {
     id: "doppel",
     group: "Activity",
     label: "doppel",

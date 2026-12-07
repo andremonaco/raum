@@ -11,7 +11,6 @@ export type SectionId =
   | "notifications"
   | "harnesses"
   | "worktrees"
-  | "pull-requests"
   | "doppel"
   | "usage"
   | "updates";

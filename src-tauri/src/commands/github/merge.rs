@@ -19,7 +19,7 @@
 
 use std::path::Path;
 
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::gh;
 use super::types::{MergeMethod, MergeOutcome, MergePolicy, RawRepo};
@@ -28,19 +28,15 @@ use crate::state::AppHandleState;
 
 pub(crate) enum DependabotMergeOutcome {
     Waiting,
-    ReviewStarted,
     Merged,
 }
 
-/// Merge exactly the green head that doppel polled, subject to the gate
-/// for that PR. If needed, first submit the head for review.
+/// Merge exactly the green head that doppel polled.
 pub(crate) async fn merge_dependabot_pr(
-    state: &AppHandleState,
     root: &Path,
     number: u64,
     url: &str,
     head: &str,
-    checks_green: bool,
     allowed: impl Fn() -> bool,
 ) -> Result<DependabotMergeOutcome, String> {
     if head.is_empty() {
@@ -48,18 +44,6 @@ pub(crate) async fn merge_dependabot_pr(
     }
     let remote = dependabot_remote(url, number).ok_or("invalid Dependabot pull request URL")?;
     if !allowed() {
-        return Ok(DependabotMergeOutcome::Waiting);
-    }
-    if let Some(gate) = super::review_gate::service_handle(state)
-        && gate.config().is_active()
-        && gate.merge_blocker_for_pr(&remote, number, head).is_some()
-        && gate
-            .observe_dependabot(root, &remote, number, url, head)
-            .await?
-    {
-        return Ok(DependabotMergeOutcome::ReviewStarted);
-    }
-    if !checks_green {
         return Ok(DependabotMergeOutcome::Waiting);
     }
     let endpoint = format!(
@@ -83,26 +67,7 @@ pub(crate) async fn merge_dependabot_pr(
             "-f",
             "merge_method=squash",
         ],
-        || {
-            let gate_active = state
-                .config_store
-                .lock()
-                .map_err(|_| "review gate settings are unavailable")?
-                .read_config()
-                .map_err(|error| error.to_string())?
-                .pull_requests
-                .review_gate
-                .is_active();
-            if gate_active {
-                let gate = super::review_gate::service_handle(state)
-                    .ok_or("review gate is unavailable")?;
-                if let Some(reason) = gate.merge_blocker_for_pr(&remote, number, head) {
-                    debug!(number, %reason, "doppel: merge waiting for review gate");
-                    return Ok(false);
-                }
-            }
-            Ok(allowed())
-        },
+        || Ok(allowed()),
     )
     .await?
     else {
@@ -121,9 +86,6 @@ pub(crate) async fn merge_dependabot_pr(
         .and_then(|json| json.get("merged")?.as_bool())
         == Some(true)
     {
-        if let Some(gate) = super::review_gate::service_handle(state) {
-            gate.dependabot_merged(&remote, number);
-        }
         Ok(DependabotMergeOutcome::Merged)
     } else {
         Err("GitHub did not confirm the merge".to_string())
@@ -174,30 +136,10 @@ pub async fn github_pr_merge(
     delete_branch: bool,
     auto: bool,
 ) -> Result<MergeOutcome, String> {
-    // The review gate is enforced here, not only on the button, so no caller
-    // of this command can merge around it. The merge is pinned to the head
-    // the gate cleared: GitHub refuses it if another commit lands first.
-    let gate = super::review_gate::service_handle(&state);
-    let pinned = match gate {
-        Some(gate) => match gate.merge_gate(&path, number).await {
-            Ok(head) => head,
-            Err(reason) => {
-                return Ok(MergeOutcome {
-                    ok: false,
-                    auto_merge_enabled: false,
-                    message: reason,
-                });
-            }
-        },
-        None => None,
-    };
     let number = number.to_string();
     let mut args = vec!["pr", "merge", &number, method.flag()];
     if auto {
         args.push("--auto");
-    }
-    if let Some(head) = &pinned {
-        args.extend(["--match-head-commit", head.as_str()]);
     }
     let out = gh::run(Path::new(&path), &args).await?;
     // gh reports success on stderr ("✓ Merged pull request #12") and failures

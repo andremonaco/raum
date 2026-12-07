@@ -66,7 +66,6 @@ import {
   setGithubActiveProject,
   subscribeGithubEvents,
 } from "./stores/githubStore";
-import { subscribeReviewGateEvents } from "./stores/reviewGateStore";
 import "overlayscrollbars/overlayscrollbars.css";
 
 interface RaumConfigSnapshot {
@@ -364,21 +363,6 @@ const App: Component = () => {
       .catch(() => {
         /* Tauri context unavailable (tests). */
       });
-    // The review gate rides on the GitHub integration: same lifetime, own
-    // event. Its records are seeded here and kept current by the backend.
-    let stopGate: (() => void) | undefined;
-    void subscribeReviewGateEvents()
-      .then((unlisten) => {
-        if (disposed) {
-          unlisten();
-          return;
-        }
-        stopGate = unlisten;
-      })
-      .catch(() => {
-        /* Tauri context unavailable (tests). */
-      });
-    onCleanup(() => stopGate?.());
     // An agent may finish a worktree setup script at any time; it does nothing
     // until the user approves it, so say when one is waiting.
     let stopWorktreeSetup: (() => void) | undefined;

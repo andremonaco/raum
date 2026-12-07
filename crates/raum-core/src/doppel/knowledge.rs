@@ -1282,7 +1282,7 @@ mod tests {
         );
         // Work history rolls: the oldest goes, the newest is kept.
         assert!(
-            k.learn("h-new".into(), "History", "shipped the review gate", 60)
+            k.learn("h-new".into(), "History", "shipped the native grid", 60)
                 .is_some()
         );
         let history: Vec<&str> = k

@@ -469,12 +469,10 @@ async fn start_fix<R: Runtime>(
     let created = created.map_err(FixError::Failed)?;
 
     let path = created.path.clone();
-    let git_dir = tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::github::review_gate::git_common_dir(&path)
-    })
-    .await
-    .ok()
-    .flatten();
+    let git_dir = tauri::async_runtime::spawn_blocking(move || crate::git::git_common_dir(&path))
+        .await
+        .ok()
+        .flatten();
     let added = fix_flags(
         job.harness,
         own_flags(&config, job.harness).as_deref(),
@@ -547,9 +545,7 @@ fn prompt_for(ledger: &Ledger, id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raum_core::config::GateRole;
     use raum_core::harness::harness_launch_command_with_prompt_and_override;
-    use raum_core::review::gate::default_flags;
 
     #[test]
     fn starting_automatic_fixes_reserve_the_project_until_the_guard_drops() {
@@ -782,10 +778,6 @@ mod tests {
         assert!(claude.contains("Bash(gh pr create:*)"));
         assert!(claude.contains("--disallowedTools=Bash(gh pr merge:*)"));
         assert!(!claude.contains("Bash(gh:*)"), "not all of gh");
-        // Never wider than the gate's ship role.
-        let ship = default_flags(AgentKind::ClaudeCode, GateRole::Ship);
-        assert!(ship.contains("--permission-mode acceptEdits"));
-        assert!(ship.contains("gh pr merge"));
 
         let codex = fix_flags(AgentKind::Codex, None, Some("/repo/.git")).unwrap();
         assert_eq!(

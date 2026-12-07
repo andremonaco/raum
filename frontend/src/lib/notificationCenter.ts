@@ -712,18 +712,6 @@ function composePrTransition(payload: GithubPrTransitionPayload): {
       label = `${n} merged`;
       bucket = "pass";
       break;
-    case "gate_passed":
-      title = `${n} passed the review gate`;
-      body = pr.title;
-      label = `${n} review gate passed`;
-      bucket = "pass";
-      break;
-    case "gate_failed":
-      title = `${n} did not pass the review gate`;
-      body = pr.title;
-      label = `${n} review gate needs you`;
-      bucket = "fail";
-      break;
   }
 
   return {

@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops, has_flag,
-    json_lines,
+    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, UnattendedRun, extract_ops,
+    has_flag, json_lines,
 };
 use crate::agent::AgentKind;
-use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::doppel::secrets::SECRET_PATH_GLOBS;
@@ -189,7 +188,7 @@ impl HeadlessHarness for Codex {
         )
     }
 
-    /// The read profile for a `gate_command` line: read-only, the credential
+    /// The read profile for an `unattended_command` line: read-only, the credential
     /// files denied. Replaces `--sandbox read-only` (never both: a sandbox
     /// flag makes Codex ignore the profile).
     fn secret_deny_flags(&self) -> Option<String> {
@@ -208,8 +207,7 @@ impl HeadlessHarness for Codex {
         )
     }
 
-    /// The review gate's ship role: the workspace-write sandbox, asking
-    /// before anything outside it.
+    /// The workspace-write sandbox, asking before anything outside it.
     fn fix_flags(&self, own: Option<&str>, git_dir: Option<&str>) -> Option<String> {
         let posture = [
             "--sandbox",
@@ -233,30 +231,11 @@ impl HeadlessHarness for Codex {
         Some(flags.join(" "))
     }
 
-    /// Ship: a linked worktree's git dir is outside the checkout, so without
-    /// `--add-dir` the sandbox could edit but never commit; pushing needs
-    /// the network. It keeps the plain sandbox: the credential-file denies
-    /// would also take `~/.ssh`, `~/.git-credentials` and
-    /// `~/.config/gh/hosts.yml`, which `git push` and `gh` need.
-    ///
-    /// Review: the read profile ([`Self::secret_deny_flags`]) — read-only and
-    /// kept out of the credential files — instead of `--sandbox read-only`,
-    /// never both (a sandbox flag makes Codex ignore the profile).
-    fn gate_flags(&self, role: GateRole) -> &'static str {
-        match role {
-            GateRole::Ship => {
-                "--sandbox workspace-write --add-dir {git-dir} \
-                 -c sandbox_workspace_write.network_access=true"
-            }
-            GateRole::Review => REVIEW_GATE_FLAGS.as_str(),
-        }
-    }
-
     /// `codex exec <flags> '<prompt + contract>'`
-    fn gate_command(&self, run: &GateRun<'_>) -> String {
+    fn unattended_command(&self, run: &UnattendedRun<'_>) -> String {
         format!(
             "codex exec{} {}",
-            run.flags_for(self),
+            run.flags_suffix(),
             run.prompt_with_contract()
         )
     }
@@ -284,15 +263,6 @@ fn untrusted_projects(root: &Path) -> String {
         })
         .collect();
     format!("projects={{{}}}", entries.join(","))
-}
-
-/// A read-only gate reviewer's flags: the read profile, or the plain
-/// read-only sandbox should the contract give no deny flags.
-static REVIEW_GATE_FLAGS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| review_gate_flags(Codex.secret_deny_flags()));
-
-fn review_gate_flags(deny: Option<String>) -> String {
-    deny.unwrap_or_else(|| "--sandbox read-only".to_string())
 }
 
 /// The permission profile raum defines per run (`-c` overrides, so nothing
@@ -524,7 +494,7 @@ mod tests {
                 assert_eq!(at[*glob].as_str(), Some("deny"), "{glob}");
             }
         }
-        // The same profile for a gate line, shell-quoted.
+        // The same profile for an unattended line, shell-quoted.
         let flags = Codex.secret_deny_flags().unwrap();
         assert!(flags.starts_with("-c 'permissions.raum_read.extends="));
         assert!(!flags.contains("--sandbox"));
@@ -767,23 +737,17 @@ command = "x"
         assert!(mcp_servers("").is_empty());
     }
 
-    /// The read-only gate reviewer runs on the read profile, never with a
-    /// sandbox flag next to it (Codex would ignore the profile); the
-    /// shipping one keeps its sandbox.
+    /// The read profile never comes with a sandbox flag next to it (Codex
+    /// would ignore the profile) and denies every credential file.
     #[test]
-    fn the_review_gate_reviewer_is_kept_out_of_credential_files() {
-        let review = Codex.gate_flags(GateRole::Review);
-        assert_eq!(Some(review.to_string()), Codex.secret_deny_flags());
-        assert!(!review.contains("--sandbox"), "{review}");
-        assert!(!review.contains(" -s "), "{review}");
-        assert!(review.contains(&format!("default_permissions=\"{READ_PROFILE}\"")));
-        assert!(review.contains("extends=\":read-only\""));
+    fn the_read_profile_flags_keep_a_run_out_of_credential_files() {
+        let flags = Codex.secret_deny_flags().expect("deny flags");
+        assert!(!flags.contains("--sandbox"), "{flags}");
+        assert!(!flags.contains(" -s "), "{flags}");
+        assert!(flags.contains(&format!("default_permissions=\"{READ_PROFILE}\"")));
+        assert!(flags.contains("extends=\":read-only\""));
         for glob in SECRET_PATH_GLOBS {
-            assert!(review.contains(glob), "{glob}");
+            assert!(flags.contains(glob), "{glob}");
         }
-        assert_eq!(review_gate_flags(None), "--sandbox read-only");
-        let ship = Codex.gate_flags(GateRole::Ship);
-        assert!(ship.starts_with("--sandbox workspace-write "), "{ship}");
-        assert!(!ship.contains("default_permissions"), "{ship}");
     }
 }

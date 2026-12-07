@@ -3,11 +3,10 @@
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
-    SHIP_DENIED, extract_ops, first_line, has_flag, json_lines,
+    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, UnattendedRun, extract_ops,
+    first_line, has_flag, json_lines,
 };
 use crate::agent::AgentKind;
-use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::doppel::secrets::SECRET_PATH_GLOBS;
@@ -201,10 +200,9 @@ impl HeadlessHarness for ClaudeCode {
         }
     }
 
-    /// The review gate's ship role ([`Self::gate_flags`]) with git
-    /// and gh narrowed to the subcommands a fix needs: edits are accepted,
-    /// anything else (the project's checks included) asks, which shows as a
-    /// waiting chip.
+    /// Git and gh narrowed to the subcommands a fix needs: edits are
+    /// accepted, anything else (the project's checks included) asks, which
+    /// shows as a waiting chip.
     fn fix_flags(&self, own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
         let mut flags: Vec<String> = Vec::new();
         // `--allowedTools` and `--disallowedTools` take any number of
@@ -227,55 +225,16 @@ impl HeadlessHarness for ClaudeCode {
         (!flags.is_empty()).then(|| flags.join(" "))
     }
 
-    fn gate_flags(&self, role: GateRole) -> &'static str {
-        match role {
-            GateRole::Ship => SHIP_GATE_FLAGS.as_str(),
-            GateRole::Review => {
-                "--allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
-                 Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*)\" \
-                 --disallowedTools \"Edit,Write,NotebookEdit\""
-            }
-        }
-    }
-
     /// `claude -p '<prompt>' --append-system-prompt '<contract>' <flags>`
-    fn gate_command(&self, run: &GateRun<'_>) -> String {
+    fn unattended_command(&self, run: &UnattendedRun<'_>) -> String {
         format!(
             "claude -p {} --append-system-prompt {}{}",
             shell_single_quote(run.prompt),
             shell_single_quote(run.contract),
-            run.flags_for(self)
+            run.flags_suffix()
         )
     }
 }
-
-/// A shipping gate reviewer's flags: edits in the checkout, the
-/// [`SHIP_COMMANDS`] as prefix rules, the [`SHIP_DENIED`] as deny rules
-/// (Claude Code's `*` matches anywhere in a rule; a deny wins over every
-/// allow, and each command of a compound line is checked on its own), and no
-/// edit inside a git directory — `.git/config` and `.git/hooks` would run
-/// commands later on. Other commands it would have to ask for, and a `-p`
-/// run cannot ask — except that `--permission-mode acceptEdits` also lets
-/// plain file commands inside the checkout (`touch`, `rm`, `cp`, `mkdir`,
-/// `date`, …) run without an allow rule. Those reach no network, but the
-/// allow-list is not all that runs.
-static SHIP_GATE_FLAGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let allow: Vec<String> = SHIP_COMMANDS
-        .iter()
-        .map(|c| format!("Bash({c}:*)"))
-        .collect();
-    let deny: Vec<String> = SHIP_DENIED
-        .iter()
-        // The value is double-quoted on the command line.
-        .map(|p| format!("Bash({})", p.replace('"', "\\\"")))
-        .chain(std::iter::once("Edit(**/.git/**)".to_string()))
-        .collect();
-    format!(
-        "--permission-mode acceptEdits --allowedTools \"{}\" --disallowedTools \"{}\"",
-        allow.join(","),
-        deny.join(",")
-    )
-});
 
 /// One `--disallowedTools` value: a `Read(…)` deny rule per
 /// [`SECRET_PATH_GLOBS`] entry, comma-separated. Claude Code applies `Read`

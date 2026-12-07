@@ -369,7 +369,7 @@ it never quarantines a file it cannot parse — the `raum` on `PATH` may be a
 different build from the running app — and reports the parse error instead.
 
 On macOS the `raum` command on `PATH` is a launcher script. It runs
-`raum worktree …`, `raum gate …` and `raum session …` in the foreground so their output and
+`raum worktree …` and `raum session …` in the foreground so their output and
 exit code reach the caller; everything else still opens the app detached.
 
 ## Suggested commands

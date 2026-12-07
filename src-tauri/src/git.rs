@@ -32,6 +32,17 @@ pub(crate) fn git_cmd(path: &str) -> Command {
     cmd
 }
 
+/// Absolute path of the repository's shared `.git` directory — where a linked
+/// worktree's index and refs live, outside the checkout itself.
+pub(crate) fn git_common_dir(path: &str) -> Option<String> {
+    let out = git_cmd(path)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !dir.is_empty()).then_some(dir)
+}
+
 /// Run `git -C <path> <args>` asynchronously, capturing stdout and stderr,
 /// with a hard ceiling. A git that hangs (network filesystem, a stuck lock)
 /// is killed when `limit` passes instead of pinning its caller forever.

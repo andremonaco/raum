@@ -1,11 +1,9 @@
 //! raum Tauri host. Entry point wires plugins and exposes the command surface.
 
 mod cli;
-mod cli_gate;
 mod cli_session;
 mod cli_worktree;
 mod commands;
-mod gh_wrapper;
 mod git;
 mod keymap;
 mod native_term;
@@ -299,10 +297,6 @@ pub fn run() {
             commands::github::github_merge_policy,
             commands::github::github_pr_merge,
             commands::github::github_repo_subscribe,
-            commands::github::review_gate_list,
-            commands::github::review_gate_rerun,
-            commands::github::review_gate_skip,
-            commands::github::review_gate_log,
             // doppel — background observer + per-project gap ledger.
             commands::doppel::doppel_get,
             commands::doppel::doppel_get_preferences,
@@ -353,7 +347,6 @@ pub fn run() {
             commands::config_set_harness_flags,
             commands::config_set_commit_harness,
             commands::config_set_commit_model,
-            commands::config_set_review_gate,
             commands::config_set_claude_fullscreen,
             commands::config_set_worktree_path_pattern,
             commands::config_set_appearance_theme,
@@ -579,15 +572,6 @@ pub fn run() {
                 // proceed rather than re-intercepting.
                 if code.is_none() && commands::lifecycle::begin_quit_flush_for_exit(app) {
                     api.prevent_exit();
-                } else if let Some(gate) = commands::github::review_gate::service_handle(
-                    &app.state::<state::AppHandleState>(),
-                ) {
-                    // The real exit: the process ends without dropping the
-                    // gate's tasks, so their reviewers (headless harness
-                    // processes, not tmux sessions) would outlive raum. The
-                    // cut-off runs stay `running` on disk and are reviewed
-                    // again on the next launch.
-                    gate.shutdown();
                 }
             }
         });
@@ -1297,13 +1281,6 @@ fn bootstrap_github_services(app: &mut tauri::App) {
         *slot = Some(pr.clone());
     } else {
         warn!("bootstrap_github_services: github_pr mutex poisoned");
-    }
-    if let Ok(mut slot) = state.review_gate.lock() {
-        *slot = Some(commands::github::ReviewGateService::new(
-            app.handle().clone(),
-        ));
-    } else {
-        warn!("bootstrap_github_services: review_gate mutex poisoned");
     }
     if let Ok(mut slot) = state.github_repo.lock() {
         *slot = Some(repo.clone());

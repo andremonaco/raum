@@ -232,7 +232,7 @@ mod tests {
         // The `case` must precede the detached launch, or the subcommand's
         // output would be discarded and its exit code lost.
         let case_at =
-            s.find("worktree|gate|session) exec '/Apps/raum.app/Contents/MacOS/raum' \"$@\" ;;");
+            s.find("worktree|session) exec '/Apps/raum.app/Contents/MacOS/raum' \"$@\" ;;");
         let nohup_at = s.find("nohup ");
         assert!(case_at.is_some(), "no foreground dispatch: {s}");
         assert!(case_at < nohup_at, "dispatch after detach: {s}");

@@ -16,7 +16,6 @@ import { DoppelSection } from "./doppel";
 import { HarnessesSection } from "./harnesses";
 import { NotificationsSection } from "./notifications";
 import { ProjectsSection } from "./projects";
-import { PullRequestsSection } from "./pull-requests";
 import { SECTIONS, SECTION_GROUPS } from "./nav";
 import { SettingsCloseIcon } from "./shared";
 import { TerminalsSection } from "./terminals";
@@ -57,9 +56,6 @@ const SectionContent: Component<{ section: SectionId; open: boolean }> = (props)
       </div>
       <div class={cx(props.section === "worktrees" ? "" : "hidden")}>
         <WorktreesSection active={props.section === "worktrees"} />
-      </div>
-      <div class={cx(props.section === "pull-requests" ? "" : "hidden")}>
-        <PullRequestsSection />
       </div>
       <div class={cx(props.section === "usage" ? "" : "hidden")}>
         <UsageSection />

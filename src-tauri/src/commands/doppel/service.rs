@@ -1269,10 +1269,7 @@ impl DoppelService {
             let candidates: Vec<_> = report
                 .dependabot
                 .iter()
-                .filter(|pr| {
-                    watch::can_auto_merge(pr, merge_policy)
-                        || watch::can_enter_merge_gate(pr, merge_policy)
-                })
+                .filter(|pr| watch::can_auto_merge(pr, merge_policy))
                 .collect();
             // Shown only while there is something to merge.
             let activity = (!candidates.is_empty()).then(|| {
@@ -1285,28 +1282,22 @@ impl DoppelService {
                 }
                 let state = app.state::<AppHandleState>();
                 let result = crate::commands::github::merge_dependabot_pr(
-                    &state,
                     root,
                     pr.number,
                     &pr.url,
                     &pr.head_sha,
-                    pr.checks == watch::Checks::Green,
                     || {
                         state
                             .config_store
                             .lock()
                             .ok()
                             .and_then(|store| self.current_merge_policy(&store, slug, root))
-                            .is_some_and(|policy| {
-                                watch::can_auto_merge(pr, policy)
-                                    || watch::can_enter_merge_gate(pr, policy)
-                            })
+                            .is_some_and(|policy| watch::can_auto_merge(pr, policy))
                     },
                 )
                 .await;
                 match result {
                     Ok(DependabotMergeOutcome::Waiting) => continue,
-                    Ok(DependabotMergeOutcome::ReviewStarted) => {}
                     Ok(DependabotMergeOutcome::Merged) => {
                         let title = redact_text(&pr.title);
                         let url = redact_text(&pr.url);

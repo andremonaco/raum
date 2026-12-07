@@ -976,8 +976,7 @@ Auto-merge is strictly opt-in. When enabled, a heartbeat merges (squash) a
 Dependabot PR only if it is not a draft, GitHub reports it mergeable, it has
 checks and every one is green, and its title is a single-package bump of plain release versions (never a
 prerelease) within
-the allowed range. The review gate must permit the candidate PR, and GitHub
-must still see the same head commit when it merges. Pull requests that
+the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
 require a merge queue, grouped updates, `0.x` minor bumps and anything
 doppel cannot classify are left for you. At most three merges per heartbeat,
 each logged in the thread.

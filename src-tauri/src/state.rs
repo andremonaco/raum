@@ -53,10 +53,6 @@ pub struct AppHandleState {
     /// [`Self::status_service`]: populated during Tauri `setup`, `None` when
     /// that failed — the PR chip then simply never appears.
     pub github_pr: Mutex<Option<crate::commands::github::GithubPrService>>,
-    /// Pull-request review gate: runs the configured reviewers in the
-    /// background and decides whether a PR may merge. Fed by
-    /// [`Self::github_pr`]; `None` when setup failed — nothing is gated then.
-    pub review_gate: Mutex<Option<crate::commands::github::ReviewGateService>>,
     /// Agents currently writing a worktree setup script, by project.
     pub worktree_setup: crate::commands::worktree_setup::SetupRuns,
     /// Deployments + releases poll service for the active project.
@@ -432,7 +428,6 @@ impl Default for AppHandleState {
             git_watchers: Mutex::new(HashMap::new()),
             status_service: Mutex::new(None),
             github_pr: Mutex::new(None),
-            review_gate: Mutex::new(None),
             worktree_setup: crate::commands::worktree_setup::SetupRuns::default(),
             github_repo: Mutex::new(None),
             event_socket: Mutex::new(None),

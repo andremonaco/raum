@@ -296,15 +296,6 @@ pub async fn drive_event_socket<R: Runtime>(
             }
             continue;
         }
-        // raum's `gh` wrapper: `gh pr create` met a commit the review gate
-        // has not seen. Never routed to a state machine either.
-        if ev.event == crate::commands::github::review_gate::GATE_REQUESTED_EVENT {
-            crate::commands::github::review_gate::on_gate_requested(
-                &app,
-                &decode_payload(&ev.payload),
-            );
-            continue;
-        }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
             warn!(
                 harness = %ev.harness,

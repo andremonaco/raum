@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use raum_core::agent::AgentKind;
 use raum_core::config::EffectiveProjectConfig;
-use raum_core::review::gate::gate_harnesses;
+use raum_core::doppel::harness::HARNESSES;
 use raum_core::worktree_setup::{
     LOG_FILE, PROPOSED_FILE, SCRIPT_FILE, SetupReply, parse_setup_reply, render_setup_command,
     setup_prompt, supports_setup,
@@ -254,7 +254,7 @@ fn write_outcome(dir: &Path, outcome: Option<&Outcome>) {
 }
 
 /// Prefer the project's default harness if it can run setup and is installed.
-/// Then try the eligible harnesses in the gate's order of preference.
+/// Then try the eligible harnesses in the contract's order of preference.
 fn pick_harness(project_default: Option<AgentKind>) -> Option<AgentKind> {
     pick_setup_harness(project_default, |kind| {
         which::which(kind.binary_name()).is_ok()
@@ -268,7 +268,7 @@ fn pick_setup_harness(
     let eligible = |kind: &AgentKind| supports_setup(*kind) && installed(*kind);
     project_default
         .filter(eligible)
-        .or_else(|| gate_harnesses().find(eligible))
+        .or_else(|| HARNESSES.iter().map(|h| h.kind()).find(eligible))
 }
 
 fn is_ours(hook: &str, script_path: &Path) -> bool {

@@ -44,7 +44,6 @@ import {
   releasePrStream,
   retainPrStream,
 } from "../../stores/githubStore";
-import { gateBlocker, gateForPath, gateForPr } from "../../stores/reviewGateStore";
 import { harnessCountsForWorktree } from "../../stores/terminalStore";
 import { prChipLabel, prNumberClass, prSummaryLines } from "../../lib/prChip";
 import { createCountUp } from "../../lib/createCountUp";
@@ -139,19 +138,6 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
     return entry?.available === true ? entry.pr : null;
   });
 
-  // The review gate runs in the background, so the collapsed row is where it
-  // has to be noticed: a dim word next to the PR number while it blocks.
-  const gateChip = createMemo(() => {
-    const pr = pullRequest();
-    if (!pr) return "";
-    const record = gateForPath(props.worktree.path, pr.number);
-    if (gateBlocker(pr, record) === null) return "";
-    // The part of the record that answers for the PR's current head: a
-    // verdict about an earlier push is not this head's failure.
-    const gate = gateForPr(pr, record);
-    return !gate || gate.status === "running" ? "reviewing" : "gate \u2717";
-  });
-
   /** Sessions of this worktree blocked on the user. The same count the
    *  project's tab carries in the top bar, one level down, so the way from
    *  the project to the waiting pane is marked at every step. */
@@ -161,12 +147,6 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   const branchEnvs = createMemo(() => {
     const branch = props.worktree.branch;
     return branch ? envDotsForProject(props.projectSlug).filter((env) => env.ref === branch) : [];
-  });
-
-  /** The gate's objection in words, for the PR chip's tooltip. */
-  const gateText = createMemo(() => {
-    const pr = pullRequest();
-    return pr ? gateBlocker(pr, gateForPath(props.worktree.path, pr.number)) : null;
   });
 
   const status = createMemo(
@@ -447,8 +427,8 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
                 </Hint>
               </Show>
 
-              {/* Pull request: number, what blocks it (nothing when green), and the
-            review gate while it objects. Opens the GitHub view. */}
+              {/* Pull request: number and what blocks it (nothing when green).
+            Opens the GitHub view. */}
               <Show when={pullRequest()}>
                 {(pr) => (
                   <Tooltip>
@@ -463,13 +443,10 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
                       <Show when={prChipLabel(pr())}>
                         {(label) => <span class="text-foreground-dim">{label()}</span>}
                       </Show>
-                      <Show when={gateChip()}>
-                        {(label) => <span class="text-foreground-dim">{label()}</span>}
-                      </Show>
                     </TooltipTrigger>
                     <TooltipPortal>
                       <TooltipContent class="flex flex-col gap-0.5 text-left">
-                        <For each={prSummaryLines(pr(), gateText())}>
+                        <For each={prSummaryLines(pr())}>
                           {(line, i) => (
                             <span
                               classList={{

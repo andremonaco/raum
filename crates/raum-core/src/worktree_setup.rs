@@ -25,8 +25,7 @@ use std::path::Path;
 
 use crate::agent::AgentKind;
 
-use crate::config::GateRole;
-use crate::doppel::harness::{GateRun, harness_for};
+use crate::doppel::harness::{UnattendedRun, harness_for};
 use crate::harness::shell_single_quote;
 
 /// Line that opens the script in the agent's reply.
@@ -178,12 +177,10 @@ pub fn render_setup_command(
         flags.push(' ');
         flags.push_str(&deny);
     }
-    Some(contract.gate_command(&GateRun {
-        role: GateRole::Review,
+    Some(contract.unattended_command(&UnattendedRun {
         prompt,
         contract: SETUP_CONTRACT,
-        flags: Some(&flags),
-        git_dir: "",
+        flags: &flags,
     }))
 }
 

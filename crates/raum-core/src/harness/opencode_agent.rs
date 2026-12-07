@@ -18,8 +18,6 @@
 
 use serde_json::{Map, Value, json};
 
-use super::launch::shell_single_quote;
-
 /// Carries the inline config.
 pub const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 /// Carries the rules every agent starts from.
@@ -106,20 +104,6 @@ impl InlineAgent {
             (PERMISSION_ENV.to_string(), DENY_ALL.to_string()),
         ]
     }
-
-    /// The same environment as the start of a shell command line:
-    /// `env VAR='…' VAR='…'`, followed by the program. `env` rather than bare
-    /// assignments so the line may be `exec`ed.
-    pub fn shell_env(&self) -> String {
-        let mut out = String::from("env");
-        for (key, value) in self.env() {
-            out.push(' ');
-            out.push_str(&key);
-            out.push('=');
-            out.push_str(&shell_single_quote(&value));
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -182,10 +166,5 @@ mod tests {
         assert_eq!(config["agent"]["raum-x"]["prompt"], "SYS");
         assert_eq!(config["agent"]["raum-x"]["permission"]["read"], "allow");
         assert_eq!(config["share"], "disabled");
-        assert!(
-            agent
-                .shell_env()
-                .starts_with("env OPENCODE_CONFIG_CONTENT='{")
-        );
     }
 }
