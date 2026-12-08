@@ -214,7 +214,7 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
         type="button"
         aria-label={label()}
         title={label()}
-        class="focus-ring inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1 hover:bg-hover hover:text-foreground data-[expanded]:bg-selected data-[expanded]:text-foreground"
+        class="focus-ring inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1 hover:bg-hover hover:text-foreground data-[expanded]:bg-selected data-[expanded]:text-foreground"
         classList={{
           "text-foreground-dim": presence() === "off",
           "text-foreground": presence() === "attention",
@@ -223,17 +223,22 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
         data-testid="doppel-trigger"
         data-presence={presence()}
       >
+        {/* The x is the lower 14px of the 20px mark (the cap takes the rest).
+            Lifted 3px, the x sits on the row's middle line at the height of
+            the icons beside it, and the cap stands above that line. */}
         <DoppelFigure
-          class="pointer-events-none size-5"
+          class="pointer-events-none size-5 -translate-y-[3px]"
           mood={doppelMood(presence(), activity())}
           reacts
         />
+        {/* The count is as tall as the x and level with it, tucked under the
+            cap. The digit is centred on its cap height, not on its line box. */}
         <Show when={unseen() > 0}>
           <span
-            class="font-mono text-[10px] leading-none tabular-nums text-info"
+            class="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-info/15 px-1 font-mono text-[9px] font-medium tabular-nums text-info"
             data-testid="doppel-unseen"
           >
-            {unseen()}
+            <span class="[text-box:trim-both_cap_alphabetic]">{unseen()}</span>
           </span>
         </Show>
       </PopoverTrigger>
