@@ -1,5 +1,6 @@
 import AppKit
 import GhosttyTerminal
+import WebKit
 
 /// The native grid: every pane of the active layout, its dividers, and the
 /// Ghostty terminals of native-body tabs, in one view hierarchy above the
@@ -907,10 +908,13 @@ final class GridView: CutoutView {
         }
     }
 
+    /// The window's webview; its content view when there is none. The app's
+    /// is a subclass with a name of its own (wry's `WryWebView`), so the
+    /// type decides; the name only finds the stand-in of the tests.
     func webView() -> NSView? {
         guard let content = window?.contentView else { return nil }
         func search(_ view: NSView, depth: Int) -> NSView? {
-            if NSStringFromClass(type(of: view)).contains("WKWebView") { return view }
+            if view is WKWebView || NSStringFromClass(type(of: view)).contains("WKWebView") { return view }
             guard depth > 0 else { return nil }
             for child in view.subviews where child !== self {
                 if let found = search(child, depth: depth - 1) { return found }

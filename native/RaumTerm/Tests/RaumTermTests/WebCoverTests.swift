@@ -183,6 +183,20 @@ final class WebCoverTests: XCTestCase {
         _ = probe
     }
 
+    /// The app's webview is a WKWebView subclass named otherwise (wry's
+    /// `WryWebView`): the grid must still hand it to the cover, or nothing
+    /// is ever covered.
+    func testTheGridFindsAWebViewSubclassWhateverItsName() throws {
+        let content = try XCTUnwrap(window.contentView)
+        let webView = RenamedPageView(frame: content.bounds)
+        content.addSubview(webView)
+        let realGrid = GridView(emit: { _ in })
+        content.addSubview(realGrid, positioned: .above, relativeTo: nil)
+        defer { realGrid.tearDown() }
+        XCTAssertTrue(realGrid.webView() === webView)
+        XCTAssertTrue(WebKitPage { realGrid.webView() }.view === webView)
+    }
+
     func testWithoutAWebViewThereIsNothingToCover() {
         let page = WebKitPage { NSView() }
         XCTAssertNil(page.view)
@@ -191,6 +205,8 @@ final class WebCoverTests: XCTestCase {
         XCTAssertEqual(answered, .some(nil))
     }
 }
+
+private final class RenamedPageView: WKWebView {}
 
 private final class NavigationProbe: NSObject, WKNavigationDelegate {
     let finished: () -> Void
