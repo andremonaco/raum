@@ -108,7 +108,10 @@ jobs:
           # narrow-bump" policy documented in release-plz.toml: until
           # we're at 1.0.0 a minor bump is reserved for deliberate
           # milestones, edited by the maintainer in-PR if desired.
-          if [ "$major" = "0" ] && [ "$bump" = "minor" ]; then
+          # A breaking change is a patch as well (docs/release.md,
+          # "Versioning policy"): 1.0.0 is a deliberate manual cutover, never
+          # proposed from a `!:` or `BREAKING CHANGE:` commit.
+          if [ "$major" = "0" ] && [ "$bump" != "patch" ]; then
             next="${major}.${minor}.$((patch+1))"
           fi
 
