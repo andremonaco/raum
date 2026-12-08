@@ -29,15 +29,26 @@ func webFrame(in host: NSView, x: Double, y: Double, width: Double, height: Doub
 /// How long a terminal's rectangle must hold still before its grid is refitted.
 let settleDelay: TimeInterval = 0.12
 
+/// A translucent web layer over the grid (a dialog's dim backdrop): its box,
+/// top-left origin, and its color. `fades`: the web fades it in and out
+/// (`--overlay-fade`), so its tint does too; otherwise it comes and goes at
+/// once, like the web's.
+struct WebVeil {
+    var rect: NSRect
+    var color: CGColor
+    var fades = false
+}
+
 /// Web overlays as `raum_grid_set_overlays` receives them: `holeCount`
 /// entries of nine doubles (x, y, width, height, the top-left, top-right,
 /// bottom-right and bottom-left corner radii, and the overlay's id) where an
-/// opaque web element covers the grid, and `veilCount` entries of eight doubles (x, y,
-/// width, height, red, green, blue, alpha; colors 0–1) where a translucent
-/// one does. CSS pixels from the top-left of the grid's bounds.
+/// opaque web element covers the grid, and `veilCount` entries of nine doubles (x, y,
+/// width, height, red, green, blue, alpha; colors 0–1; and 1 when the web
+/// fades it in and out, else 0) where a translucent one does. CSS pixels from
+/// the top-left of the grid's bounds.
 struct WebOverlays {
     var holes: [WebHole] = []
-    var veils: [(rect: NSRect, color: CGColor)] = []
+    var veils: [WebVeil] = []
 
     init(
         holes: UnsafePointer<Double>?,
@@ -64,8 +75,8 @@ struct WebOverlays {
         }
         if let veils, veilCount > 0 {
             for index in 0 ..< veilCount {
-                let base = index * 8
-                self.veils.append((
+                let base = index * 9
+                self.veils.append(WebVeil(
                     rect: NSRect(
                         x: veils[base], y: veils[base + 1],
                         width: veils[base + 2], height: veils[base + 3]
@@ -73,7 +84,8 @@ struct WebOverlays {
                     color: CGColor(
                         srgbRed: veils[base + 4], green: veils[base + 5],
                         blue: veils[base + 6], alpha: veils[base + 7]
-                    )
+                    ),
+                    fades: veils[base + 8] == 1
                 ))
             }
         }

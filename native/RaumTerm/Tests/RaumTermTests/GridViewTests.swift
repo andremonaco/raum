@@ -302,6 +302,53 @@ final class GridViewTests: XCTestCase {
         ])
     }
 
+    func testVeilsTintOnlyWhatTheGridPaints() throws {
+        grid.apply(snapshot())
+        XCTAssertNil(grid.tintMaskPath, "no veil, nothing to fit")
+        // A dialog's backdrop over the whole grid. No pane here has a native
+        // body: the web shows through them, already dimmed.
+        let veil = WebVeil(rect: grid.bounds, color: CGColor(gray: 0, alpha: 0.4))
+        grid.setOverlays(holes: [], veils: [veil])
+        let region = try XCTUnwrap(grid.tintMaskPath)
+        let a = try XCTUnwrap(grid.paneView("a"))
+        XCTAssertFalse(a.hasNativeBody)
+        let header = a.convert(CGPoint(x: 200, y: 16), to: grid)
+        let body = a.convert(CGPoint(x: 200, y: a.bounds.midY + 20), to: grid)
+        XCTAssertTrue(region.contains(header), "the header is the grid's")
+        XCTAssertFalse(region.contains(body), "a web body is dimmed by the web alone")
+        grid.setOverlays(holes: [], veils: [])
+        XCTAssertNil(grid.tintMaskPath)
+    }
+
+    func testAFadingVeilLeavesWithItsBackdrop() throws {
+        grid.apply(snapshot())
+        // A backdrop the web fades: its tint stays, fading, once it is gone.
+        let scrim = WebVeil(rect: grid.bounds, color: CGColor(gray: 0, alpha: 0.4), fades: true)
+        grid.setOverlays(holes: [], veils: [scrim])
+        grid.setOverlays(holes: [], veils: [])
+        let leaving = try XCTUnwrap(grid.leavingVeils.first)
+        XCTAssertEqual(leaving.opacity, 0)
+        XCTAssertNotNil(leaving.animation(forKey: "veil-fade"))
+        XCTAssertNotNil(grid.tintMaskPath, "still fitted to the panes while it fades")
+        // Reopened meanwhile: the same tint turns around.
+        grid.setOverlays(holes: [], veils: [scrim])
+        XCTAssertTrue(grid.leavingVeils.isEmpty)
+        XCTAssertEqual(leaving.opacity, 1)
+        grid.setOverlays(holes: [], veils: [])
+        grid.dropLeavingVeil(leaving)
+        XCTAssertTrue(grid.leavingVeils.isEmpty)
+        XCTAssertNil(leaving.superlayer)
+        XCTAssertNil(grid.tintMaskPath)
+
+        // One the web shows and hides at once does the same here.
+        var plain = scrim
+        plain.fades = false
+        grid.setOverlays(holes: [], veils: [plain])
+        grid.setOverlays(holes: [], veils: [])
+        XCTAssertTrue(grid.leavingVeils.isEmpty)
+        XCTAssertNil(grid.tintMaskPath)
+    }
+
     func testOverlaysCutInAndOutAtOnceWithoutMotion() throws {
         var still = snapshot()
         still.theme.motion = GridMotionSpec()

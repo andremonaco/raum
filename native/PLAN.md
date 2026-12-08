@@ -202,8 +202,9 @@ void raum_grid_feed(const char *session_id, const uint8_t *bytes, intptr_t len);
 // corner radii (a rounded menu or toast is cut out rounded), and the
 // overlay's id, stable across calls: an id that comes or goes is an overlay
 // opening or closing, and the terminals fade out of its place or back in on
-// contract 6's `motion.overlay`. Each veil is eight: x, y, width, height, r,
-// g, b, a (0–1).
+// contract 6's `motion.overlay`. Each veil is nine: x, y, width, height, r,
+// g, b, a (0–1), and fades (1: the web fades it in and out, and its tint
+// fades on `motion.overlay` too; 0: it comes and goes at once).
 void raum_grid_set_overlays(const double *holes, intptr_t hole_count,
                             const double *veils, intptr_t veil_count);
 void raum_grid_destroy(void);

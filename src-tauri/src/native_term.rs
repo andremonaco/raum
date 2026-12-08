@@ -2298,8 +2298,9 @@ fn report_terminal_colors(window: &WebviewWindow, snapshot: &serde_json::Value) 
 /// top_right, bottom_right, bottom_left, id, ...]`, nine numbers per opaque
 /// overlay (cut out, its corners rounded by those radii; an `id` that comes
 /// or goes fades the terminals out of its place or back in). `veils`: flat
-/// `[x, y, width, height, r, g, b, a, ...]`, one octuple per translucent
-/// overlay (drawn as a tint). Both pass clicks through.
+/// `[x, y, width, height, r, g, b, a, fades, ...]`, nine numbers per
+/// translucent overlay (drawn as a tint; `fades` 1: the tint fades in and out
+/// with the overlay, 0: at once). Both pass clicks through.
 #[tauri::command]
 pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
     let Ok(grid) = library() else { return };
@@ -2308,7 +2309,7 @@ pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
     }
     let (Ok(hole_count), Ok(veil_count)) = (
         isize::try_from(holes.len() / 9),
-        isize::try_from(veils.len() / 8),
+        isize::try_from(veils.len() / 9),
     ) else {
         return;
     };

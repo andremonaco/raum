@@ -179,6 +179,31 @@ final class GridView: CutoutView {
     /// Web overlays open and close on the web's clock (`--overlay-fade`).
     override var overlayFade: MotionTiming { paneMotion.overlay }
 
+    /// The panes' sheets: all of a pane whose body is native (or the mock
+    /// card), only the header of one whose body is web. The canvas between
+    /// the panes and a web body are the web's, which dims them itself.
+    override var paintedRegion: CGPath? {
+        let palette = snapshot.map { GridPalette($0.theme) }
+        let radius = CGFloat(palette?.radius ?? 12)
+        let path = CGMutablePath()
+        for view in panes.values where !view.isHidden {
+            // Where the pane ends up (the grid is not flipped, a pane is).
+            let frame = view.frame
+            if view.hasNativeBody || view.mock {
+                let corner = min(radius, frame.width / 2, frame.height / 2)
+                path.addRoundedRect(in: frame, cornerWidth: corner, cornerHeight: corner)
+            } else {
+                let header = GridGeometry.headerRect(
+                    frameSize: frame.size, headerHeight: palette?.headerHeight ?? 33)
+                path.addRect(CGRect(
+                    x: frame.minX + header.minX, y: frame.maxY - header.maxY,
+                    width: header.width, height: header.height
+                ))
+            }
+        }
+        return path
+    }
+
     // MARK: - Snapshot
 
     func apply(_ incoming: GridSnapshot) {
@@ -411,6 +436,7 @@ final class GridView: CutoutView {
         collectTerminals()
         refreshTerminalDisplay()
         updateFirstResponder(snap)
+        updateTintMask()
     }
 
     /// Move a pane to `target` on `timing` (nil: at once). Its terminal is

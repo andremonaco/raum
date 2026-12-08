@@ -1775,7 +1775,9 @@ export interface Overlays {
    *  that comes or goes is an overlay opening or closing, and the grid fades
    *  its terminals out of its place or back in (`motion.overlay`). */
   holes: number[];
-  /** `[x, y, w, h, r, g, b, a, ...]` — translucent ones: tinted natively. */
+  /** `[x, y, w, h, r, g, b, a, fades, ...]` — translucent ones: tinted
+   *  natively. `fades` is 1 for one the web fades in and out (`fadingVeils`):
+   *  its tint fades with it, any other comes and goes at once. */
   veils: number[];
   /** Something over the grid is still fading in or out (a finite animation
    *  or transition is running on it), so what it covers is about to change
@@ -1866,6 +1868,26 @@ export const CLOSING_OVERLAY = [
   '[role="alertdialog"][data-closed]',
 ].join(", ");
 
+/**
+ * A Kobalte popover, menu or tooltip that is open or opening. Its entrance
+ * starts at opacity 0, and its cut-out starts with it: the grid fades its
+ * terminals out of the cut-out on the same clock (`--overlay-fade`), so a
+ * cut-out that waited for the overlay to show would leave it under the
+ * terminals for its first frames.
+ */
+const OPENING_OVERLAY = "[data-popper-positioner] > :not([data-closed])";
+
+/**
+ * Veils the web fades in and out (a dialog's backdrop with an entrance and an
+ * exit animation), once seen fading. The grid fades their tint on the same
+ * clock (`--overlay-fade`): such a veil counts from the first frame of its
+ * entrance and is gone with the first of its exit, where Kobalte marks it
+ * (`data-expanded`, `data-closed`). A tint that waited for the backdrop to
+ * finish would keep the panes dimmed on a canvas that is already clearing,
+ * then drop in one step.
+ */
+const fadingVeils = new WeakSet<Element>();
+
 let nextOverlayId = 1;
 const overlayIds = new WeakMap<Element, number>();
 
@@ -1914,11 +1936,13 @@ export interface ScanArea {
  * The outermost opaque box on that chain becomes a cut-out (exact edges and
  * rounded corners for menus, dialogs and toasts) unless it is closing
  * (`CLOSING_OVERLAY`); a chain that only paints a translucent color, like a
- * dialog's dim backdrop, becomes a veil so the terminal stays visible under it.
+ * dialog's dim backdrop, becomes a veil so the terminal stays visible under
+ * it, for as long as the backdrop is not fading out (`fadingVeils`).
  *
- * A chain that is fading (an entrance like the "waking" cover's, a menu's
- * fade) is judged by its opacity right now; `settling` tells the caller to
- * look again once it has moved on.
+ * A chain that is fading (an entrance like the "waking" cover's) is judged by
+ * its opacity right now; `settling` tells the caller to look again once it
+ * has moved on. A popover, menu or tooltip fading in (`OPENING_OVERLAY`) is
+ * cut out from its first frame.
  */
 export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
   const result: Overlays = { holes: [], veils: [] };
@@ -1985,11 +2009,20 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
           chain.push(e);
           opacity *= Number(styleOf(e).opacity) || 0;
         }
-        const settling = opacity < 0.999 && chain.some(isSettling);
-        if (opacity < 0.05) verdict = { solid: null, veil: null, settling };
-        else verdict.settling = settling;
         // A translucent layer above an opaque one hides nothing extra.
         if (verdict.solid) verdict.veil = null;
+        const settling = opacity < 0.999 && chain.some(isSettling);
+        const veil = verdict.veil?.el;
+        if (veil && settling) fadingVeils.add(veil);
+        const closing = settling && !!veil?.matches("[data-closed]");
+        const opening =
+          settling &&
+          (verdict.solid
+            ? verdict.solid.matches(OPENING_OVERLAY)
+            : !!veil?.matches("[data-expanded]"));
+        if (closing || (opacity < 0.05 && !opening)) {
+          verdict = { solid: null, veil: null, settling };
+        } else verdict.settling = settling;
       }
       verdicts.set(hit, verdict);
     }
@@ -2081,7 +2114,7 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
   }
   for (const [el, color] of veils) {
     const rect = clip(el);
-    if (rect) result.veils.push(...rect, ...color);
+    if (rect) result.veils.push(...rect, ...color, fadingVeils.has(el) ? 1 : 0);
   }
   return result;
 }

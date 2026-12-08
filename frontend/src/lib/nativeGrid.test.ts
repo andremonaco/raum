@@ -3477,6 +3477,63 @@ describe("findGridOverlays", () => {
     });
   });
 
+  it("cuts out a tooltip from the first frame of its entrance, not a closing one", () => {
+    const root = el(document.body);
+    const positioner = el(document.body);
+    positioner.setAttribute("data-popper-positioner", "");
+    const tooltip = el(positioner, "", { backgroundColor: "rgb(30, 30, 30)", opacity: "0" });
+    tooltip.dataset.slot = "tooltip-content";
+    at(tooltip, 40, 20, 80, 24);
+    tooltip.getAnimations = () =>
+      [
+        { playState: "running", effect: { getComputedTiming: () => ({ endTime: 150 }) } },
+      ] as unknown as Animation[];
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => (x >= 40 && x < 120 && y >= 20 && y < 44 ? tooltip : root),
+    });
+
+    expect(overlaysAt(root, AREA)).toEqual({
+      holes: [40, 20, 81, 25, 0, 0, 0, 0],
+      veils: [],
+      settling: true,
+    });
+
+    tooltip.setAttribute("data-closed", "");
+    expect(overlaysAt(root, AREA)).toEqual({ holes: [], veils: [], settling: true });
+  });
+
+  it("tints a fading backdrop from its first frame and drops it when it starts closing", () => {
+    const root = el(document.body);
+    const scrim = el(document.body, "", { backgroundColor: "rgba(0, 0, 0, 0.7)", opacity: "0" });
+    scrim.setAttribute("data-expanded", "");
+    at(scrim, 0, 0, 300, 200);
+    const fading = [
+      { playState: "running", effect: { getComputedTiming: () => ({ endTime: 150 }) } },
+    ] as unknown as Animation[];
+    scrim.getAnimations = () => fading;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: () => scrim,
+    });
+
+    // Fading in: there at once, marked as fading.
+    const tinted = { holes: [], veils: [0, 0, 301, 201, 0, 0, 0, 0.7, 1] };
+    expect(overlaysAt(root, AREA)).toEqual({ ...tinted, settling: true });
+
+    // Open: still marked, so the grid fades it out when it goes.
+    scrim.style.opacity = "1";
+    scrim.getAnimations = () => [];
+    expect(overlaysAt(root, AREA)).toEqual(tinted);
+
+    // Fading out: gone with the first frame.
+    scrim.removeAttribute("data-expanded");
+    scrim.setAttribute("data-closed", "");
+    scrim.style.opacity = "0.9";
+    scrim.getAnimations = () => fading;
+    expect(overlaysAt(root, AREA)).toEqual({ holes: [], veils: [], settling: true });
+  });
+
   it("keeps a dialog cut out when a portaled dropdown disables its pointer events", () => {
     const root = el(document.body);
     const scrim = el(document.body, "", { backgroundColor: "rgba(0, 0, 0, 0.7)" });
@@ -3498,7 +3555,7 @@ describe("findGridOverlays", () => {
 
     expect(overlaysAt(root, AREA)).toEqual({
       holes: [130, 100, 121, 81, 0, 0, 0, 0, 50, 20, 201, 151, 0, 0, 0, 0],
-      veils: [0, 0, 301, 201, 0, 0, 0, 0.7],
+      veils: [0, 0, 301, 201, 0, 0, 0, 0.7, 0],
     });
 
     dialog.style.opacity = "0";

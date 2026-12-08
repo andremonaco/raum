@@ -163,13 +163,20 @@ class CutoutView: NSView {
     private var holes: [WebHole] = []
     /// Translucent web layers (a dialog's dim backdrop) over the view, drawn
     /// here as tints so the content stays visible, dimmed, behind them.
+    /// One that fades (`WebVeil.fades`) comes and goes over `overlayFade`,
+    /// with the web's backdrop; a tint that held on while the backdrop faded
+    /// would leave the panes dimmed on a canvas that is already clearing.
     private var veilLayers: [CALayer] = []
     private var veilRects: [NSRect] = []
+    /// Tints of veils that are gone, fading out.
+    private(set) var leavingVeils: [CALayer] = []
     /// The same overlays as given, top-left origin, so they can be re-derived
     /// when this view changes height.
     private var topLeftHoles: [WebHole] = []
-    private var topLeftVeils: [(rect: NSRect, color: CGColor)] = []
+    private var topLeftVeils: [WebVeil] = []
     private let tintHost = CALayer()
+    /// Keeps the tints to `paintedRegion`.
+    private let tintMask = CAShapeLayer()
     /// The mask: what stays drawn at full strength (`baseMask`), and one layer
     /// per cut-out fading in or out.
     private let mask = CALayer()
@@ -180,6 +187,31 @@ class CutoutView: NSView {
     /// takes the web's (`PaneMotion.overlay`), none under reduced motion.
     var overlayFade: MotionTiming {
         MotionTiming(duration: 0, curve: PaneMotion.easeOut)
+    }
+
+    /// What this view itself paints, in its coordinates; nil: all of it. A
+    /// veil tints only there: where the view is transparent the web shows
+    /// through with its backdrop already on it, and a tint on top would dim
+    /// that part twice.
+    var paintedRegion: CGPath? { nil }
+
+    /// Fit the tints to `paintedRegion` as it is now.
+    func updateTintMask() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !(veilLayers.isEmpty && leavingVeils.isEmpty), let region = paintedRegion else {
+            tintHost.mask = nil
+            return
+        }
+        tintMask.frame = tintHost.bounds
+        tintMask.path = region
+        if tintHost.mask !== tintMask { tintHost.mask = tintMask }
+    }
+
+    /// The region the veils tint; nil: wherever they lie (tests).
+    var tintMaskPath: CGPath? {
+        tintHost.mask === tintMask ? tintMask.path : nil
     }
 
     override init(frame: NSRect) {
@@ -205,7 +237,7 @@ class CutoutView: NSView {
     }
 
     /// `rects` come from web layout: origin top-left of this view.
-    func setOverlays(holes topLeftHoles: [WebHole], veils: [(rect: NSRect, color: CGColor)]) {
+    func setOverlays(holes topLeftHoles: [WebHole], veils: [WebVeil]) {
         let previous = self.topLeftHoles
         self.topLeftHoles = topLeftHoles
         topLeftVeils = veils
@@ -213,14 +245,7 @@ class CutoutView: NSView {
         veilRects = veils.map { flipped($0.rect) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for old in veilLayers { old.removeFromSuperlayer() }
-        veilLayers = zip(veilRects, veils).map { rect, veil in
-            let tint = CALayer()
-            tint.frame = rect
-            tint.backgroundColor = veil.color
-            tintHost.addSublayer(tint)
-            return tint
-        }
+        applyVeils(veils)
         // Subview layers are added after `tintHost`; keep the tints on top.
         if let layer, tintHost.superlayer === layer {
             tintHost.removeFromSuperlayer()
@@ -228,7 +253,76 @@ class CutoutView: NSView {
         }
         fadeOverlays(from: previous, to: topLeftHoles)
         applyMask()
+        updateTintMask()
         CATransaction.commit()
+    }
+
+    private static let veilFades = "raum.veil.fades"
+
+    /// One tint per veil. A veil that was there keeps its tint (the same
+    /// color; its box may have moved), a new one gets one, and the tint of
+    /// one that is gone leaves — over `overlayFade` when the veil fades.
+    private func applyVeils(_ veils: [WebVeil]) {
+        let timing = overlayFade
+        var free = veilLayers
+        veilLayers = zip(veilRects, veils).map { rect, veil in
+            let tint: CALayer
+            if let index = free.firstIndex(where: { $0.backgroundColor == veil.color }) {
+                tint = free.remove(at: index)
+            } else if let index = leavingVeils.firstIndex(where: { $0.backgroundColor == veil.color }) {
+                // Back while it was fading out: turn around from where it is.
+                tint = leavingVeils.remove(at: index)
+                fade(tint, to: 1, timing: veil.fades ? timing : nil)
+            } else {
+                tint = CALayer()
+                tint.backgroundColor = veil.color
+                tintHost.addSublayer(tint)
+                if veil.fades, timing.duration > 0 {
+                    tint.opacity = 0
+                    fade(tint, to: 1, timing: timing)
+                }
+            }
+            tint.frame = rect
+            tint.setValue(veil.fades, forKey: Self.veilFades)
+            return tint
+        }
+        for old in free {
+            guard timing.duration > 0, old.value(forKey: Self.veilFades) as? Bool == true else {
+                old.removeFromSuperlayer()
+                continue
+            }
+            leavingVeils.append(old)
+            fade(old, to: 0, timing: timing)
+            DispatchQueue.main.asyncAfter(deadline: .now() + timing.duration + 0.02) { [weak self, weak old] in
+                guard let self, let old else { return }
+                self.dropLeavingVeil(old)
+            }
+        }
+    }
+
+    /// Take a tint to `opacity` from where it shows now; no timing: at once.
+    private func fade(_ tint: CALayer, to opacity: Float, timing: MotionTiming?) {
+        let from = tint.presentation()?.opacity ?? tint.opacity
+        tint.removeAnimation(forKey: "veil-fade")
+        tint.opacity = opacity
+        guard let timing, timing.duration > 0, from != opacity else { return }
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from
+        animation.toValue = opacity
+        animation.duration = timing.duration
+        animation.timingFunction = MotionLayers.timingFunction(timing.curve)
+        tint.add(animation, forKey: "veil-fade")
+    }
+
+    /// A tint that has faded out goes, unless its veil came back meanwhile.
+    func dropLeavingVeil(_ tint: CALayer) {
+        guard let index = leavingVeils.firstIndex(where: { $0 === tint }) else { return }
+        leavingVeils.remove(at: index)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.removeFromSuperlayer()
+        CATransaction.commit()
+        updateTintMask()
     }
 
     /// Start a fade for every overlay that opened or closed between
@@ -293,6 +387,7 @@ class CutoutView: NSView {
         super.layout()
         tintHost.frame = bounds
         applyMask()
+        updateTintMask()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -307,6 +402,7 @@ class CutoutView: NSView {
             setOverlays(holes: topLeftHoles, veils: topLeftVeils)
         } else {
             applyMask()
+            updateTintMask()
         }
     }
 

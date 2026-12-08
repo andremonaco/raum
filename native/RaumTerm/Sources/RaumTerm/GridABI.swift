@@ -252,8 +252,8 @@ enum SeedWatchdog {
 /// Web overlays over the whole grid, in CSS pixels from the top-left of the
 /// snapshot's `bounds`: `holeCount` entries of nine doubles (x, y, width,
 /// height, the top-left, top-right, bottom-right and bottom-left corner
-/// radii, and the overlay's id) for opaque web elements, `veilCount` entries of eight (x, y,
-/// width, height, r, g, b, a; 0–1) for translucent ones (`WebOverlays`).
+/// radii, and the overlay's id) for opaque web elements, `veilCount` entries of nine (x, y,
+/// width, height, r, g, b, a; 0–1; fades: 1 or 0) for translucent ones (`WebOverlays`).
 @_cdecl("raum_grid_set_overlays")
 public func raum_grid_set_overlays(
     _ holes: UnsafePointer<Double>?,
