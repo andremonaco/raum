@@ -21,6 +21,7 @@ use raum_core::doppel::{
 };
 use raum_core::store::ConfigStore;
 
+use super::super::dispatch::isolated_worker_installed;
 use super::super::pick::pick_in;
 use super::super::service::{DoppelService, now_ms};
 use super::super::watch::WatchReport;
@@ -789,7 +790,9 @@ fn a_fix_from_maintain_may_start_on_its_own_only_where_fixes_are_auto() {
             Some(card.id.as_str())
         );
         let started = fx.env.auto_fixes.lock().unwrap().clone();
-        if starts {
+        // A fix starts on its own only on a harness that can isolate it, and
+        // maintain looks for one on this machine's PATH (CI has none).
+        if starts && isolated_worker_installed() {
             assert_eq!(started, [("a".to_string(), card.id.clone())], "{fix:?}");
         } else {
             assert!(started.is_empty(), "{fix:?}");

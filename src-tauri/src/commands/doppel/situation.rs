@@ -209,7 +209,8 @@ pub(super) async fn own_commits(
     fix_branches: &[String],
     now_ms: u64,
 ) -> Result<Vec<OwnCommit>, String> {
-    let email = git(root, &["config", "user.email"]).await?;
+    // `--default`: an unset address is an empty answer, not a failed git.
+    let email = git(root, &["config", "--get", "--default", "", "user.email"]).await?;
     let email = email.trim();
     if email.is_empty() {
         return Err(
