@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.24](https://github.com/andremonaco/raum/releases/tag/v0.1.24) - 2026-12-08
+## [0.2.0](https://github.com/andremonaco/raum/releases/tag/v0.2.0) - 2026-12-08
+
+**raum now needs macOS 26 or later.** Terminals are drawn natively (Ghostty), and raum no longer runs on macOS 15 or older. The updater in v0.1.23 and earlier does not check the macOS version: on macOS 15 or older it offers this update and installs it, and raum then does not start. If that happened to you, reinstall v0.1.23 ([Apple silicon](https://github.com/andremonaco/raum/releases/download/v0.1.23/raum_0.1.23_aarch64.dmg), [Intel](https://github.com/andremonaco/raum/releases/download/v0.1.23/raum_0.1.23_x64.dmg)); your sessions keep running in tmux meanwhile. Homebrew refuses the upgrade on older systems. Linux builds are no longer published; v0.1.23 is the last one.
+
+### Changed for existing projects
+
+- New worktrees get a copy-on-write clone of every gitignored path of the project (dependencies, build output, env files), on top of any copy/symlink list you had. Set the project's hydration to manual to keep only your lists.
+- A project with a gitignored Python virtualenv and no `postCreate` hook of its own gets one written by an agent: opening the project starts a read-only Claude Code or Codex run that writes the script, which then runs in each new worktree.
 
 ### Added
 
