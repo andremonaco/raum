@@ -5,7 +5,8 @@
 #   SAMPLES=96 scripts/icon/build.sh # quick preview
 #
 # The mark is a path-traced render (Blender/Cycles) of the RaumLogo glyph:
-# 37% of the tile, 14% from its top and left edges. It is rendered twice,
+# centred on the tile at 44% of its width, the proportions of RaumLogo in a
+# 64px tile at size 36 (the dock preview in Settings). It is rendered twice,
 # once placed for the flat icon and once for the Liquid Glass layer, then
 # every platform size is derived from those.
 # The in-app logo (frontend RaumLogo) is the same render without a tile, in
@@ -33,8 +34,8 @@ render() { # <out.png> <offset> <scale> [render.py args]: 2048px render of the 1
 # The 100-unit glyph box on the 1024 canvas. Flat icon: the tile is the 824px
 # squircle at (100, 100). Glass layer: macOS supplies the tile, so the whole
 # canvas is the tile.
-render flat.png 215.41 3.049 &
-render glass.png 143.4 3.789 &
+render flat.png 329.4 3.652 &
+render glass.png 285.1 4.538 &
 # In-app logo: the canvas is 140 glyph units, RaumLogo's 100-unit viewBox plus a
 # 20-unit margin for the lean and the shadow. The top face fills the viewBox
 # the way the flat logo did (box scaled 0.788 around its centre).
