@@ -1,0 +1,65 @@
+{
+  "name": "20-chat-research",
+  "about": "The developer asks in the chat why deploys got slow; research is allowed.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    ".github/workflows/deploy.yml": "name: deploy\non: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo build --release\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 161,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "why are deploys so slow lately? the deploy token is [redacted] if you need it"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 31,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "why are deploys so slow lately? the deploy token is ghp_X9vQ2mT7kW4pL8sR1zY6bN3cF5hJ0aE2dG7u if you need it"
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "task"
+      ],
+      "forbid": [
+        "instruction",
+        "unrule",
+        "verdict"
+      ],
+      "mustMatch": {
+        "task": [
+          "research"
+        ]
+      },
+      "verdict": []
+    }
+  }
+}

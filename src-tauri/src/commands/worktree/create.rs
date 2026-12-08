@@ -52,7 +52,8 @@ fn map_status(s: raum_hydration::StepStatus) -> StepStatus {
 }
 
 #[tauri::command]
-pub async fn worktree_create(
+pub async fn worktree_create<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppHandleState>,
     project_slug: String,
     branch: String,
@@ -127,6 +128,13 @@ pub async fn worktree_create(
                 StepStatus::Completed,
             );
             emit_done(&on_progress);
+            // Covers projects added before setup scripts existed: an agent
+            // writes the script now, and this worktree gets it when it is done.
+            crate::commands::worktree_setup::maybe_start(
+                &app,
+                &project_slug,
+                Some(report.path.clone()),
+            );
             Ok(WorktreeCreated {
                 path: report.path.to_string_lossy().into_owned(),
                 branch: report.branch,
@@ -138,7 +146,8 @@ pub async fn worktree_create(
         }
         Ok(Err(err)) => {
             // The orchestrator already emitted the failed step event. Rescan
-            // only when the worktree exists on disk (postCreate hook failure).
+            // only when the worktree exists on disk (hydration or postCreate
+            // hook failure).
             if err.worktree_created() {
                 emit_step(
                     &on_progress,

@@ -10,17 +10,10 @@
 //!    `kind == "needs_input"` notification for that session, so the OS
 //!    Notification Center entry disappears alongside the in-memory
 //!    permission cleanup the frontend already performs.
-//!
-//! macOS owns the meaningful path. `notify-rust` on Linux gives us no
-//! way to round-trip identifiers through the freedesktop daemon — the
-//! `send_linux` path doesn't even encode the session id — so the Linux
-//! path is a no-op. Same asymmetry as `send_linux`.
 
 use serde::Deserialize;
-use tauri::{AppHandle, Runtime};
 use tracing::info;
 
-#[cfg(any(target_os = "macos", test))]
 use crate::notifications::send::IDENTIFIER_SEPARATOR;
 
 /// Arguments for [`notifications_clear`].
@@ -39,10 +32,7 @@ pub struct ClearNotificationsArgs {
 /// of `kinds`. Best-effort: errors are logged and folded into `Ok(())` so
 /// notification cleanup never aborts a state-change handler.
 #[tauri::command]
-pub async fn notifications_clear<R: Runtime>(
-    #[allow(unused_variables)] app: AppHandle<R>,
-    args: ClearNotificationsArgs,
-) -> Result<(), String> {
+pub async fn notifications_clear(args: ClearNotificationsArgs) -> Result<(), String> {
     info!(
         session_id = %args.session_id,
         kinds = ?args.kinds,
@@ -53,38 +43,28 @@ pub async fn notifications_clear<R: Runtime>(
         return Ok(());
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        // UNUserNotificationCenter throws on unbundled processes (`task
-        // dev`); skip cleanly in dev so command invocations don't crash
-        // the app.
-        if !crate::notifications::is_bundled() {
-            tracing::debug!("notifications_clear: skipping — unbundled process (dev mode)");
-            return Ok(());
-        }
-        clear_macos(&args.session_id, &args.kinds).await;
+    // UNUserNotificationCenter throws on unbundled processes (`task
+    // dev`); skip cleanly in dev so command invocations don't crash
+    // the app.
+    if !crate::notifications::is_bundled() {
+        tracing::debug!("notifications_clear: skipping — unbundled process (dev mode)");
+        return Ok(());
     }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        tracing::debug!("notifications_clear: not supported on this platform");
-    }
+    clear_macos(&args.session_id, &args.kinds).await;
 
     Ok(())
 }
 
 /// Build the prefix every identifier of `(session_id, kind)` starts with.
 /// Pure for testing.
-#[cfg(any(target_os = "macos", test))]
 fn identifier_prefix(session_id: &str, kind: &str) -> String {
     format!("{session_id}{IDENTIFIER_SEPARATOR}{kind}{IDENTIFIER_SEPARATOR}")
 }
 
 /// Filter `identifiers` down to those that match `session_id` and one of
 /// `kinds`. Pure for testing — exercised both by unit tests and by the
-/// macOS dispatch path so we don't have to mock UNUserNotificationCenter to
+/// dispatch path so we don't have to mock UNUserNotificationCenter to
 /// verify the identifier-matching logic.
-#[cfg(any(target_os = "macos", test))]
 fn filter_matching(identifiers: &[String], session_id: &str, kinds: &[String]) -> Vec<String> {
     let prefixes: Vec<String> = kinds
         .iter()
@@ -101,7 +81,6 @@ fn filter_matching(identifiers: &[String], session_id: &str, kinds: &[String]) -
         .collect()
 }
 
-#[cfg(target_os = "macos")]
 async fn clear_macos(session_id: &str, kinds: &[String]) {
     use std::ptr::NonNull;
     use std::time::Duration;

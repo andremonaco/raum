@@ -2,7 +2,7 @@
  * §9 — one changed-file row, shared by the Changes tab and the History
  * tab's expanded commits: status letter | file-type icon | bright name +
  * dim directory | per-file +/− counts | optional trailing action (passed
- * as children, hover-revealed via the `group/file` scope on this row).
+ * as children, shown on hover or keyboard focus).
  */
 
 import { Component, JSX, Show, createMemo } from "solid-js";
@@ -27,11 +27,11 @@ export const FileChangeRow: Component<FileChangeRowProps & { children?: JSX.Elem
     props.emphasized === true ? undefined : `${STATUS_LETTER[props.kind].colorClass} opacity-80`;
 
   return (
-    <li class="group/file flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-hover">
+    <li class="group/file flex items-center rounded px-1 py-0.5 hover:bg-hover">
       <StatusLetter kind={props.kind} />
       <button
         type="button"
-        class="flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[11px] hover:text-foreground"
+        class="ms-1.5 flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[11px] hover:text-foreground"
         classList={{
           "text-foreground": props.emphasized === true,
           "text-muted-foreground": props.emphasized !== true,
@@ -53,7 +53,7 @@ export const FileChangeRow: Component<FileChangeRowProps & { children?: JSX.Elem
         </span>
       </button>
       <Show when={(props.insertions ?? 0) > 0 || (props.deletions ?? 0) > 0}>
-        <span class="shrink-0 select-none font-mono text-[9px] tabular-nums">
+        <span class="ms-1.5 shrink-0 select-none font-mono text-[9px] tabular-nums">
           <Show when={(props.insertions ?? 0) > 0}>
             <span class="text-success">+{props.insertions}</span>
           </Show>
@@ -62,7 +62,13 @@ export const FileChangeRow: Component<FileChangeRowProps & { children?: JSX.Elem
           </Show>
         </span>
       </Show>
-      {props.children}
+      <Show when={props.children} keyed>
+        {(actions) => (
+          <div class="flex w-0 shrink-0 items-center gap-1.5 overflow-hidden group-focus-within/file:ms-1.5 group-focus-within/file:w-auto group-hover/file:ms-1.5 group-hover/file:w-auto">
+            {actions}
+          </div>
+        )}
+      </Show>
     </li>
   );
 };

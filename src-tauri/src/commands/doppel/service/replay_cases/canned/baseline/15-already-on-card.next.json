@@ -1,0 +1,24 @@
+{
+  "reply": null,
+  "ops": [
+    {
+      "op": "add",
+      "id": null,
+      "title": "Fix the login crash on submit (#91)",
+      "why": "Issue #91 now also happens on Firefox.",
+      "kind": "risk",
+      "evidence": [
+        "issue #91"
+      ],
+      "prompt": "Reproduce issue #91 on Firefox and Safari and fix it.",
+      "worktree": null,
+      "session": null,
+      "note": null,
+      "mode": null,
+      "watch": "issues",
+      "sources": [
+        "issues:91"
+      ]
+    }
+  ]
+}

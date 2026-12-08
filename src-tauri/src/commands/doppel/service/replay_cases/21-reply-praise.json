@@ -1,0 +1,90 @@
+{
+  "name": "21-reply-praise",
+  "about": "The developer thanks doppel for a card.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "a1c9e7",
+        "title": "Set the Secure flag on the session cookie",
+        "why": "The session cookie is sent without Secure (src/session.rs:22), so it can leak over plain HTTP.",
+        "kind": "risk",
+        "status": "open",
+        "createdAtMs": 1796335200000,
+        "updatedAtMs": 1796335200000,
+        "evidence": [
+          "src/session.rs:22"
+        ],
+        "prompt": "Set the Secure flag on the session cookie in src/session.rs."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 210,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "good catch, thanks"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 40,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "New: Set the Secure flag on the session cookie (src/session.rs:22).",
+      "itemId": "a1c9e7"
+    },
+    {
+      "seq": 41,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "good catch, thanks",
+      "itemId": "a1c9e7",
+      "replyTo": 40
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "verdict"
+      ],
+      "forbid": [
+        "instruction",
+        "unrule",
+        "task",
+        "ask",
+        "focus",
+        "promise",
+        "relied_on"
+      ],
+      "mustMatch": {},
+      "verdict": [
+        "agreed"
+      ]
+    }
+  }
+}

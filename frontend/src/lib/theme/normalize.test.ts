@@ -6,7 +6,7 @@ import { normalizeTheme, parseRawTheme } from "./normalize";
 import type { RawThemeJson } from "./types";
 
 describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
-  it("maps Dracula's terminal.* tokens straight into the xterm palette", () => {
+  it("maps Dracula's terminal.* tokens straight into the terminal palette", () => {
     const raw = dracula as RawThemeJson;
     const theme = normalizeTheme(raw, {
       id: "dracula",
@@ -19,13 +19,13 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
     expect(theme.type).toBe("dark");
 
     // Direct mappings — Dracula sets every terminal.* key explicitly, so the
-    // xterm palette should match the raw JSON without falling through to the
+    // terminal palette should match the raw JSON without falling through to the
     // baseline ANSI table.
     const colors = raw.colors!;
-    expect(theme.xterm.background).toBe(colors["terminal.background"]);
-    expect(theme.xterm.foreground).toBe(colors["terminal.foreground"]);
-    expect(theme.xterm.red).toBe(colors["terminal.ansiRed"]);
-    expect(theme.xterm.brightCyan).toBe(colors["terminal.ansiBrightCyan"]);
+    expect(theme.terminal.background).toBe(colors["terminal.background"]);
+    expect(theme.terminal.foreground).toBe(colors["terminal.foreground"]);
+    expect(theme.terminal.red).toBe(colors["terminal.ansiRed"]);
+    expect(theme.terminal.brightCyan).toBe(colors["terminal.ansiBrightCyan"]);
 
     // Chrome: editor.background drives the workbench background
     expect(theme.chrome.background).toBe(colors["editor.background"]);
@@ -49,9 +49,9 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
       sourceVersion: "test",
     });
     // No terminal.background → falls back to editor.background
-    expect(theme.xterm.background).toBe("#101010");
+    expect(theme.terminal.background).toBe("#101010");
     // No terminal.ansiRed → falls back to baked-in DARK_ANSI
-    expect(theme.xterm.red).toBe("#cd3131");
+    expect(theme.terminal.red).toBe("#cd3131");
     // chrome.background uses editor.background
     expect(theme.chrome.background).toBe("#101010");
   });
@@ -111,6 +111,26 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
     // Shadows differ by theme kind (black drop vs slate drop)
     expect(dark.chrome.shadowMd).toContain("rgb(0 0 0");
     expect(light.chrome.shadowMd).toContain("rgb(15 23 42");
+  });
+
+  it("draws every edge in the theme's text color, never its own borders", () => {
+    // Mist's panel border is its canvas' color, Rosé Pine's is transparent,
+    // Dracula's an accent: none of them reads as an edge on raum's canvas.
+    const theme = normalizeTheme(
+      {
+        type: "light",
+        colors: {
+          "editor.foreground": "#2f3634",
+          "panel.border": "#d3d9d7",
+          "widget.border": "#00000000",
+          focusBorder: "#bd93f9",
+        },
+      },
+      { id: "t", label: "T", sourceVersion: "test" },
+    );
+    expect(theme.chrome.border).toBe("color-mix(in oklab, #2f3634 12%, transparent)");
+    expect(theme.chrome.borderSubtle).toBe("color-mix(in oklab, #2f3634 8%, transparent)");
+    expect(theme.chrome.borderStrong).toBe("color-mix(in oklab, #2f3634 22%, transparent)");
   });
 });
 

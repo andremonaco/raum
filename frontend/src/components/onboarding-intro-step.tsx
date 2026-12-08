@@ -177,7 +177,7 @@ export const OnboardingIntroStep: Component = () => {
             "Keyboard-first — every action has a shortcut",
             "OS notifications when an agent needs you",
             "Global search across sessions, files, and projects (⌘F)",
-            "Worktrees with copy or symlink hydration",
+            "Worktrees that are ready to run, at no extra disk",
             "Stage and unstage from the sidebar",
             "Edit files in-app with a real editor",
           ]}

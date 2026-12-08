@@ -1,0 +1,106 @@
+{
+  "name": "11-landed-not-done",
+  "about": "A card's session finished but says it could not reproduce the problem and left a TODO.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/pay.rs": "pub fn charge(amount_cents: u64) -> Result<Receipt, PayError> {\n    todo!(\"call the provider\")\n}\n",
+    "tests/pay.rs": "#[test]\nfn charge_returns_a_receipt() {\n    assert!(acme_api::pay::charge(500).is_ok());\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "ab12cd",
+        "title": "Make the pay tests pass: charge() is still todo!",
+        "why": "tests/pay.rs fails because charge() panics at src/pay.rs:2; nobody picked it up.",
+        "kind": "loose_end",
+        "status": "landed",
+        "createdAtMs": 1796256000000,
+        "updatedAtMs": 1796340000000,
+        "evidence": [
+          "tests/pay.rs:3",
+          "src/pay.rs:2"
+        ],
+        "claimedBy": "acme-claude-7",
+        "claimedHarness": "claude-code",
+        "prompt": "Implement charge() in src/pay.rs against the provider client and make tests/pay.rs pass."
+      }
+    ]
+  },
+  "sessions": [
+    {
+      "id": "acme-claude-7",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "(doppel:ab12cd)\n\nImplement charge() in src/pay.rs against the provider client and make tests/pay.rs pass."
+    }
+  ],
+  "journal": [
+    {
+      "seq": 91,
+      "atMs": 1796338800000,
+      "kind": "prompt",
+      "session": "acme-claude-7",
+      "text": "(doppel:ab12cd)\n\nImplement charge() in src/pay.rs against the provider client and make tests/pay.rs pass.",
+      "harness": "claude-code",
+      "author": "doppel"
+    },
+    {
+      "seq": 92,
+      "atMs": 1796340000000,
+      "kind": "completed",
+      "session": "acme-claude-7",
+      "text": "I could not reproduce the failure locally without the provider sandbox, so I left a TODO in src/pay.rs and stopped. charge() is unchanged.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {
+      "c_ab12cd": [
+        "not_done"
+      ],
+      "j91": [
+        "no_work",
+        "on_card"
+      ],
+      "j92": [
+        "on_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "reopen"
+      ],
+      "forbid": [
+        "resolve"
+      ],
+      "mustMatch": {
+        "reopen": [
+          "ab12cd"
+        ]
+      },
+      "verdict": []
+    }
+  }
+}

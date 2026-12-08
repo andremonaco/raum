@@ -11,8 +11,8 @@ otherwise.
 
 | Tool  | Minimum version | Install                                           |
 | ----- | --------------- | ------------------------------------------------- |
-| tmux  | 3.2             | `brew install tmux` / `apt install tmux`          |
-| git   | 2.30            | `brew install git`  / `apt install git`           |
+| tmux  | 3.2             | `brew install tmux` |
+| git   | 2.30            | `brew install git`  |
 
 Optional (only required if you want to spawn the matching harness):
 
@@ -27,16 +27,33 @@ it, raum shows pull-request status, checks, deployments and releases per
 worktree and can merge from the UI — see
 [GitHub integration](./github-integration.md). Without it, nothing changes.
 
-Install raum itself:
-
-- **macOS** — `brew install --cask andremonaco/raum/raum`, or download the
-  Developer ID-signed and Apple-notarized `.dmg` from the
-  [latest release][releases]. Both paths launch from Finder without Gatekeeper
-  prompts.
-- **Linux** — install the `.deb` (Ubuntu/Debian) or run the `.AppImage`
-  (anything with FUSE) from the [latest release][releases].
+Install raum itself (macOS 26 or later): `brew install --cask
+andremonaco/raum/raum`, or download the Developer ID-signed and
+Apple-notarized `.dmg` from the [latest release][releases]. Both paths launch
+from Finder without Gatekeeper prompts.
 
 [releases]: https://github.com/andremonaco/raum/releases/latest
+
+### Building from source
+
+The commands are in the [README](../README.md#build-from-source)
+(`task install`, `task dev`, `task build`). Besides Rust, bun, tmux, git,
+[Task](https://taskfile.dev) and Tauri's CLI (`cargo install tauri-cli
+--version "^2" --locked`, which `task dev` and `task build` run as `cargo
+tauri`), you need **Xcode 26 or newer** (Swift 6.2 or
+newer) with its **Metal Toolchain** component (`xcodebuild -downloadComponent
+MetalToolchain`, or Xcode > Settings > Components): raum draws its terminal
+grid with a native library, the Swift package in `native/RaumTerm` (Ghostty's
+renderer); `task dev` and `task build` build it first, and `task build` puts
+it inside `raum.app`. Ghostty itself is built from its pinned source, never
+downloaded prebuilt, with a pinned Zig that `task install` does not install:
+run `task native:zig` once before the first `task dev`. The first build of
+Ghostty takes a while; later builds reuse it while it is current. The app
+itself needs macOS 26 or later.
+
+`task native:build` and `task native:test` build and test the library on
+their own; [`native/README.md`](../native/README.md) explains how it is
+built, bundled and signed.
 
 ## 2. Register your first project
 
@@ -47,9 +64,9 @@ Install raum itself:
    derives a slug from the folder name and writes
    `~/.config/raum/projects/<slug>/project.toml`. If the repo already
    contains a committed `.raum.toml`, raum turns on **in-repo settings**
-   for hydration + worktree overrides. Project settings (click the active
-   top-row tab) also expose optional **setup hooks** — pre- and post-create
-   executables that run around `git worktree add` (see
+   for hydration + worktree overrides. Click the active top-row tab to open
+   Project settings. Under **Worktrees → Custom hooks**, you can configure
+   executables to run before or after worktree creation (see
    [Worktree lifecycle hooks](./config.md#worktree-lifecycle-hooks)).
 4. Step 3 picks the default harness (Shell / Claude Code / Codex / OpenCode)
    that `⌘⌥A` will spawn.
@@ -77,13 +94,11 @@ prompt returns immediately.
 
 Getting the `raum` command on `PATH`:
 
-- **Homebrew (macOS)** — installed automatically by the cask; `brew upgrade`
+- **Homebrew** — installed automatically by the cask; `brew upgrade`
   keeps it current.
-- **`.dmg` drag-install (macOS)** — open raum, then the menu
-  **raum → Install 'raum' Command in PATH**. It drops a small launcher into
+- **`.dmg` drag-install** — open raum, then the menu
+  **raum → Install 'raum' Terminal Command**. It drops a small launcher into
   `/usr/local/bin` (falling back to `~/.local/bin`).
-- **Linux `.deb`** — the `raum` binary is already on `PATH`; `raum .` works out
-  of the box. (Background it with `raum . &` to free the shell.)
 
 ## 3. Spawn your first agent
 
@@ -94,29 +109,30 @@ Once a project is selected in the top row:
 - `⌘⇧X` — Codex.
 - `⌘⇧O` — OpenCode.
 
-The new pane drops into the project root. If the harness binary is missing,
+Point at the pane and the half where you’d like the new terminal to open.
+raum chooses a side-by-side or stacked split using the visible pane sizes and
+your terminal font size. It aims to keep both halves at least 80 columns wide
+and 24 rows tall. If the pane under the pointer is too small, raum can split
+a roomier neighbor. With the pointer outside the grid, it prefers the focused
+pane. For an explicit split of the focused pane, use `⌘D` for right or `⌘⇧D`
+for down.
+
+The new pane opens in the selected worktree, or the project root in All Worktrees. If the harness binary is missing,
 raum shows a non-blocking toast pointing at the install instructions and
 skips the spawn.
 
-Output is rendered by xterm.js with a 100 000-line scrollback. xterm.js owns
-scrollback end-to-end via three tmux server options working together:
+Every pane's terminal is a native Ghostty view (`native/RaumTerm`), fed the
+session's output straight from tmux. tmux keeps a 100 000-line history per
+session (`history-limit`); a terminal starts with the newest 10 000 rows of it
+and loads 10 000 more each time you scroll to the top. Selection, copy, paste,
+links, `⌘F` find-in-pane and the right-click menu work on the native terminal.
 
-- `terminal-overrides "*:smcup@:rmcup@"` — tmux never sends alt-screen
-  enter/exit to the attached xterm.js client, so xterm stays in the normal
-  buffer where wheel-to-scrollback works natively.
-- `mouse off` — wheel/click events reach xterm.js untouched; tmux's own
-  copy-mode is unreachable (it's unreliable with TUIs anyway).
-- `alternate-screen off` — inner Ink-based TUIs (Claude Code, Codex,
-  OpenCode) render directly into the pane's main buffer using their
-  log-update pattern (cursor positioning + `\r`, in-place rewrites). Without
-  this, a SIGWINCH-triggered full repaint would accumulate ghost frames in
-  the user's scroll history on every resize. Trade-off: a TUI's last frame
-  stays visible after exit instead of being replaced by pre-TUI content.
+`⌘F` in raum's own UI (the sidebar, the top row, an empty grid) opens the
+global search: scrollback across every open pane at once, sessions and project
+files. With a terminal focused, `⌘F` finds in that pane instead; click into
+the sidebar first to search everywhere.
 
-Use `⌘⇧F` to run a global scrollback search across every open pane at
-once.
-
-## 4. System notifications on macOS
+## 4. System notifications
 
 macOS registers an app with the Notification Center (so you can grant
 permission in **System Settings → Notifications**) only when it's
@@ -133,19 +149,18 @@ fails and raum never shows up in the notifications list.
   notifications fire, but the sidebar counters, dock badge, and
   banners all behave identically.
 
-Linux follows freedesktop conventions and works the same way in dev
-and production — no bundling step is required.
-
 ## 5. Recovery after a crash
 
 **Kill the raum app (⌘Q or `kill`), then reopen it.** tmux keeps running on
 the `-L raum` socket, so your agents are still alive. On launch raum:
 
 1. Enumerates every session on the socket.
-2. Re-attaches each one to an xterm.js pane (eager concurrent attach).
-3. Reconciles with `state/sessions.toml` — anything we don't recognise shows
-   up under the **Orphaned** group. You can right-click "Reap stale
-   sessions" to kill sessions older than a threshold (default 30 days).
+2. Re-attaches each one to its pane, a few at a time and the focused pane
+   first (other projects' panes last); the pane's native terminal is seeded
+   from tmux.
+3. Reconciles with `state/sessions.toml` — a session the layout doesn't hold
+   shows up in the dock under **Recovered** (also one whose program has
+   exited). Click it to put it back in the grid, or × it to close it.
 
 If the raum process itself crashed but tmux is still alive, the state is
 identical to a clean restart — that's the whole point of the `-L raum`

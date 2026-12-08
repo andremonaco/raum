@@ -6,10 +6,8 @@
 //! or unknown entries are logged via `tracing::warn!` and dropped so a broken
 //! user file never takes the app down.
 //!
-//! Two entries — `focus-raum` and `spawn-shell-global` — are registered as
-//! OS-level accelerators through `tauri-plugin-global-shortcut` (see
-//! `lib.rs::run`). Every other action is app-level and handled by the
-//! frontend keymap provider.
+//! Every action is app-level: the frontend keymap provider handles it while
+//! raum's window has focus. raum registers no system-wide shortcuts.
 
 use raum_core::config::Keybindings;
 use raum_core::store::ConfigStore;
@@ -17,7 +15,7 @@ use serde::Serialize;
 use tracing::warn;
 
 /// One row in the keymap: a stable action name, the accelerator that triggers
-/// it, and a human-readable description for the cheat-sheet UI.
+/// it, and a human-readable description (Settings → Keybindings).
 ///
 /// Owned strings (not `&'static str`) so [`merged_keymap`] can substitute a
 /// user override without cloning the world.
@@ -26,308 +24,206 @@ pub struct KeymapEntry {
     pub action: String,
     pub accelerator: String,
     pub description: String,
-    /// Global (OS-level) shortcuts fire even when raum is unfocused; everything
-    /// else is app-level (handled by the frontend keymap provider).
-    pub global: bool,
 }
 
 /// Internal table of defaults. `&'static str` tuples keep the data in `.rodata`;
 /// callers convert to owned [`KeymapEntry`] as needed.
-const DEFAULTS: &[(&str, &str, &str, bool)] = &[
+const DEFAULTS: &[(&str, &str, &str)] = &[
     // ---- spawn ------------------------------------------------------------
-    (
-        "spawn-shell",
-        "CmdOrCtrl+Shift+T",
-        "Spawn a shell pane",
-        false,
-    ),
+    ("spawn-shell", "CmdOrCtrl+Shift+T", "Spawn a shell pane"),
     (
         "spawn-claude-code",
         "CmdOrCtrl+Shift+C",
         "Spawn a Claude Code pane",
-        false,
     ),
-    (
-        "spawn-codex",
-        "CmdOrCtrl+Shift+X",
-        "Spawn a Codex pane",
-        false,
-    ),
+    ("spawn-codex", "CmdOrCtrl+Shift+X", "Spawn a Codex pane"),
     (
         "spawn-opencode",
         "CmdOrCtrl+Shift+O",
         "Spawn an OpenCode pane",
-        false,
     ),
     // ---- top-row navigation ----------------------------------------------
     (
         "cycle-tab-next",
         "CmdOrCtrl+Shift+]",
         "Cycle to next top-row tab",
-        false,
     ),
     (
         "cycle-tab-prev",
         "CmdOrCtrl+Shift+[",
         "Cycle to previous top-row tab",
-        false,
     ),
     (
         "select-project-1",
         "CmdOrCtrl+Shift+1",
         "Select project tab 1",
-        false,
     ),
     (
         "select-project-2",
         "CmdOrCtrl+Shift+2",
         "Select project tab 2",
-        false,
     ),
     (
         "select-project-3",
         "CmdOrCtrl+Shift+3",
         "Select project tab 3",
-        false,
     ),
     (
         "select-project-4",
         "CmdOrCtrl+Shift+4",
         "Select project tab 4",
-        false,
     ),
     (
         "select-project-5",
         "CmdOrCtrl+Shift+5",
         "Select project tab 5",
-        false,
     ),
     (
         "select-project-6",
         "CmdOrCtrl+Shift+6",
         "Select project tab 6",
-        false,
     ),
     (
         "select-project-7",
         "CmdOrCtrl+Shift+7",
         "Select project tab 7",
-        false,
     ),
     (
         "select-project-8",
         "CmdOrCtrl+Shift+8",
         "Select project tab 8",
-        false,
     ),
     (
         "select-project-9",
         "CmdOrCtrl+Shift+9",
         "Select project tab 9",
-        false,
     ),
-    (
-        "select-filter-active",
-        "CmdOrCtrl+1",
-        "Filter: Active",
-        false,
-    ),
+    ("select-filter-active", "CmdOrCtrl+1", "Filter: Active"),
     (
         "select-filter-needs-input",
         "CmdOrCtrl+2",
         "Filter: Needs input",
-        false,
     ),
-    (
-        "select-filter-recent",
-        "CmdOrCtrl+3",
-        "Filter: Recent",
-        false,
-    ),
+    ("select-filter-recent", "CmdOrCtrl+3", "Filter: Recent"),
     // ---- panes ------------------------------------------------------------
-    ("focus-pane-1", "CmdOrCtrl+Alt+1", "Focus pane 1", false),
-    ("focus-pane-2", "CmdOrCtrl+Alt+2", "Focus pane 2", false),
-    ("focus-pane-3", "CmdOrCtrl+Alt+3", "Focus pane 3", false),
-    ("focus-pane-4", "CmdOrCtrl+Alt+4", "Focus pane 4", false),
-    ("focus-pane-5", "CmdOrCtrl+Alt+5", "Focus pane 5", false),
-    ("focus-pane-6", "CmdOrCtrl+Alt+6", "Focus pane 6", false),
-    ("focus-pane-7", "CmdOrCtrl+Alt+7", "Focus pane 7", false),
-    ("focus-pane-8", "CmdOrCtrl+Alt+8", "Focus pane 8", false),
-    ("focus-pane-9", "CmdOrCtrl+Alt+9", "Focus pane 9", false),
-    (
-        "cycle-focus-forward",
-        "CmdOrCtrl+]",
-        "Cycle focus forward",
-        false,
-    ),
-    ("cycle-focus-back", "CmdOrCtrl+[", "Cycle focus back", false),
+    ("focus-pane-1", "CmdOrCtrl+Alt+1", "Focus pane 1"),
+    ("focus-pane-2", "CmdOrCtrl+Alt+2", "Focus pane 2"),
+    ("focus-pane-3", "CmdOrCtrl+Alt+3", "Focus pane 3"),
+    ("focus-pane-4", "CmdOrCtrl+Alt+4", "Focus pane 4"),
+    ("focus-pane-5", "CmdOrCtrl+Alt+5", "Focus pane 5"),
+    ("focus-pane-6", "CmdOrCtrl+Alt+6", "Focus pane 6"),
+    ("focus-pane-7", "CmdOrCtrl+Alt+7", "Focus pane 7"),
+    ("focus-pane-8", "CmdOrCtrl+Alt+8", "Focus pane 8"),
+    ("focus-pane-9", "CmdOrCtrl+Alt+9", "Focus pane 9"),
+    ("cycle-focus-forward", "CmdOrCtrl+]", "Cycle focus forward"),
+    ("cycle-focus-back", "CmdOrCtrl+[", "Cycle focus back"),
     (
         "maximize-pane",
         "CmdOrCtrl+Shift+M",
         "Toggle maximize the focused pane",
-        false,
     ),
     (
         "reset-harness",
         "CmdOrCtrl+Shift+R",
         "Reset focused pane (new session, same harness)",
-        false,
     ),
     (
         "new-tab-same-harness",
         "CmdOrCtrl+T",
         "New tab in focused pane (same harness)",
-        false,
     ),
     // ---- grid: split & layout management ----------------------------------
     (
         "split-pane-right",
         "CmdOrCtrl+D",
         "Split the focused pane to the right",
-        false,
     ),
     (
         "split-pane-down",
         "CmdOrCtrl+Shift+D",
         "Split the focused pane downward",
-        false,
     ),
-    (
-        "close-pane",
-        "CmdOrCtrl+Shift+W",
-        "Close the focused pane",
-        false,
-    ),
+    ("close-pane", "CmdOrCtrl+Shift+W", "Close the focused pane"),
     (
         "minimize-pane",
         "CmdOrCtrl+Shift+H",
         "Minimize the focused pane",
-        false,
     ),
     (
         "undo-layout",
         "CmdOrCtrl+Shift+Z",
         "Undo the last layout change",
-        false,
     ),
     // ---- grid: spatial focus & movement -----------------------------------
     (
         "focus-pane-left",
         "CmdOrCtrl+Alt+Left",
         "Focus the pane to the left",
-        false,
     ),
     (
         "focus-pane-right",
         "CmdOrCtrl+Alt+Right",
         "Focus the pane to the right",
-        false,
     ),
-    (
-        "focus-pane-up",
-        "CmdOrCtrl+Alt+Up",
-        "Focus the pane above",
-        false,
-    ),
+    ("focus-pane-up", "CmdOrCtrl+Alt+Up", "Focus the pane above"),
     (
         "focus-pane-down",
         "CmdOrCtrl+Alt+Down",
         "Focus the pane below",
-        false,
     ),
     (
         "move-pane-left",
         "CmdOrCtrl+Alt+Shift+Left",
         "Move the focused pane left",
-        false,
     ),
     (
         "move-pane-right",
         "CmdOrCtrl+Alt+Shift+Right",
         "Move the focused pane right",
-        false,
     ),
     (
         "move-pane-up",
         "CmdOrCtrl+Alt+Shift+Up",
         "Move the focused pane up",
-        false,
     ),
     (
         "move-pane-down",
         "CmdOrCtrl+Alt+Shift+Down",
         "Move the focused pane down",
-        false,
     ),
     (
         "grow-pane",
         "CmdOrCtrl+Alt+Equal",
         "Grow the focused pane (resize divider)",
-        false,
     ),
     (
         "shrink-pane",
         "CmdOrCtrl+Alt+Minus",
         "Shrink the focused pane (resize divider)",
-        false,
     ),
     // ---- fleet / broadcast ------------------------------------------------
     (
         "toggle-broadcast",
         "CmdOrCtrl+Shift+I",
         "Toggle broadcast (type to all synced panes)",
-        false,
     ),
     (
         "focus-next-waiting",
         "CmdOrCtrl+Shift+J",
         "Focus the next pane waiting for input",
-        false,
     ),
     // ---- chrome -----------------------------------------------------------
+    ("toggle-sidebar", "CmdOrCtrl+B", "Collapse/expand sidebar"),
     (
-        "toggle-sidebar",
-        "CmdOrCtrl+B",
-        "Collapse/expand sidebar",
-        false,
+        "open-doppel",
+        "CmdOrCtrl+Shift+L",
+        "Open doppel's inbox and focus the message box",
     ),
-    (
-        "toggle-quick-fire",
-        "CmdOrCtrl+Shift+K",
-        "Toggle quick-fire input",
-        false,
-    ),
-    (
-        "focus-quick-fire",
-        "CmdOrCtrl+K",
-        "Focus quick-fire input",
-        false,
-    ),
-    ("global-search", "CmdOrCtrl+F", "Global search", false),
-    (
-        "cheat-sheet",
-        "CmdOrCtrl+/",
-        "Show keymap cheat-sheet",
-        false,
-    ),
-    ("spotlight", "CmdOrCtrl+.", "Open spotlight dock", false),
-    ("reload", "CmdOrCtrl+R", "Reload the app UI", false),
+    ("global-search", "CmdOrCtrl+F", "Global search"),
+    ("spotlight", "CmdOrCtrl+.", "Open spotlight dock"),
+    ("reload", "CmdOrCtrl+R", "Reload the app UI"),
     // ---- worktrees --------------------------------------------------------
-    (
-        "new-worktree",
-        "CmdOrCtrl+Shift+N",
-        "Create a new worktree",
-        false,
-    ),
-    ("switch-worktree", "CmdOrCtrl+P", "Switch worktree", false),
-    // ---- global (OS-level) shortcuts -------------------------------------
-    ("focus-raum", "CmdOrCtrl+Alt+R", "Focus raum window", true),
-    (
-        "spawn-shell-global",
-        "CmdOrCtrl+Alt+T",
-        "Spawn a shell in the active worktree (global)",
-        true,
-    ),
+    ("new-worktree", "CmdOrCtrl+Shift+N", "Create a new worktree"),
 ];
 
 /// Return the built-in default keymap as owned [`KeymapEntry`] values.
@@ -335,33 +231,23 @@ const DEFAULTS: &[(&str, &str, &str, bool)] = &[
 pub fn default_keymap() -> Vec<KeymapEntry> {
     DEFAULTS
         .iter()
-        .map(|(action, accel, desc, global)| KeymapEntry {
+        .map(|(action, accel, desc)| KeymapEntry {
             action: (*action).to_string(),
             accelerator: (*accel).to_string(),
             description: (*desc).to_string(),
-            global: *global,
         })
         .collect()
 }
 
-/// Return the subset of defaults that are registered as OS-level global
-/// shortcuts (§12.3).
-#[must_use]
-#[allow(dead_code)]
-pub fn global_shortcut_actions() -> Vec<KeymapEntry> {
-    default_keymap().into_iter().filter(|e| e.global).collect()
-}
-
 /// Tauri accelerator validator.
 ///
-/// A conservative parser that accepts the accelerator grammar shared by
-/// `tauri`/`tao`/`global-hotkey`: one or more modifier tokens (`Cmd`, `Command`,
-/// `Super`, `Meta`, `Ctrl`, `Control`, `CmdOrCtrl`, `CommandOrControl`, `Alt`,
-/// `Option`, `AltGr`, `Shift`) joined by `+`, followed by exactly one key token.
+/// A conservative parser that accepts the Tauri accelerator grammar: one or
+/// more modifier tokens (`Cmd`, `Command`, `Super`, `Meta`, `Ctrl`, `Control`,
+/// `CmdOrCtrl`, `CommandOrControl`, `Alt`, `Option`, `AltGr`, `Shift`) joined
+/// by `+`, followed by exactly one key token.
 ///
-/// This is intentionally stricter than the real parser in order to reject
-/// obvious garbage like `"nope"` at config-load time. Anything valid here will
-/// also parse at registration time inside the plugin.
+/// This is intentionally strict in order to reject obvious garbage like
+/// `"nope"` at config-load time, before it reaches the frontend keymap.
 #[must_use]
 pub fn is_valid_accelerator(input: &str) -> bool {
     let s = input.trim();
@@ -509,8 +395,7 @@ fn merge_overrides(defaults: Vec<KeymapEntry>, kb: &Keybindings) -> Vec<KeymapEn
 }
 
 /// §12.2 — return the keymap with the user's `keybindings.toml` merged over
-/// the defaults. Used both by the `keymap_get_effective` Tauri command and by
-/// the global-shortcut registration in `lib.rs::run`.
+/// the defaults. Used by the `keymap_get_effective` Tauri command.
 #[must_use]
 pub fn merged_keymap(store: &ConfigStore) -> Vec<KeymapEntry> {
     let defaults = default_keymap();
@@ -579,10 +464,8 @@ mod tests {
             "cycle-focus-forward",
             "cycle-focus-back",
             "toggle-sidebar",
-            "toggle-quick-fire",
-            "focus-quick-fire",
+            "open-doppel",
             "new-worktree",
-            "switch-worktree",
             "maximize-pane",
             "global-search",
             "spotlight",
@@ -606,9 +489,6 @@ mod tests {
             // fleet / broadcast
             "toggle-broadcast",
             "focus-next-waiting",
-            // design D8 global shortcuts
-            "focus-raum",
-            "spawn-shell-global",
         ] {
             assert!(actions.contains(&needed), "missing action `{needed}`");
         }
@@ -631,18 +511,14 @@ mod tests {
         assert_eq!(by("reset-harness"), "CmdOrCtrl+Shift+R");
     }
 
-    /// No two app-level actions may share an accelerator, otherwise the
-    /// "last wins" conflict surfaces in the cheat-sheet. (Global OS-level
-    /// shortcuts live in a separate namespace and are excluded.)
+    /// No two actions may share an accelerator, otherwise the "last wins"
+    /// conflict makes one of them unreachable.
     #[test]
-    fn no_duplicate_app_level_accelerators() {
+    fn no_duplicate_accelerators() {
         use std::collections::HashMap;
         let mut seen: HashMap<&str, &str> = HashMap::new();
         let map = default_keymap();
         for entry in &map {
-            if entry.global {
-                continue;
-            }
             if let Some(prev) = seen.insert(&entry.accelerator, &entry.action) {
                 panic!(
                     "duplicate accelerator `{}` shared by `{}` and `{}`",
@@ -757,34 +633,206 @@ mod tests {
         assert_eq!(got.accelerator, "Ctrl+Tab");
     }
 
-    // ---- §12.3 global-shortcut coverage -----------------------------------
+    // ---- keybindings.toml written before the global shortcuts were removed ----
 
+    /// raum used to register `focus-raum` and `spawn-shell-global` as
+    /// system-wide shortcuts, and a user could override them in
+    /// `keybindings.toml`. Such a file must still load: the two actions are
+    /// unknown now, so they are warned about and left out of the keymap,
+    /// every other override still applies, nothing is quarantined, and a
+    /// later save (Settings → Keybindings) keeps the old lines as they were.
+    /// A stray top-level key such as `global = true` (never written by raum)
+    /// is ignored too; that save does not keep it.
+    #[traced_test]
     #[test]
-    fn merged_keymap_contains_global_shortcuts_with_defaults() {
+    fn keybindings_from_before_the_global_shortcut_removal_still_load() {
         let dir = tempdir().unwrap();
         let store = ConfigStore::new(dir.path());
         store.ensure_layout().unwrap();
+        let path = dir.path().join("keybindings.toml");
+        std::fs::write(
+            &path,
+            "global = true\n\
+             [overrides]\n\
+             \"focus-raum\" = \"CmdOrCtrl+Alt+Shift+R\"\n\
+             \"spawn-shell-global\" = \"CmdOrCtrl+Alt+T\"\n\
+             \"toggle-sidebar\" = \"Ctrl+Alt+B\"\n",
+        )
+        .unwrap();
+
         let merged = merged_keymap(&store);
-
-        let by_action = |action: &str| -> KeymapEntry {
-            merged
+        assert!(
+            !merged
                 .iter()
-                .find(|e| e.action == action)
-                .cloned()
-                .unwrap_or_else(|| panic!("missing `{action}`"))
-        };
+                .any(|e| e.action == "focus-raum" || e.action == "spawn-shell-global")
+        );
+        let sidebar = merged
+            .iter()
+            .find(|e| e.action == "toggle-sidebar")
+            .unwrap();
+        assert_eq!(sidebar.accelerator, "Ctrl+Alt+B");
+        assert!(logs_contain("unknown action"));
+        assert!(logs_contain("focus-raum"));
+        assert!(logs_contain("spawn-shell-global"));
 
-        let focus = by_action("focus-raum");
-        assert!(focus.global);
-        assert_eq!(focus.accelerator, "CmdOrCtrl+Alt+R");
+        // Not treated as corrupt: still in place, no `.bad-*` copy beside it.
+        assert!(path.is_file());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".bad-"));
+        assert!(!quarantined);
 
-        let shell = by_action("spawn-shell-global");
-        assert!(shell.global);
-        assert_eq!(shell.accelerator, "CmdOrCtrl+Alt+T");
+        // A save goes through the same read-modify-write as
+        // `keymap_set_override`, which keeps every entry it read.
+        let mut kb = store.read_keybindings().unwrap();
+        kb.overrides
+            .insert("global-search".to_string(), "Ctrl+K".to_string());
+        store.write_keybindings(&kb).unwrap();
+        let saved = store.read_keybindings().unwrap();
+        assert_eq!(
+            saved.overrides.get("focus-raum").map(String::as_str),
+            Some("CmdOrCtrl+Alt+Shift+R")
+        );
+        assert_eq!(
+            saved
+                .overrides
+                .get("spawn-shell-global")
+                .map(String::as_str),
+            Some("CmdOrCtrl+Alt+T")
+        );
+        assert_eq!(
+            saved.overrides.get("global-search").map(String::as_str),
+            Some("Ctrl+K")
+        );
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("global = true")
+        );
+    }
 
-        // And confirm `global_shortcut_actions` returns exactly those two.
-        let globals = global_shortcut_actions();
-        let names: Vec<&str> = globals.iter().map(|e| e.action.as_str()).collect();
-        assert_eq!(names, vec!["focus-raum", "spawn-shell-global"]);
+    /// `toggle-quick-fire` / `focus-quick-fire` belonged to the removed
+    /// quick-fire input. A `keybindings.toml` that overrides them still
+    /// loads: both are unknown now (warned, left out of the keymap), the
+    /// other overrides apply, nothing is quarantined, and a later save keeps
+    /// the old lines.
+    #[traced_test]
+    #[test]
+    fn keybindings_overriding_the_removed_quick_fire_actions_still_load() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        let path = dir.path().join("keybindings.toml");
+        std::fs::write(
+            &path,
+            "[overrides]\n\
+             \"toggle-quick-fire\" = \"CmdOrCtrl+Shift+Q\"\n\
+             \"focus-quick-fire\" = \"CmdOrCtrl+K\"\n\
+             \"toggle-sidebar\" = \"Ctrl+Alt+B\"\n",
+        )
+        .unwrap();
+
+        let merged = merged_keymap(&store);
+        assert!(!merged.iter().any(|e| e.action.contains("quick-fire")));
+        let sidebar = merged
+            .iter()
+            .find(|e| e.action == "toggle-sidebar")
+            .unwrap();
+        assert_eq!(sidebar.accelerator, "Ctrl+Alt+B");
+        assert!(logs_contain("unknown action"));
+        assert!(logs_contain("focus-quick-fire"));
+
+        assert!(path.is_file());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".bad-"));
+        assert!(!quarantined);
+
+        let kb = store.read_keybindings().unwrap();
+        store.write_keybindings(&kb).unwrap();
+        let saved = store.read_keybindings().unwrap();
+        assert_eq!(
+            saved.overrides.get("focus-quick-fire").map(String::as_str),
+            Some("CmdOrCtrl+K")
+        );
+        assert_eq!(
+            saved.overrides.get("toggle-quick-fire").map(String::as_str),
+            Some("CmdOrCtrl+Shift+Q")
+        );
+    }
+
+    /// `cheat-sheet` opened a keymap cheat sheet that no longer exists,
+    /// `switch-worktree` never had a handler, and `run-suggested-commands`
+    /// gave way to the run buttons in the agent's terminal (they are only
+    /// clicked). A `keybindings.toml` that rebinds them still loads: the
+    /// actions are unknown now (warned, left out of the keymap), the other
+    /// overrides apply, nothing is quarantined, and a later save keeps the
+    /// old lines.
+    #[traced_test]
+    #[test]
+    fn keybindings_overriding_the_removed_cheat_sheet_still_load() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        let path = dir.path().join("keybindings.toml");
+        std::fs::write(
+            &path,
+            "[overrides]\n\
+             \"cheat-sheet\" = \"CmdOrCtrl+Shift+/\"\n\
+             \"switch-worktree\" = \"CmdOrCtrl+Shift+P\"\n\
+             \"run-suggested-commands\" = \"CmdOrCtrl+Shift+Enter\"\n\
+             \"toggle-sidebar\" = \"Ctrl+Alt+B\"\n",
+        )
+        .unwrap();
+
+        let merged = merged_keymap(&store);
+        assert!(!merged.iter().any(|e| e.action == "cheat-sheet"));
+        assert!(!merged.iter().any(|e| e.action == "switch-worktree"));
+        assert!(!merged.iter().any(|e| e.action == "run-suggested-commands"));
+        let sidebar = merged
+            .iter()
+            .find(|e| e.action == "toggle-sidebar")
+            .unwrap();
+        assert_eq!(sidebar.accelerator, "Ctrl+Alt+B");
+        assert!(logs_contain("unknown action"));
+        assert!(logs_contain("cheat-sheet"));
+        assert!(logs_contain("switch-worktree"));
+        assert!(logs_contain("run-suggested-commands"));
+
+        assert!(path.is_file());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".bad-"));
+        assert!(!quarantined);
+
+        let kb = store.read_keybindings().unwrap();
+        store.write_keybindings(&kb).unwrap();
+        let saved = store.read_keybindings().unwrap();
+        assert_eq!(
+            saved.overrides.get("cheat-sheet").map(String::as_str),
+            Some("CmdOrCtrl+Shift+/")
+        );
+        assert_eq!(
+            saved.overrides.get("switch-worktree").map(String::as_str),
+            Some("CmdOrCtrl+Shift+P")
+        );
+    }
+
+    /// The keymap sent to the frontend carries no `global` flag any more.
+    #[test]
+    fn keymap_entries_serialize_without_a_global_flag() {
+        let json = serde_json::to_value(default_keymap()).unwrap();
+        let first = json.as_array().unwrap().first().unwrap();
+        let mut keys: Vec<&str> = first
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["accelerator", "action", "description"]);
     }
 }

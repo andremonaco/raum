@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use raum_core::AgentKind;
 use raum_core::harness::ModelOverride;
-use raum_tmux::{PaneContext, TerminalBridge};
+use raum_core::provenance::PromptAuthor;
+use raum_tmux::{ControlBridgeHandle, PaneContext};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::task::JoinHandle;
@@ -15,8 +16,7 @@ use tokio::task::JoinHandle;
 use super::registry::TerminalListItem;
 use super::{
     AGENT_SESSION_REMOVED_EVENT, TERMINAL_PANE_CONTEXT_CHANGED_EVENT,
-    TERMINAL_SESSION_REMOVED_EVENT, TERMINAL_SESSION_REPLACED_EVENT,
-    TERMINAL_SESSION_UPSERTED_EVENT,
+    TERMINAL_SESSION_REMOVED_EVENT, TERMINAL_SESSION_UPSERTED_EVENT,
 };
 
 /// Per-session handles kept alive for the duration of the terminal. Dropping
@@ -27,13 +27,13 @@ pub struct TerminalEntry {
     pub worktree_id: Option<String>,
     pub kind: AgentKind,
     pub created_unix: u64,
-    /// Attached tmux client (control-mode by default, PTY-wrapped legacy
-    /// fallback). Cloning the handle is cheap (Arc bump); the bridge tears
-    /// down when the last clone drops.
-    pub bridge: TerminalBridge,
-    /// Set before intentionally tearing down/replacing this PTY bridge.
+    /// Attached control-mode tmux client. Cloning the handle is cheap (Arc
+    /// bump); the bridge tears down when the last clone drops.
+    pub bridge: ControlBridgeHandle,
+    /// Set before intentionally tearing down/replacing this bridge.
     /// Reader/coalescer threads may still flush a short tail after
-    /// `shutdown_silent`; this drops stale bytes before they hit xterm.
+    /// `shutdown_silent`; this drops stale bytes before they reach the
+    /// session's terminal.
     pub bridge_output_cancelled: Arc<AtomicBool>,
     /// Polls `pane_dead` every 300 ms and emits `terminal:process-exited` when
     /// the shell/harness exits naturally (Ctrl-D / Ctrl-C). Aborted by
@@ -42,14 +42,9 @@ pub struct TerminalEntry {
     /// Debounced tmux pane-context watcher for harness tabs. Emits
     /// `terminal-pane-context-changed` when the harness updates its pane or
     /// window title. Aborted alongside the bridge on explicit kill/remove and
-    /// replaced on reattach so the PTY callback always talks to a live watcher.
+    /// replaced on reattach so the bridge's data callback always talks to a
+    /// live watcher.
     pub context_task: Option<JoinHandle<()>>,
-    /// Last cols/rows applied by `terminal_resize` (or the initial attach).
-    /// Consulted on the next resize so we can order the tmux-window and PTY
-    /// operations in whichever direction keeps `window ≥ viewport` and avoids
-    /// tmux's hatched "|..." pattern.
-    pub last_cols: u16,
-    pub last_rows: u16,
 }
 
 impl TerminalEntry {
@@ -83,9 +78,11 @@ pub struct SpawnArgs {
     pub kind: AgentKind,
     /// Working directory for the tmux session. Usually the worktree root.
     pub cwd: Option<PathBuf>,
-    /// Initial pane width in columns, measured by the webview's fitted xterm.
+    /// Initial pane width in columns: the size the pane's native terminal
+    /// reported, or the frontend's measure of the pane before it has one.
     /// When both `cols` and `rows` are provided we size the tmux pane before
-    /// spawning the harness so its first paint lands at the real dimensions.
+    /// spawning the harness so its first paint lands at the real dimensions;
+    /// absent, the session starts at tmux's default size.
     pub cols: Option<u32>,
     pub rows: Option<u32>,
     /// Optional initial prompt appended to the harness launch command. Used
@@ -93,6 +90,11 @@ pub struct SpawnArgs {
     /// passes this for user-driven spawns.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Who wrote `initial_prompt`: `doppel` for a card's launch, otherwise
+    /// raum (a commit or review brief). Nothing the frontend sends makes it
+    /// the developer's typing.
+    #[serde(default)]
+    pub prompt_author: Option<PromptAuthor>,
     /// Optional one-shot model + effort override layered on top of the
     /// user's global `extra_flags`. Only set by the cross-review picker.
     /// User-pinned conflicting flags in `extra_flags` win.
@@ -106,28 +108,31 @@ pub struct ReattachArgs {
     pub kind: AgentKind,
     pub project_slug: Option<String>,
     pub worktree_id: Option<String>,
-    /// Current xterm dimensions — we open the PTY at this size so tmux's
-    /// attached client redraws the viewport at the real geometry on its very
-    /// first frame. Mandatory for clean reattach without a follow-up SIGWINCH
-    /// cascade.
+    /// The frontend's measure of the pane — tmux's window is sized to it
+    /// before the bridge opens, so its first frame lands at the real
+    /// geometry without a follow-up SIGWINCH cascade. A session the native
+    /// grid draws uses its native terminal's reported size instead. Absent
+    /// (a pane never laid out, e.g. another project's): tmux keeps the size
+    /// it has, no resize and no repaint bounce.
     pub cols: Option<u32>,
     pub rows: Option<u32>,
     /// Compatibility-only repair mode. Public frontend reattach calls leave
     /// this false so `terminal_reattach` is bridge-only; recovery wrappers set
-    /// it to attach/register a fresh PTY bridge first, then run the harness
+    /// it to attach/register a fresh bridge first, then run the harness
     /// provider resume command through the live bridge.
     #[serde(default)]
     pub resume_after_attach: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[allow(dead_code)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReconnectHistoryStatus {
     LiveBridge,
     ProviderReplay,
-    DeferredProviderReplay,
     Unavailable,
+    /// tmux did not answer in time: nothing is known about the session,
+    /// which may well be running. Not "exited", not "gone" (Contract 9 (d)).
+    TmuxTimeout,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,19 +141,7 @@ pub struct ReconnectResult {
     pub session_id: String,
     pub history_status: ReconnectHistoryStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replaced_session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// True only on the `Unavailable` path when the session still has a
-    /// tracked row carrying harness resume state (i.e. the conversation
-    /// could be recovered later via the Recover overlay), but this attempt
-    /// could not bring it back right now. The frontend uses this to render
-    /// the Recover overlay + replay the disk snapshot instead of falling
-    /// through to a fresh spawn that would abandon the `harness_session_id`.
-    /// Skipped from the wire when false to keep the shape stable for the
-    /// common live-bridge / provider-replay cases.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub recoverable: bool,
 }
 
 impl ReconnectResult {
@@ -156,9 +149,7 @@ impl ReconnectResult {
         Self {
             session_id: session_id.into(),
             history_status: ReconnectHistoryStatus::LiveBridge,
-            replaced_session_id: None,
             message: None,
-            recoverable: false,
         }
     }
 
@@ -166,28 +157,29 @@ impl ReconnectResult {
         Self {
             session_id: session_id.into(),
             history_status: ReconnectHistoryStatus::ProviderReplay,
-            replaced_session_id: None,
             message: None,
-            recoverable: false,
         }
     }
 
-    pub(super) fn unavailable(session_id: impl Into<String>, message: impl Into<String>) -> Self {
+    /// tmux did not answer within its budget (`TmuxError::Timeout`): the
+    /// pane keeps its session and offers to try again; it must not show an
+    /// exit, relaunch or spawn anything.
+    pub(super) fn tmux_timeout(session_id: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
-            history_status: ReconnectHistoryStatus::Unavailable,
-            replaced_session_id: None,
+            history_status: ReconnectHistoryStatus::TmuxTimeout,
             message: Some(message.into()),
-            recoverable: false,
         }
     }
 
     /// Structured "unavailable, but the conversation is still recoverable"
-    /// result. Returned instead of a bare `Err` when a tracked session's
-    /// in-place resume could not commit (stale/pruned harness id, resume
-    /// command exited during the grace window) so the frontend keeps the
-    /// recoverable ghost + replays the disk snapshot rather than spawning a
-    /// fresh empty chat that abandons the persisted `harness_session_id`.
+    /// result — the only `Unavailable` there is. Returned instead of a bare
+    /// `Err` when a tracked session's in-place resume could not commit
+    /// (stale/pruned harness id, resume command exited during the grace
+    /// window) so the frontend keeps the pane on its session behind the
+    /// Recover overlay (its terminal shows the stored snapshot) rather than
+    /// spawning a fresh empty chat that abandons the persisted
+    /// `harness_session_id`.
     pub(super) fn unavailable_recoverable(
         session_id: impl Into<String>,
         message: impl Into<String>,
@@ -195,22 +187,7 @@ impl ReconnectResult {
         Self {
             session_id: session_id.into(),
             history_status: ReconnectHistoryStatus::Unavailable,
-            replaced_session_id: None,
             message: Some(message.into()),
-            recoverable: true,
-        }
-    }
-
-    pub(super) fn provider_replacement(
-        session_id: impl Into<String>,
-        replaced_session_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            session_id: session_id.into(),
-            history_status: ReconnectHistoryStatus::ProviderReplay,
-            replaced_session_id: Some(replaced_session_id.into()),
-            message: None,
-            recoverable: false,
         }
     }
 }
@@ -267,13 +244,6 @@ impl PaneContextChangedPayload {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TerminalSessionReplaced {
-    pub(super) old_session_id: String,
-    pub(super) new_session_id: String,
-}
-
 pub(crate) fn emit_terminal_session_upserted<R: Runtime>(
     app: &AppHandle<R>,
     item: &TerminalListItem,
@@ -289,25 +259,6 @@ pub(super) fn emit_terminal_session_removed<R: Runtime>(app: &AppHandle<R>, sess
     };
     if let Err(e) = app.emit(TERMINAL_SESSION_REMOVED_EVENT, &payload) {
         tracing::warn!(error = %e, session_id = %session_id, "terminal-session-removed emit failed");
-    }
-}
-
-pub(super) fn emit_terminal_session_replaced<R: Runtime>(
-    app: &AppHandle<R>,
-    old_session_id: &str,
-    new_session_id: &str,
-) {
-    let payload = TerminalSessionReplaced {
-        old_session_id: old_session_id.to_string(),
-        new_session_id: new_session_id.to_string(),
-    };
-    if let Err(e) = app.emit(TERMINAL_SESSION_REPLACED_EVENT, &payload) {
-        tracing::warn!(
-            error = %e,
-            old_session_id,
-            new_session_id,
-            "terminal-session-replaced emit failed"
-        );
     }
 }
 

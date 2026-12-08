@@ -21,7 +21,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createStore, reconcile } from "solid-js/store";
 import { agentStore, isAcknowledgedReactive, type AgentKind, type AgentState } from "./agentStore";
-import { removeTabsBySessionId, replaceTabsSessionId } from "./runtimeLayoutStore";
+import { removeTabsBySessionId } from "./runtimeLayoutStore";
 import { clearReviewLinkForSession } from "./reviewLinkStore";
 
 const TERMINAL_PANE_CONTEXT_CHANGED_EVENT = "terminal-pane-context-changed";
@@ -86,9 +86,6 @@ const [terminalStore, setTerminalStore] = createStore<TerminalStoreState>({
 });
 
 export { terminalStore };
-
-const [mru, setMru] = createSignal<string[]>([]);
-export { mru };
 
 // ---- index signals -------------------------------------------------------
 //
@@ -366,33 +363,35 @@ function applyTerminalPatch(patch: TerminalPatch): void {
 
 // ---- public mutators -----------------------------------------------------
 
-/**
- * Promote a session id to the head of the MRU list. Called by the grid
- * on `focus`; also called when an agent transitions to `waiting` so the
- * "Needs input" queue picks it up.
- */
-export function touchMru(sessionId: string): void {
-  setMru((prev) => {
-    const next = prev.filter((id) => id !== sessionId);
-    next.unshift(sessionId);
-    return next.slice(0, 64);
-  });
-}
+/** Sessions whose latest event is their removal. A full list (`setTerminals`,
+ *  `upsertListedTerminal`) can be read before that removal and arrive after
+ *  it; it must not bring the session back, or a closed session returns to the
+ *  dock. Every way a session really comes back announces itself with an
+ *  upsert event, which lifts the mark. */
+const removedByEvent = new Set<string>();
 
 export function setTerminals(items: TerminalListItem[]): void {
+  const listed = items.filter((item) => !removedByEvent.has(item.session_id));
   batch(() => {
     const seen = new Set<string>();
-    for (const item of items) seen.add(item.session_id);
+    for (const item of listed) seen.add(item.session_id);
     for (const id of Object.keys(terminalStore.byId)) {
       if (!seen.has(id)) applyTerminalPatch({ op: "remove", sessionId: id });
     }
-    for (const item of items) {
+    for (const item of listed) {
       const record = hydrateTerminalRecord(item, terminalStore.byId[item.session_id]);
       applyTerminalPatch({ op: "upsert", record });
       delete pendingWorkingStateById[item.session_id];
     }
   });
   setTerminalsReady(true);
+}
+
+/** One row of a full `terminal_list` read, applied on its own: skipped when
+ *  the session was removed meanwhile (`removedByEvent`). */
+export function upsertListedTerminal(item: TerminalListItem): void {
+  if (removedByEvent.has(item.session_id)) return;
+  upsertTerminal(item);
 }
 
 export function upsertTerminal(item: TerminalListItem | TerminalRecord): void {
@@ -404,7 +403,6 @@ export function upsertTerminal(item: TerminalListItem | TerminalRecord): void {
 
 export function removeTerminal(sessionId: string): void {
   applyTerminalPatch({ op: "remove", sessionId });
-  setMru((prev) => (prev.includes(sessionId) ? prev.filter((id) => id !== sessionId) : prev));
   delete pendingWorkingStateById[sessionId];
   clearTerminalClosing(sessionId);
 }
@@ -435,11 +433,6 @@ export function applyAgentStateToTerminal(sessionId: string, state: AgentState):
     applyTerminalPatch({ op: "setWorkingState", sessionId, next: mapped });
   } else {
     pendingWorkingStateById[sessionId] = mapped;
-  }
-  if (mapped === "waiting") {
-    // Bring the needs-input session to the front of the MRU so keyboard
-    // users can jump to the oldest pending pane quickly.
-    touchMru(sessionId);
   }
 }
 
@@ -565,13 +558,10 @@ async function hydrateHarnessPaneContext(item: TerminalListItem): Promise<void> 
 interface Selectors {
   activeTerminals: Accessor<TerminalRecord[]>;
   waitingTerminals: Accessor<TerminalRecord[]>;
-  recentTerminals: Accessor<TerminalRecord[]>;
   harnessCountsByProject: Accessor<Record<string, HarnessCounts>>;
   harnessCountsByWorktree: Accessor<Record<string, HarnessCounts>>;
-  globalHarnessCounts: Accessor<HarnessCounts>;
   activeCount: Accessor<number>;
   waitingCount: Accessor<number>;
-  idleCount: Accessor<number>;
   /** Per-project count of harnesses in `Completed` state whose result the
    *  user hasn't implicitly acknowledged yet (see `markAcknowledged` in
    *  `agentStore`). Drives the green project-tab dot. Separate memo from
@@ -604,18 +594,6 @@ const selectors: Selectors = createRoot(() => {
     const records = resolveHarnessIds(waitingIds());
     records.sort((a, b) => a.created_unix - b.created_unix);
     return records;
-  });
-
-  const recent = createMemo<TerminalRecord[]>(() => {
-    const ids = mru();
-    const hs = harnessIds();
-    const out: TerminalRecord[] = [];
-    for (const id of ids) {
-      if (!hs.has(id)) continue;
-      const record = terminalStore.byId[id];
-      if (record) out.push(record);
-    }
-    return out;
   });
 
   const byProject = createMemo<Record<string, HarnessCounts>>(() => {
@@ -672,7 +650,6 @@ const selectors: Selectors = createRoot(() => {
 
   const activeN = createMemo(() => global().active);
   const waitingN = createMemo(() => global().waiting);
-  const idleN = createMemo(() => global().idle);
 
   const unreadCompleted = createMemo<Record<string, number>>(() => {
     const buckets = idsByProjectSlug();
@@ -693,13 +670,10 @@ const selectors: Selectors = createRoot(() => {
   return {
     activeTerminals: active,
     waitingTerminals: waiting,
-    recentTerminals: recent,
     harnessCountsByProject: byProject,
     harnessCountsByWorktree: byWorktree,
-    globalHarnessCounts: global,
     activeCount: activeN,
     waitingCount: waitingN,
-    idleCount: idleN,
     unreadCompletedByProject: unreadCompleted,
   };
 });
@@ -709,20 +683,14 @@ const selectors: Selectors = createRoot(() => {
 export const activeTerminals = selectors.activeTerminals;
 /** `Needs input` filter: waiting project-scoped harnesses sorted oldest-first. */
 export const waitingTerminals = selectors.waitingTerminals;
-/** `Recent` filter: MRU list resolved against live project-scoped harnesses. */
-export const recentTerminals = selectors.recentTerminals;
 /** Live harness totals keyed by `project_slug`. */
 export const harnessCountsByProject = selectors.harnessCountsByProject;
 /** Live harness totals keyed by `worktree_id`. */
 export const harnessCountsByWorktree = selectors.harnessCountsByWorktree;
-/** Global top-right totals, derived from the indices directly. */
-export const globalHarnessCounts = selectors.globalHarnessCounts;
 /** Count of harnesses currently producing output (state = `working`). */
 export const activeCount = selectors.activeCount;
 /** §8.4 — count of harnesses in the `waiting` state, for the badge. */
 export const waitingCount = selectors.waitingCount;
-/** Count of harnesses at rest (state = `idle`). */
-export const idleCount = selectors.idleCount;
 /** Per-project count of completed harnesses whose result the user hasn't
  *  acknowledged yet. Drives the green project-tab dot. */
 export const unreadCompletedByProject = selectors.unreadCompletedByProject;
@@ -798,11 +766,6 @@ interface TerminalPaneContextChanged extends TerminalPaneContext {
   sessionId: string;
 }
 
-interface TerminalSessionReplaced {
-  oldSessionId: string;
-  newSessionId: string;
-}
-
 interface PanePromptUpdated {
   session_id: AgentStateChanged["session_id"];
   harness: AgentKind;
@@ -821,27 +784,19 @@ function sessionIdFromPayload(id: AgentStateChanged["session_id"]): string {
 
 export async function subscribeTerminalEvents(): Promise<UnlistenFn> {
   const unlistenUpsert = await listen<TerminalListItem>("terminal-session-upserted", (ev) => {
+    removedByEvent.delete(ev.payload.session_id);
     upsertTerminal(ev.payload);
     void hydrateHarnessPaneContext(ev.payload);
   });
   const unlistenRemoved = await listen<TerminalSessionRemoved>("terminal-session-removed", (ev) => {
     if (!ev.payload.session_id) return;
+    removedByEvent.add(ev.payload.session_id);
     removeTerminal(ev.payload.session_id);
     removeTabsBySessionId(ev.payload.session_id);
     // Cross-harness review: tell the backend to drop any link involving
     // this session so the linked-pane badge clears on the surviving side.
     void clearReviewLinkForSession(ev.payload.session_id);
   });
-  const unlistenReplaced = await listen<TerminalSessionReplaced>(
-    "terminal-session-replaced",
-    (ev) => {
-      const oldId = ev.payload.oldSessionId;
-      const newId = ev.payload.newSessionId;
-      if (!oldId || !newId) return;
-      replaceTabsSessionId(oldId, newId);
-      removeTerminal(oldId);
-    },
-  );
   const unlistenPaneContext = await listen<TerminalPaneContextChanged>(
     TERMINAL_PANE_CONTEXT_CHANGED_EVENT,
     (ev) => {
@@ -870,7 +825,6 @@ export async function subscribeTerminalEvents(): Promise<UnlistenFn> {
   return () => {
     unlistenUpsert();
     unlistenRemoved();
-    unlistenReplaced();
     unlistenPaneContext();
     unlistenAgentState();
     unlistenPrompt();
@@ -891,7 +845,6 @@ export function __resetTerminalStoreForTests(): void {
   setTerminalStore({
     byId: {},
   });
-  setMru([]);
   setWorkingIds(EMPTY_SET);
   setWaitingIds(EMPTY_SET);
   setIdleIds(EMPTY_SET);
@@ -900,6 +853,7 @@ export function __resetTerminalStoreForTests(): void {
   setIdsByWorktreeId(new Map());
   setLastOutputBySession(new Map());
   setTerminalsReady(false);
+  removedByEvent.clear();
   for (const key of Object.keys(pendingWorkingStateById)) {
     delete pendingWorkingStateById[key];
   }

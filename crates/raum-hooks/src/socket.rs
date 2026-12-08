@@ -30,11 +30,13 @@ pub const RAUM_PROJECT_ROOT_ENV: &str = "RAUM_PROJECT_ROOT";
 pub const RAUM_WORKTREE_ID_ENV: &str = "RAUM_WORKTREE_ID";
 pub const PER_AGENT_BACKLOG: usize = 8_000;
 
-/// Ceiling on a single newline-delimited event. Real hook payloads are a few
-/// hundred bytes; the largest plausible one is a `PermissionRequest` carrying
-/// a tool input, still far under this. A peer that never sends a newline is
-/// cut off here instead of growing the line buffer without limit.
-const MAX_EVENT_LINE_BYTES: u64 = 64 * 1024;
+/// Ceiling on a single newline-delimited event. A turn's `Stop` carries the
+/// agent's whole final reply (`last_assistant_message`, Claude Code and
+/// Codex), JSON-escaped once or twice on the way here, so a long reply runs to
+/// hundreds of KiB; an event over the limit is dropped whole, and a dropped
+/// `Stop` leaves the pane looking busy. A peer that never sends a newline is
+/// still cut off here instead of growing the line buffer without limit.
+const MAX_EVENT_LINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Pause after a failed `accept` before trying again, so an error that
 /// reproduces immediately (EMFILE, unlinked socket) cannot spin the accept
@@ -43,8 +45,9 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 
 /// Synthetic event emitted by the socket server itself when a parked
 /// `PermissionRequest` was collected without a reply: answered in the
-/// harness's own TUI (a `PostToolUse` for the same tool call arrived — see
-/// [`PendingRequests::evict_answered`]), or still unanswered
+/// harness's own TUI (a `PostToolUse` / `PostToolUseFailure` for the same
+/// tool call arrived — see [`PendingRequests::evict_answered`] — or the
+/// session submitted a new prompt), or still unanswered
 /// [`PERMISSION_GC_AFTER`] after parking — i.e. the hook script hit its
 /// client-side timeout (and answered "ask" to the harness) or was killed.
 /// Consumers use it to garbage-collect
@@ -52,6 +55,13 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 /// session's activity heuristic; it must never be classified as a state
 /// transition of its own.
 pub const PERMISSION_EXPIRED_EVENT: &str = "PermissionExpired";
+
+/// Event sent by raum's own CLI, not by a harness: `raum worktree create`,
+/// run inside a pane, created a worktree. `session_id` is the pane's
+/// `$RAUM_SESSION`; the payload is `{"path": "<worktree path>"}`. The app
+/// moves the pane into that worktree. Like [`PERMISSION_EXPIRED_EVENT`] it
+/// must never reach a state machine.
+pub const WORKTREE_CREATED_EVENT: &str = "RaumWorktreeCreated";
 
 /// How long a parked `PermissionRequest` may sit unanswered before the
 /// sweeper drops its writer and emits [`PERMISSION_EXPIRED_EVENT`].
@@ -162,6 +172,14 @@ fn tool_call(payload: &serde_json::Value) -> Option<(String, serde_json::Value)>
     Some((name, input))
 }
 
+/// Hook events that report a tool call as having run — i.e. its permission
+/// prompt, if it had one, was answered "allow" somewhere. `PostToolUse` for
+/// a call that succeeded, `PostToolUseFailure` for one that ran and failed.
+#[must_use]
+pub fn is_tool_result_event(event: &str) -> bool {
+    matches!(event, "PostToolUse" | "PostToolUseFailure")
+}
+
 /// Composite key for the pending-request registry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PendingKey {
@@ -244,12 +262,28 @@ impl PendingRequests {
     /// question — the harness will cancel its own prompt and any
     /// remaining parked writers for the session become stale.
     pub fn drop_session(&self, session_id: &str) -> usize {
+        self.evict_session(session_id).len()
+    }
+
+    /// [`Self::drop_session`] returning the evicted keys, oldest first.
+    /// Every key removed without a reply must reach the UI as a
+    /// [`PERMISSION_EXPIRED_EVENT`] (or the app-level equivalent), or the
+    /// frontend keeps offering Allow/Deny for a prompt that is gone — the
+    /// deadline sweeper only reports requests that are *still parked*.
+    pub fn evict_session(&self, session_id: &str) -> Vec<PendingKey> {
         let Ok(mut g) = self.inner.lock() else {
-            return 0;
+            return Vec::new();
         };
-        let before = g.len();
-        g.retain(|key, _| key.session_id.as_deref() != Some(session_id));
-        before - g.len()
+        let mut evicted: Vec<(u64, PendingKey)> = g
+            .iter()
+            .filter(|(k, _)| k.session_id.as_deref() == Some(session_id))
+            .map(|(k, p)| (p.seq, k.clone()))
+            .collect();
+        evicted.sort_by_key(|(seq, _)| *seq);
+        for (_, key) in &evicted {
+            g.remove(key);
+        }
+        evicted.into_iter().map(|(_, k)| k).collect()
     }
 
     /// Write `decision` (followed by a newline) to the parked writer
@@ -442,13 +476,33 @@ pub fn spawn_event_socket_with_gc(
                             // TUI answer, so `PostToolUse` is the only
                             // signal. Evict BEFORE forwarding so the expiry
                             // reaches the UI ahead of the Working edge.
-                            if ev.event == "PostToolUse"
+                            //
+                            // `PostToolUseFailure` is the same proof for a
+                            // call that was allowed and then failed (non-zero
+                            // exit, tool error) — `PostToolUse` never fires
+                            // for those. `UserPromptSubmit` proves every
+                            // earlier prompt of the session is gone: the
+                            // harness's dialog owns the input box while one
+                            // is open, so a prompt can only be submitted
+                            // once they were all answered or dismissed. That
+                            // covers a TUI *denial*, which runs no tool.
+                            if is_tool_result_event(&ev.event)
                                 && let Some(sid) = ev.session_id.as_deref()
                                 && let Some(tool) = tool_call(&ev.payload)
                                 && let Some(key) = pending.evict_answered(sid, &tool)
                             {
                                 debug!(?key, "parked permission request answered in harness TUI");
                                 let _ = tx.send(expired_event(&ev.harness, &key)).await;
+                            } else if ev.event == "UserPromptSubmit"
+                                && let Some(sid) = ev.session_id.as_deref()
+                            {
+                                for key in pending.evict_session(sid) {
+                                    debug!(
+                                        ?key,
+                                        "parked permission request superseded by a new prompt"
+                                    );
+                                    let _ = tx.send(expired_event(&ev.harness, &key)).await;
+                                }
                             }
                             if let Some(req_id) = ev.request_id.as_deref() {
                                 if let Some(wh) = write_half_slot.take() {
@@ -610,6 +664,33 @@ mod tests {
         assert_eq!(ev.payload, serde_json::Value::String("hi".to_string()));
         assert!(ev.session_id.is_none());
         assert!(ev.request_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_carrying_a_long_final_reply_is_delivered() {
+        // Claude Code and Codex put the agent's whole final reply into the
+        // Stop payload; the old 64 KiB line cap dropped such a Stop entirely.
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("events.sock");
+        let mut handle = spawn_event_socket(&sock_path).unwrap();
+
+        let reply = "x".repeat(300 * 1024);
+        let payload = serde_json::json!({ "last_assistant_message": reply }).to_string();
+        let line = serde_json::json!({ "harness": "codex", "event": "Stop", "payload": payload });
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("timed out waiting for hook event")
+            .expect("channel closed before event arrived");
+        assert_eq!(ev.event, "Stop");
+        assert!(ev.payload.as_str().is_some_and(|p| p.len() > 300 * 1024));
     }
 
     #[tokio::test]
@@ -877,6 +958,90 @@ mod tests {
         let _p2 = send(&sock_path, &post).await;
         assert_eq!(recv(&mut handle).await.event, "PostToolUse");
         assert!(handle.pending.is_empty());
+    }
+
+    /// Two ways a TUI answer shows up besides a clean `PostToolUse`: the
+    /// allowed call failed (`PostToolUseFailure`), or the prompt was denied
+    /// and the user typed a new prompt (`UserPromptSubmit`, which clears
+    /// every parked request of that session and no other).
+    #[tokio::test]
+    async fn failed_tool_and_new_prompt_evict_parked_requests() {
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("events.sock");
+        let mut handle =
+            spawn_event_socket_with_gc(&sock_path, std::time::Duration::from_secs(60)).unwrap();
+
+        async fn send(sock_path: &Path, raw: String) -> UnixStream {
+            let mut client = UnixStream::connect(sock_path).await.unwrap();
+            client.write_all(raw.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        }
+        async fn recv(handle: &mut EventSocketHandle) -> HookEvent {
+            tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+                .await
+                .expect("timed out waiting for event")
+                .expect("channel closed")
+        }
+        fn req(sid: &str, rid: &str, cmd: &str) -> String {
+            serde_json::json!({
+                "harness": "claude-code", "event": "PermissionRequest",
+                "session_id": sid, "request_id": rid,
+                "payload": { "tool_name": "Bash", "tool_input": { "command": cmd } },
+            })
+            .to_string()
+                + "\n"
+        }
+
+        let mut clients = Vec::new();
+        for (sid, rid, cmd) in [
+            ("raum-s", "req-a", "false"),
+            ("raum-s", "req-b", "ls"),
+            ("raum-s", "req-c", "pwd"),
+            ("raum-other", "req-o", "ls"),
+        ] {
+            clients.push(send(&sock_path, req(sid, rid, cmd)).await);
+            assert_eq!(recv(&mut handle).await.request_id.as_deref(), Some(rid));
+        }
+        for _ in 0..50 {
+            if handle.pending.len() == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(handle.pending.len(), 4);
+
+        let failure = serde_json::json!({
+            "harness": "claude-code", "event": "PostToolUseFailure", "session_id": "raum-s",
+            "payload": {
+                "tool_name": "Bash", "tool_input": { "command": "false" }, "error": "exit 1",
+            },
+        })
+        .to_string()
+            + "\n";
+        clients.push(send(&sock_path, failure).await);
+        let expiry = recv(&mut handle).await;
+        assert_eq!(expiry.event, PERMISSION_EXPIRED_EVENT);
+        assert_eq!(expiry.request_id.as_deref(), Some("req-a"));
+        assert_eq!(recv(&mut handle).await.event, "PostToolUseFailure");
+
+        let prompt = serde_json::json!({
+            "harness": "claude-code", "event": "UserPromptSubmit", "session_id": "raum-s",
+            "payload": { "prompt": "do something else" },
+        })
+        .to_string()
+            + "\n";
+        clients.push(send(&sock_path, prompt).await);
+        // Oldest first, and ahead of the event that superseded them.
+        for rid in ["req-b", "req-c"] {
+            let expiry = recv(&mut handle).await;
+            assert_eq!(expiry.event, PERMISSION_EXPIRED_EVENT);
+            assert_eq!(expiry.session_id.as_deref(), Some("raum-s"));
+            assert_eq!(expiry.request_id.as_deref(), Some(rid));
+        }
+        assert_eq!(recv(&mut handle).await.event, "UserPromptSubmit");
+        assert_eq!(handle.pending.parked_for_session("raum-s"), 0);
+        assert_eq!(handle.pending.parked_for_session("raum-other"), 1);
     }
 
     #[tokio::test]

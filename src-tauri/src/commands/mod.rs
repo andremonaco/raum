@@ -7,6 +7,7 @@ pub mod agent_hydrate;
 pub mod cli;
 pub mod config;
 pub mod devtools;
+pub mod doppel;
 pub mod files;
 pub mod git_watcher;
 pub mod github;
@@ -21,12 +22,15 @@ pub mod project;
 pub mod review;
 pub mod search;
 pub mod server_restart;
+pub mod session_ref;
 pub mod terminal;
 pub mod tmux_health;
 pub mod updater;
+pub mod usage;
 pub mod webview_health;
 pub mod worktree;
 pub mod worktree_progress;
+pub mod worktree_setup;
 
 // Each submodule's `#[tauri::command]` items are referenced fully-qualified from
 // `lib.rs::generate_handler!`, so we only re-export the small + small surfaces
@@ -34,8 +38,3 @@ pub mod worktree_progress;
 pub use config::*;
 pub use hotkeys::*;
 pub use worktree::*;
-
-#[tauri::command]
-pub fn ping() -> &'static str {
-    "pong"
-}

@@ -11,8 +11,7 @@
  *   - scrollback matches across every live harness on every project — each
  *     row shows `<harness icon> <tab-label> <line-with-highlighted-match>`
  *     and activating one jumps to the owning project, focuses the pane,
- *     and scrolls xterm to the match when the hit came from xterm's own
- *     buffer (tmux-only hits just focus the pane),
+ *     and lands its terminal on a match,
  *   - project file matches across all worktrees of the active project
  *     (click → open in FileEditorModal),
  *   - open pull requests of the active project (`#123`, `pr:…`, or any query
@@ -37,27 +36,21 @@ import {
   onCleanup,
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
-import {
-  clearSpotlightPendingQuery,
-  closeSpotlight,
-  spotlightOpen,
-  spotlightPendingQuery,
-  spotlightTopBarDriven,
-  spotlightTopBarQuery,
-  toggleSpotlight,
-} from "../lib/spotlightState";
+import { closeSpotlight, spotlightOpen, toggleSpotlight } from "../lib/spotlightState";
 import { addRecentSearch, clearRecentSearch, recentSearches } from "../lib/recentSearchStore";
 import { listHarnessSessions } from "../stores/terminalStore";
 import { activeProjectSlug, projectBySlug, setActiveProjectSlug } from "../stores/projectStore";
 import { resolveSessionTabLabel } from "../lib/harnessTabLabel";
 import { resolveSpawnWorktree } from "../lib/resolveSpawnWorktree";
 import { useKeymap, useKeymapAction } from "../lib/keymapContext";
+import { isReplayedNativeKey } from "../lib/nativeGrid";
+import { PANE_FIND_REQUESTED_EVENT } from "../lib/paneEvents";
 import {
   buildPreviewParts,
+  revealScrollbackMatch,
   runScrollbackSearch,
   type ScrollbackMatch,
 } from "../lib/scrollbackSearch";
-import { listTerminals, type TerminalBufferKind } from "../lib/terminalRegistry";
 import {
   compactTree,
   equalizeAllRatios,
@@ -164,10 +157,7 @@ const KEYMAP_COMMAND_TITLES: Record<string, string> = {
   "undo-layout": "Undo layout change",
   "new-worktree": "New worktree",
   // Intentionally omitted: "global-search" (the palette IS the search — a row
-  // for it would close+reopen the dock and wipe the query), and
-  // "switch-worktree" (no worktree-switcher UI exists yet, so the row + its
-  // ⌘P accelerator are dead — surface it only once a handler is wired).
-  "cheat-sheet": "Show keyboard shortcuts",
+  // for it would close+reopen the dock and wipe the query).
   "toggle-broadcast": "Toggle synchronize-input",
   "focus-next-waiting": "Focus next waiting harness",
   "reset-harness": "Reset harness",
@@ -334,15 +324,23 @@ export const SpotlightDock: Component = () => {
   // ⌘F — primary trigger, flowing through the single keymap pipeline (so the
   // binding stays rebindable). When the user is inside a terminal, ⌘F means
   // "find in THIS terminal", not "open the global dock" — so we detect terminal
-  // focus and hand off to the focused pane via `raum:pane-find-requested`
+  // focus and hand off to the focused pane via `PANE_FIND_REQUESTED_EVENT`
   // (TerminalPane listens and opens its in-pane find). This replaces the old
   // capture-phase race between the pane listener and the dock; routing both
   // intents through the one global-search handler makes the outcome
   // deterministic regardless of mount order. ⌘F anywhere else opens the dock.
-  const openSearch = (): void => {
+  //
+  // "Inside a terminal" is a chord the focused pane's native terminal handed
+  // back (`isReplayedNativeKey`) — the keyboard is the native terminal's and
+  // no web element has focus — or DOM focus in a pane's web overlays (its
+  // surface, or its overlay frame).
+  const openSearch = (e?: KeyboardEvent): void => {
     const active = document.activeElement;
-    if (active instanceof HTMLElement && active.closest(".terminal-chrome-frame")) {
-      window.dispatchEvent(new CustomEvent("raum:pane-find-requested"));
+    const inPane =
+      active instanceof HTMLElement &&
+      active.closest(".terminal-surface-frame, .pane-overlay-frame") !== null;
+    if (inPane || isReplayedNativeKey(e)) {
+      window.dispatchEvent(new CustomEvent(PANE_FIND_REQUESTED_EVENT));
       return;
     }
     // Same idea one level down: focus inside a worktree's Files tree means
@@ -357,44 +355,16 @@ export const SpotlightDock: Component = () => {
   };
   useKeymapAction("global-search", openSearch);
 
-  // On open in modal-mode: consume pendingQuery, reset state, steal focus.
-  // In top-bar-driven mode: reset state but do NOT steal focus — the top-bar
-  // input stays focused and drives the query via the effect below.
+  // On open: reset state and take focus.
   createEffect(() => {
     if (spotlightOpen()) {
-      if (spotlightTopBarDriven()) {
-        // Query comes from the top-bar; just reset the result lists.
-        setFileHits([]);
-        setScrollbackHits([]);
-        setPrHits([]);
-        setSelectedIdx(-1);
-      } else {
-        const initial = spotlightPendingQuery();
-        clearSpotlightPendingQuery();
-        setQuery(initial);
-        setFileHits([]);
-        setScrollbackHits([]);
-        setPrHits([]);
-        setSelectedIdx(-1);
-        if (initial) scheduleSearch(initial);
-        requestAnimationFrame(() => {
-          inputRef?.focus();
-          if (initial) {
-            inputRef?.setSelectionRange(initial.length, initial.length);
-          }
-        });
-      }
+      setQuery("");
+      setFileHits([]);
+      setScrollbackHits([]);
+      setPrHits([]);
+      setSelectedIdx(-1);
+      requestAnimationFrame(() => inputRef?.focus());
     }
-  });
-
-  // While top-bar-driven, keep the local query in sync with whatever the
-  // top-bar input is typing and re-run the search on each change.
-  createEffect(() => {
-    if (!spotlightTopBarDriven()) return;
-    const q = spotlightTopBarQuery();
-    setQuery(q);
-    setSelectedIdx(-1);
-    scheduleSearch(q);
   });
 
   // ---------------------------------------------------------------------------
@@ -483,7 +453,7 @@ export const SpotlightDock: Component = () => {
       const perWorktree = await Promise.all(
         worktrees.map(async (wt) => {
           try {
-            const hits = await cached(`files:${wt.path} ${q}`, () =>
+            const hits = await cached(`files:${wt.path}\0${q}`, () =>
               invoke<FileHit[]>("search_files_in_path", { path: wt.path, query: q }),
             );
             const branch =
@@ -814,24 +784,8 @@ export const SpotlightDock: Component = () => {
     if (needsProjectSwitch) setActiveProjectSlug(m.projectSlug!);
 
     const finish = (): void => {
-      const reg = listTerminals().find((t) => t.sessionId === m.sessionId);
-      // Tmux-sourced matches live outside xterm.js's scrollback (their row
-      // indices don't map 1:1 into xterm's buffer), so we only scroll for
-      // xterm-sourced hits — otherwise we'd snap the viewport somewhere
-      // misleading.
-      if (reg && (m.buffer === "normal" || m.buffer === "alternate")) {
-        reg.revealBufferLine(m.buffer as TerminalBufferKind, m.row);
-      }
-      reg?.focus();
-      try {
-        window.dispatchEvent(
-          new CustomEvent("terminal-focus-requested", {
-            detail: { sessionId: m.sessionId },
-          }),
-        );
-      } catch {
-        /* non-DOM env (tests / SSR) */
-      }
+      // Focus the pane and land its terminal on a match with a native search.
+      revealScrollbackMatch(m, query());
     };
 
     if (needsProjectSwitch) queueMicrotask(finish);
@@ -910,57 +864,37 @@ export const SpotlightDock: Component = () => {
             class="floating-surface animate-in fade-in zoom-in-95 duration-150 w-full max-w-[640px] mx-4 overflow-hidden rounded-2xl border border-border bg-popover"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Search input — hidden when the top-bar input is driving the query */}
-            <Show when={!spotlightTopBarDriven()}>
-              <div class="flex items-center gap-3 px-4 py-3.5">
-                <SearchIcon class="size-4 shrink-0 text-muted-foreground/60" />
-                <input
-                  ref={(el) => (inputRef = el)}
-                  type="text"
-                  class="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
-                  placeholder="Search files and terminals…"
-                  value={query()}
-                  onInput={(e) => handleQueryChange(e.currentTarget.value)}
-                />
-                <Show when={query()}>
-                  <button
-                    type="button"
-                    class="rounded p-0.5 text-muted-foreground/50 hover:text-foreground"
-                    onClick={() => {
-                      setQuery("");
-                      setFileHits([]);
-                      setScrollbackHits([]);
-                      setPrHits([]);
-                      setSelectedIdx(-1);
-                    }}
-                    aria-label="Clear"
-                  >
-                    <XIcon class="size-3.5" />
-                  </button>
-                </Show>
-                {/* Shortcuts affordance — opens the cheat-sheet so users can
-                    discover gestures/keys without already knowing ⌘/. */}
+            {/* Search input */}
+            <div class="flex items-center gap-3 px-4 py-3.5">
+              <SearchIcon class="size-4 shrink-0 text-muted-foreground/60" />
+              <input
+                ref={(el) => (inputRef = el)}
+                type="text"
+                class="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
+                placeholder="Search files and terminals…"
+                value={query()}
+                onInput={(e) => handleQueryChange(e.currentTarget.value)}
+              />
+              <Show when={query()}>
                 <button
                   type="button"
-                  class="focus-ring flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                  class="rounded p-0.5 text-muted-foreground/50 hover:text-foreground"
                   onClick={() => {
-                    closeSpotlight();
-                    keymap.dispatch("cheat-sheet");
+                    setQuery("");
+                    setFileHits([]);
+                    setScrollbackHits([]);
+                    setPrHits([]);
+                    setSelectedIdx(-1);
                   }}
-                  title={
-                    keymap.accelerator("cheat-sheet")
-                      ? `Keyboard shortcuts (${formatAccelerator(keymap.accelerator("cheat-sheet")!)})`
-                      : "Keyboard shortcuts"
-                  }
-                  aria-label="Show keyboard shortcuts"
+                  aria-label="Clear"
                 >
-                  ?
+                  <XIcon class="size-3.5" />
                 </button>
-                <kbd class="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                  ⌘F
-                </kbd>
-              </div>
-            </Show>
+              </Show>
+              <kbd class="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                ⌘F
+              </kbd>
+            </div>
 
             {/* Results */}
             <Show

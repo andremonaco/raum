@@ -17,7 +17,14 @@ import {
 import { harnessHealth, scanHarnessInstallState } from "../../stores/harnessStatusStore";
 import { activeProjectSlug, projectStore } from "../../stores/projectStore";
 
-import { CheckIcon, HARNESS_ICONS, PlayIcon, RaumLogo, type HarnessIconKind } from "../icons";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  HARNESS_ICONS,
+  PlayIcon,
+  RaumLogo,
+  type HarnessIconKind,
+} from "../icons";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,9 +34,9 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 
-import { PermissionBadge, StatusPill, ToggleRow } from "./shared";
+import { PermissionBadge, SettingsPanel, StatusPill, ToggleRow } from "./shared";
 import { BADGE_MODE_OPTIONS, CUSTOM_SOUND_VALUE, HARNESS_ENTRIES } from "./constants";
-import type { NotifConfig, NotifOsInfo, SystemSound } from "./types";
+import type { NotifConfig, SystemSound } from "./types";
 import { isBadgeMode, notificationReadinessLabel, pathsReady } from "./utils";
 
 /**
@@ -64,16 +71,15 @@ const HarnessNotificationsSummary: Component = () => {
   };
 
   return (
-    <div class="flex flex-col gap-1.5">
-      <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Per harness</h4>
-      <div class="flex flex-col divide-y divide-border/50 rounded border border-border bg-card/30">
+    <SettingsPanel title="Per harness">
+      <div class="settings-list">
         <For each={HARNESS_ENTRIES.filter((e) => e.id !== "shell")}>
           {(entry) => {
             const Icon = HARNESS_ICONS[entry.id];
             return (
-              <div class="flex items-center gap-2 px-3 py-2">
+              <div class="settings-row justify-start!">
                 <Icon class="size-3.5 shrink-0 text-foreground" />
-                <span class="text-xs text-foreground">{entry.label}</span>
+                <span class="settings-row-title">{entry.label}</span>
                 <span class="ml-auto">
                   <StatusPill tone={rowTone(entry.id)}>{rowLabel(entry.id)}</StatusPill>
                 </span>
@@ -82,10 +88,10 @@ const HarnessNotificationsSummary: Component = () => {
           }}
         </For>
       </div>
-      <p class="text-[10px] text-muted-foreground">
-        Configure or reinstall each harness from Settings → Harnesses.
+      <p class="settings-description border-t border-border-subtle px-3.5 py-2.5">
+        Manage notification hooks in Harnesses.
       </p>
-    </div>
+    </SettingsPanel>
   );
 };
 
@@ -116,7 +122,7 @@ const DockBadgePreview: Component<{ mode: BadgeMode }> = (props) => {
       <Show when={showBadge()}>
         <span
           class={cx(
-            "absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full text-[10px] font-semibold shadow ring-2 ring-background",
+            "absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full text-xs font-semibold shadow ring-2 ring-background",
             badgeTone(),
           )}
         >
@@ -147,14 +153,14 @@ const NotificationBannerPreview: Component<{ enabled: boolean }> = (props) => {
       </div>
       <div class="min-w-0 flex-1">
         <div class="flex items-baseline gap-1.5">
-          <span class="text-[10px] font-medium text-foreground">raum</span>
-          <span class="truncate text-[9px] text-muted-foreground">now</span>
+          <span class="text-xs font-medium text-foreground">raum</span>
+          <span class="truncate text-[11px] text-muted-foreground">now</span>
         </div>
-        <p class="mt-0.5 truncate text-[11px] font-semibold text-foreground">α raum</p>
-        <p class="mt-0.5 line-clamp-2 text-[10px] text-muted-foreground">Claude needs you.</p>
+        <p class="mt-0.5 truncate text-[13px] font-semibold text-foreground">α raum</p>
+        <p class="mt-0.5 line-clamp-2 text-xs text-muted-foreground">Claude needs you.</p>
       </div>
       <Show when={!props.enabled}>
-        <span class="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+        <span class="pointer-events-none absolute inset-x-0 bottom-1 text-center text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           Banners are off
         </span>
       </Show>
@@ -183,18 +189,8 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
     };
   });
 
-  // Platform detection controls whether the Dock badge subsection is
-  // rendered. Tauri's `set_badge_count` only reliably hits the macOS dock;
-  // on Linux it targets the Unity launcher protocol, which GNOME Shell —
-  // the dominant DE — does not implement. Rather than surface a toggle
-  // that silently no-ops, we hide the subsection entirely off-macOS.
-  const [osInfo] = createResource<NotifOsInfo>(() =>
-    invoke<NotifOsInfo>("os_info").catch(() => ({ family: "other" as const })),
-  );
-  const isMacos = () => osInfo()?.family === "macos";
-
-  // OS-bundled sounds for the dropdown. Empty on platforms with no known
-  // sound directory; the UI degrades to "None" + "Custom path…".
+  // OS-bundled sounds for the dropdown. Empty when the system sound
+  // directory cannot be read; the UI degrades to "None" + "Custom path…".
   const [systemSounds] = createResource<SystemSound[]>(async () => {
     try {
       return await invoke<SystemSound[]>("notifications_list_system_sounds");
@@ -327,31 +323,32 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
   };
 
   return (
-    <div class="flex flex-col gap-4">
+    <div class="settings-page-content">
       {/* OS Permission */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">OS Permission</h4>
-        <div class="flex items-center justify-between rounded border border-border bg-card/30 px-3 py-2">
+      <SettingsPanel title="macOS permission">
+        <div class="settings-row">
           <div>
-            <p class="text-xs text-foreground">System notifications</p>
-            <p class="text-[10px] text-muted-foreground">
+            <p class="settings-row-title flex flex-wrap items-center gap-2 font-medium">
+              System notifications
+              <PermissionBadge />
+            </p>
+            <p class="text-xs text-muted-foreground">
               Required to show alerts in the notification center.
             </p>
           </div>
-          <div class="flex items-center gap-2">
-            <PermissionBadge />
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
             <button
               type="button"
-              class="rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+              class="settings-control hover:bg-hover"
               onClick={handleOpenOsSettings}
               disabled={saving()}
-              title="Open macOS / Linux notification settings"
+              title="Open macOS notification settings"
             >
               Open Settings
             </button>
             <button
               type="button"
-              class="rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+              class="settings-control hover:bg-hover"
               onClick={() => void sendTestNotification()}
               title="Send a test notification to verify it reaches you."
             >
@@ -360,30 +357,19 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
           </div>
         </div>
         <Show when={notificationStateNote()}>
-          <p class="rounded border border-warning/30 bg-warning/10 px-2 py-1 text-[10px] text-warning">
+          <p class="border-t border-border-subtle bg-warning/10 px-3.5 py-2 text-xs text-warning">
             {notificationStateNote()}
           </p>
         </Show>
         <Show when={notificationBundleId() && !notificationDevMode()}>
-          <p class="text-[10px] text-muted-foreground">
+          <p class="settings-description border-t border-border-subtle px-3.5 py-2">
             Authorization checked for <code>{notificationBundleId()}</code>.
           </p>
         </Show>
-      </div>
+      </SettingsPanel>
 
-      {/* Per-harness notification readiness (read-only). */}
-      <HarnessNotificationsSummary />
-
-      {/* Delivery — two delivery channels (OS banner + dock badge) with
-          live preview mocks so users can see exactly what each toggle
-          controls. The dock-badge subsection is hidden entirely on
-          non-macOS because Tauri's set_badge_count does not reliably
-          target GNOME Shell. */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Delivery</h4>
-
-        {/* Banner master toggle + live preview. */}
-        <div class="flex flex-col gap-2 rounded border border-border bg-card/30 p-3">
+      <SettingsPanel title="Delivery">
+        <div class="settings-list">
           <ToggleRow
             label="Show notification banners"
             description="Pop an OS notification banner when an agent waits, finishes, or needs permission. Turn off for badge-only, silent delivery."
@@ -391,87 +377,71 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
             onChange={handleBannerToggle}
             disabled={saving()}
           />
-          <div class="flex justify-center py-1">
+          <div class="flex justify-center bg-surface-sunken px-3.5 py-3">
             <NotificationBannerPreview
               enabled={seeded() ? localBannerEnabled() : (config()?.notify_banner_enabled ?? true)}
             />
           </div>
-        </div>
-
-        {/* Dock badge — macOS only. */}
-        <Show when={isMacos()}>
-          <div class="mt-1.5 flex flex-col gap-2 rounded border border-border bg-card/30 p-3">
-            <div class="flex items-start justify-between gap-3">
-              <div class="min-w-0 flex-1">
-                <p class="text-xs text-foreground">Dock badge</p>
-                <p class="text-[10px] text-muted-foreground">
-                  Show a count on the raum dock icon. Independent of banners — leave this on for a
-                  silent "glance" signal.
-                </p>
-              </div>
-              <DockBadgePreview
-                mode={seeded() ? localBadgeMode() : (config()?.badge_mode ?? "all_unread")}
-              />
-            </div>
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                as="button"
-                type="button"
-                disabled={saving()}
-                class="flex flex-1 items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
-              >
-                <span class="truncate">
-                  {BADGE_MODE_OPTIONS.find((o) => o.value === localBadgeMode())?.label ??
-                    "All unread"}
-                </span>
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  class="size-3 shrink-0 text-muted-foreground"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
+          <div class="settings-row flex-nowrap!">
+            <div class="min-w-0">
+              <p class="settings-row-title font-medium">Dock badge</p>
+              <p class="settings-description">
+                Show a count on the raum Dock icon, even when banners are off.
+              </p>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  as="button"
+                  type="button"
+                  disabled={saving()}
+                  aria-label="Dock badge mode"
+                  class="settings-control mt-2 flex w-full max-w-56 items-center justify-between gap-2 hover:bg-hover"
                 >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </DropdownMenuTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuContent class="min-w-[var(--kb-popper-anchor-width)]">
-                  <For each={BADGE_MODE_OPTIONS}>
-                    {(opt) => (
-                      <DropdownMenuItem
-                        class="text-xs"
-                        onSelect={() => void handleBadgeModeSelect(opt.value)}
-                      >
-                        <CheckIcon
-                          class={cx(
-                            "size-3",
-                            localBadgeMode() === opt.value ? "opacity-100" : "opacity-0",
-                          )}
-                        />
-                        <span class="flex flex-col">
-                          <span>{opt.label}</span>
-                          <span class="text-[10px] text-muted-foreground">{opt.description}</span>
-                        </span>
-                      </DropdownMenuItem>
-                    )}
-                  </For>
-                </DropdownMenuContent>
-              </DropdownMenuPortal>
-            </DropdownMenu>
+                  <span class="truncate">
+                    {BADGE_MODE_OPTIONS.find((o) => o.value === localBadgeMode())?.label ??
+                      "All unread"}
+                  </span>
+                  <ChevronDownIcon
+                    class="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                </DropdownMenuTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuContent class="settings-menu min-w-[var(--kb-popper-anchor-width)]">
+                    <For each={BADGE_MODE_OPTIONS}>
+                      {(opt) => (
+                        <DropdownMenuItem
+                          class="text-[13px]"
+                          onSelect={() => void handleBadgeModeSelect(opt.value)}
+                        >
+                          <CheckIcon
+                            class={cx(
+                              "size-3.5",
+                              localBadgeMode() === opt.value ? "opacity-100" : "opacity-0",
+                            )}
+                          />
+                          <span class="flex flex-col">
+                            <span>{opt.label}</span>
+                            <span class="text-xs text-muted-foreground">{opt.description}</span>
+                          </span>
+                        </DropdownMenuItem>
+                      )}
+                    </For>
+                  </DropdownMenuContent>
+                </DropdownMenuPortal>
+              </DropdownMenu>
+            </div>
+            <DockBadgePreview
+              mode={seeded() ? localBadgeMode() : (config()?.badge_mode ?? "all_unread")}
+            />
           </div>
-        </Show>
-      </div>
+        </div>
+      </SettingsPanel>
 
       {/* When to notify — event filters. Only meaningful while banners
           are on; we gray them out (via `disabled`) when the master
           switch is off so the interaction hints at the dependency. */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">When to notify</h4>
-        <div class="flex flex-col gap-1">
+      <SettingsPanel title="When to notify">
+        <div class="settings-list">
           <ToggleRow
             label="Agent needs input"
             description="Banner when an agent is waiting for your reply."
@@ -487,13 +457,11 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
             disabled={saving() || !(seeded() ? localBannerEnabled() : true)}
           />
         </div>
-      </div>
+      </SettingsPanel>
 
-      {/* Sound */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Sound</h4>
-        <div class="flex flex-col gap-1.5 rounded border border-border bg-card/30 px-3 py-2">
-          <p class="text-[10px] text-muted-foreground">
+      <SettingsPanel title="Sound">
+        <div class="flex flex-col gap-2 px-3.5 py-3">
+          <p class="settings-description">
             Pick an OS-bundled alert sound or point to your own file. Sounds are read from the
             user's system, never bundled or downloaded.
           </p>
@@ -503,29 +471,21 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
                 as="button"
                 type="button"
                 disabled={saving()}
-                class="flex flex-1 items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
+                aria-label="Alert sound"
+                class="settings-control flex flex-1 items-center justify-between gap-2 hover:bg-hover"
               >
                 <span class="truncate">{triggerLabel()}</span>
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  class="size-3 shrink-0 text-muted-foreground"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
+                <ChevronDownIcon
+                  class="size-3.5 shrink-0 text-muted-foreground"
                   aria-hidden="true"
-                >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
+                />
               </DropdownMenuTrigger>
               <DropdownMenuPortal>
-                <DropdownMenuContent class="max-h-[280px] min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
-                  <DropdownMenuItem class="text-xs" onSelect={() => void handleSoundSelect("")}>
+                <DropdownMenuContent class="settings-menu max-h-[280px] min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
+                  <DropdownMenuItem class="text-[13px]" onSelect={() => void handleSoundSelect("")}>
                     <CheckIcon
                       class={cx(
-                        "size-3",
+                        "size-3.5",
                         !customMode() && !localSound() ? "opacity-100" : "opacity-0",
                       )}
                     />
@@ -536,12 +496,12 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
                     <For each={systemSounds() ?? []}>
                       {(s) => (
                         <DropdownMenuItem
-                          class="text-xs"
+                          class="text-[13px]"
                           onSelect={() => void handleSoundSelect(s.path)}
                         >
                           <CheckIcon
                             class={cx(
-                              "size-3",
+                              "size-3.5",
                               !customMode() && localSound() === s.path
                                 ? "opacity-100"
                                 : "opacity-0",
@@ -554,10 +514,10 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
                   </Show>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    class="text-xs"
+                    class="text-[13px]"
                     onSelect={() => void handleSoundSelect(CUSTOM_SOUND_VALUE)}
                   >
-                    <CheckIcon class={cx("size-3", customMode() ? "opacity-100" : "opacity-0")} />
+                    <CheckIcon class={cx("size-3.5", customMode() ? "opacity-100" : "opacity-0")} />
                     <span>Custom path…</span>
                   </DropdownMenuItem>
                 </DropdownMenuContent>
@@ -565,20 +525,20 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
             </DropdownMenu>
             <button
               type="button"
-              class="flex size-7 shrink-0 items-center justify-center rounded border border-border bg-background text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+              class="settings-control grid size-8 shrink-0 place-items-center hover:bg-hover"
               onClick={handlePreview}
               disabled={saving() || !localSound()}
               title="Play sound"
               aria-label="Play sound"
             >
-              <PlayIcon class="size-3" />
+              <PlayIcon class="size-3.5" />
             </button>
           </div>
           <Show when={customMode()}>
             <input
               type="text"
               placeholder="/path/to/sound.mp3"
-              class="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none disabled:opacity-50"
+              class="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none disabled:opacity-50"
               value={localSound()}
               onInput={(e) => setLocalSound(e.currentTarget.value)}
               onBlur={handleCustomBlur}
@@ -586,7 +546,8 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
             />
           </Show>
         </div>
-      </div>
+      </SettingsPanel>
+      <HarnessNotificationsSummary />
     </div>
   );
 };

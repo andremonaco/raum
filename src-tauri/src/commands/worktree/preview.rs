@@ -101,15 +101,29 @@ pub fn worktree_preview_path(
     })
 }
 
-#[tauri::command(async)]
-pub fn worktree_preview_manifest(
+/// What hydration will do for the next worktree of this project. In `auto`
+/// mode this runs `git ls-files` in the project root, so it goes to the
+/// blocking pool.
+#[tauri::command]
+pub async fn worktree_preview_manifest(
     state: tauri::State<'_, AppHandleState>,
     project_slug: String,
 ) -> Result<WorktreeManifestPreview, String> {
     let effective = load_effective(&state, &project_slug)?;
+    let manifest = effective.hydration;
+    let root = effective.root_path;
+    let mode = manifest.mode;
+    let plan = blocking("hydration plan", move || {
+        raum_hydration::plan_hydration(&root, &manifest)
+    })
+    .await?
+    .map_err(|e| format!("hydration plan: {e}"))?;
     Ok(WorktreeManifestPreview {
-        copy: effective.hydration.copy.clone(),
-        symlink: effective.hydration.symlink.clone(),
+        mode,
+        copy: plan.copy,
+        clone: plan.clone,
+        symlink: plan.symlink,
+        left_out: plan.left_out,
         from_raum_toml: effective.has_raum_toml,
     })
 }

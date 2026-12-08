@@ -42,8 +42,7 @@ const END_MARKER: &str = "__RAUM_ENV_END__";
 const PROBED_VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
 
 /// Fallback locale when neither the shell probe nor the existing process
-/// env has a usable value. `en_US.UTF-8` is near-universally present on
-/// macOS and every mainstream Linux distro.
+/// env has a usable value. `en_US.UTF-8` is always present on macOS.
 const DEFAULT_LOCALE: &str = "en_US.UTF-8";
 
 /// Prepend the user's interactive-shell `PATH` and well-known developer
@@ -62,7 +61,7 @@ pub fn augment_process_path() {
         "path_env: initial environment"
     );
 
-    let probed = login_shell_env().unwrap_or_default();
+    let probed = cached_or_probed_login_env();
 
     // --- PATH: merge login-shell PATH + well-known dev dirs into existing ---
     let mut additions: Vec<PathBuf> = Vec::new();
@@ -117,16 +116,123 @@ fn set_env(key: &str, value: &str) {
     }
 }
 
+/// Login-shell env for this launch, without making the window wait for it.
+///
+/// An interactive login shell takes anywhere from ~100 ms to the full
+/// [`SHELL_PROBE_TIMEOUT`] (nvm, compinit, a cold disk after boot) and this runs
+/// before the window exists, so every launch paid for it up front. The result
+/// almost never changes between launches, so it is cached on disk and reused as
+/// long as the same shell is configured and none of its startup files changed.
+/// A reused cache is re-probed on a background thread, which only rewrites the
+/// file: changes made outside the rc files (a tool manager's own state) reach
+/// the next launch instead of costing this one its startup. The live process
+/// env is never touched from that thread — see [`set_env`].
+fn cached_or_probed_login_env() -> std::collections::HashMap<String, String> {
+    let shell = login_shell();
+    let fingerprint = rc_fingerprint();
+    if let Some(cache) = read_env_cache()
+        && cache.shell == shell
+        && cache.fingerprint == fingerprint
+        && cache.env.contains_key("PATH")
+    {
+        info!("path_env: using cached login shell env; refreshing in background");
+        std::thread::spawn(move || {
+            if let Some(env) = login_shell_env() {
+                write_env_cache(&EnvCache {
+                    shell,
+                    fingerprint,
+                    env,
+                });
+            }
+        });
+        return cache.env;
+    }
+    let env = login_shell_env().unwrap_or_default();
+    if env.contains_key("PATH") {
+        write_env_cache(&EnvCache {
+            shell,
+            fingerprint,
+            env: env.clone(),
+        });
+    }
+    env
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EnvCache {
+    shell: String,
+    /// Modification times of the shell startup files the probe depends on.
+    fingerprint: Vec<(String, u64)>,
+    env: std::collections::HashMap<String, String>,
+}
+
+fn env_cache_path() -> PathBuf {
+    raum_core::paths::state_dir().join("login-env.json")
+}
+
+fn read_env_cache() -> Option<EnvCache> {
+    let raw = std::fs::read(env_cache_path()).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_env_cache(cache: &EnvCache) {
+    let path = env_cache_path();
+    let Ok(json) = serde_json::to_vec(cache) else {
+        return;
+    };
+    // Write-then-rename so a crash mid-write can't leave a truncated file.
+    let tmp = path.with_extension("json.tmp");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Startup files whose edits usually mean "my PATH changed".
+const RC_FILES: &[&str] = &[
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".profile",
+    ".bash_profile",
+    ".bashrc",
+    ".config/fish/config.fish",
+];
+
+fn rc_fingerprint() -> Vec<(String, u64)> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    RC_FILES
+        .iter()
+        .filter_map(|name| {
+            let modified = std::fs::metadata(home.join(name)).ok()?.modified().ok()?;
+            let secs = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some(((*name).to_string(), secs))
+        })
+        .collect()
+}
+
+fn login_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_shell)
+}
+
 /// Run the user's login shell and capture the vars in [`PROBED_VARS`].
 /// Tries `-ilc` first (interactive login — picks up nvm/mise/asdf/volta
 /// /brew shims defined in `.zshrc`/`.bashrc`), then falls back to `-lc`
 /// if the interactive probe fails, errors, or times out (some rc files
 /// early-exit on non-TTY stdin).
 fn login_shell_env() -> Option<std::collections::HashMap<String, String>> {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(default_shell);
+    let shell = login_shell();
 
     for args in [["-ilc"], ["-lc"]] {
         match probe_with(&shell, &args) {
@@ -230,14 +336,8 @@ fn parse_probe_output(stdout: &str) -> std::collections::HashMap<String, String>
     env
 }
 
-#[cfg(target_os = "macos")]
 fn default_shell() -> String {
     "/bin/zsh".into()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn default_shell() -> String {
-    "/bin/bash".into()
 }
 
 /// Well-known developer tool directories, used both as a safety net when

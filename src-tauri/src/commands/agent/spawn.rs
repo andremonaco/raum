@@ -1,5 +1,5 @@
-//! `agent_spawn` Tauri command + the underlying `prepare_harness_launch`
-//! preflight (full version) and the background launch refresh helper.
+//! The full harness launch preflight (`prepare_harness_launch`) and the
+//! background refresh that runs it after every spawn.
 
 use std::path::PathBuf;
 
@@ -7,32 +7,23 @@ use raum_core::agent::AgentKind;
 use raum_core::harness::setup::{SetupContext, SetupExecutor, which_cached};
 use raum_core::paths;
 use raum_hydration::worktree_list as git_worktree_list;
-use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{info, warn};
 
-use super::helpers::resolve_project_dir;
 use super::runtime::ensure_bridge_running;
 use crate::state::AppHandleState;
 
-#[derive(Debug, Serialize)]
-pub struct AgentSpawnReport {
-    pub session_id: String,
-    pub binary_missing: bool,
-    pub binary: String,
-    pub version_ok: Option<bool>,
-    pub version_raw: Option<String>,
-    pub hook_fallback: bool,
-    pub supports_native_events: bool,
-}
-
-pub(super) async fn prepare_harness_launch<R: Runtime>(
+/// Write the harness's setup plan (hook scripts, managed config, trust
+/// entries) and run its selftest, reporting both to the frontend. The
+/// spawn itself already ran the fast preflight
+/// ([`super::runtime::prepare_harness_launch_fast`]); this is the slow half.
+async fn prepare_harness_launch<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppHandleState,
     harness: AgentKind,
     project_slug: Option<&str>,
     project_dir: PathBuf,
-) -> Result<AgentSpawnReport, String> {
+) -> Result<(), String> {
     ensure_bridge_running(app, &state.agent_events);
 
     let adapter = {
@@ -55,47 +46,9 @@ pub(super) async fn prepare_harness_launch<R: Runtime>(
             harness = ?harness,
             "prepare_harness_launch: binary missing on PATH"
         );
-        emit_missing_binary_notification(app, adapter.binary_path(), harness);
-        return Ok(AgentSpawnReport {
-            session_id: String::new(),
-            binary_missing: true,
-            binary: adapter.binary_path().to_string(),
-            version_ok: None,
-            version_raw: None,
-            hook_fallback: false,
-            supports_native_events: adapter.supports_native_events(),
-        });
+        return Ok(());
     }
 
-    let version = adapter.detect_version().await.ok();
-    let (version_ok, version_raw) = match &version {
-        Some(v) => {
-            if matches!(v.at_or_above_minimum, Some(false) | None) {
-                let _ = app.emit(
-                    "version-warning",
-                    serde_json::json!({
-                        "harness": harness,
-                        "raw": v.raw,
-                        "parsed": v.parsed.as_ref().map(|p| format!("{}.{}.{}", p.major, p.minor, p.patch)),
-                        "minimum": {
-                            "major": adapter.minimum_version().major,
-                            "minor": adapter.minimum_version().minor,
-                            "patch": adapter.minimum_version().patch,
-                        },
-                    }),
-                );
-            }
-            (v.at_or_above_minimum, Some(v.raw.clone()))
-        }
-        None => (None, None),
-    };
-
-    let mut hook_fallback = state
-        .channel_event_tx
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_none();
     let hooks_dir = paths::hooks_dir();
     let event_sock = paths::event_socket_path();
     let home_dir = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
@@ -140,11 +93,7 @@ pub(super) async fn prepare_harness_launch<R: Runtime>(
                     .map_err(|e| format!("setup apply task failed: {e}"))?;
                 state.harness_runtimes.invalidate_scan_cache();
                 if !report.ok {
-                    hook_fallback = true;
-                    warn!(
-                        harness = ?harness,
-                        "setup plan has failed actions; falling back to silence heuristic",
-                    );
+                    warn!(harness = ?harness, "setup plan has failed actions");
                 }
                 if let Err(e) = app.emit("harness-setup-report", &report) {
                     warn!(error=%e, "harness-setup-report emit failed");
@@ -152,7 +101,6 @@ pub(super) async fn prepare_harness_launch<R: Runtime>(
             }
             Err(e) => {
                 warn!(error=%e, "setup plan failed to build");
-                hook_fallback = true;
                 let _ = app.emit(
                     "harness-setup-report",
                     serde_json::json!({
@@ -171,15 +119,7 @@ pub(super) async fn prepare_harness_launch<R: Runtime>(
         }
     }
 
-    Ok(AgentSpawnReport {
-        session_id: String::new(),
-        binary_missing: false,
-        binary: adapter.binary_path().to_string(),
-        version_ok,
-        version_raw,
-        hook_fallback,
-        supports_native_events: adapter.supports_native_events(),
-    })
+    Ok(())
 }
 
 pub fn spawn_harness_launch_refresh<R: Runtime + 'static>(
@@ -201,46 +141,4 @@ pub fn spawn_harness_launch_refresh<R: Runtime + 'static>(
             );
         }
     });
-}
-
-#[tauri::command]
-pub async fn agent_spawn<R: Runtime>(
-    app: AppHandle<R>,
-    state: tauri::State<'_, AppHandleState>,
-    project_slug: String,
-    worktree_id: String,
-    harness: AgentKind,
-) -> Result<AgentSpawnReport, String> {
-    let project_dir = resolve_project_dir(&state, Some(&project_slug), Some(&worktree_id));
-    prepare_harness_launch(&app, &state, harness, Some(&project_slug), project_dir).await
-}
-
-pub(super) fn emit_missing_binary_notification<R: Runtime>(
-    app: &AppHandle<R>,
-    binary: &str,
-    harness: AgentKind,
-) {
-    // §7.9 — non-blocking. We emit a webview event carrying the install hint;
-    // the frontend renders this as a toast via `tauri-plugin-notification` (or
-    // an inline banner, if the user denied OS notifications earlier, per §11.4).
-    let install_hint = install_hint_for(harness);
-    let payload = serde_json::json!({
-        "harness": harness,
-        "binary": binary,
-        "install_hint": install_hint,
-        "title": "raum: harness not installed",
-        "body": format!("`{binary}` is not on $PATH.\n{install_hint}"),
-    });
-    if let Err(e) = app.emit("agent-binary-missing", &payload) {
-        warn!(error=%e, "agent-binary-missing emit failed");
-    }
-}
-
-fn install_hint_for(harness: AgentKind) -> &'static str {
-    match harness {
-        AgentKind::ClaudeCode => "Install Claude Code: https://docs.claude.com/en/docs/claude-code",
-        AgentKind::Codex => "Install Codex: https://github.com/openai/codex",
-        AgentKind::OpenCode => "Install OpenCode: https://opencode.ai",
-        AgentKind::Shell => "Install a POSIX shell (sh)",
-    }
 }

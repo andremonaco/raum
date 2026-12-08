@@ -26,6 +26,91 @@ use super::types::{MergeMethod, MergeOutcome, MergePolicy, RawRepo};
 use crate::commands::worktree::{RefreshCause, service_handle as status_service_handle};
 use crate::state::AppHandleState;
 
+pub(crate) enum DependabotMergeOutcome {
+    Waiting,
+    Merged,
+}
+
+/// Merge exactly the green head that doppel polled.
+pub(crate) async fn merge_dependabot_pr(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
+    if head.is_empty() {
+        return Err("Dependabot pull request has no polled head".to_string());
+    }
+    let remote = dependabot_remote(url, number).ok_or("invalid Dependabot pull request URL")?;
+    if !allowed() {
+        return Ok(DependabotMergeOutcome::Waiting);
+    }
+    let endpoint = format!(
+        "repos/{}/{}/pulls/{number}/merge",
+        remote.owner, remote.repo
+    );
+    let sha = format!("sha={head}");
+    // The merge endpoint checks the SHA atomically and can only merge now.
+    // A branch requiring a merge queue may refuse this request.
+    let Some(out) = gh::run_if(
+        root,
+        &[
+            "api",
+            "--hostname",
+            &remote.host,
+            "-X",
+            "PUT",
+            &endpoint,
+            "-f",
+            &sha,
+            "-f",
+            "merge_method=squash",
+        ],
+        || Ok(allowed()),
+    )
+    .await?
+    else {
+        return Ok(DependabotMergeOutcome::Waiting);
+    };
+    if !out.ok {
+        return Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("gh refused")
+            .to_string());
+    }
+    if serde_json::from_str::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|json| json.get("merged")?.as_bool())
+        == Some(true)
+    {
+        Ok(DependabotMergeOutcome::Merged)
+    } else {
+        Err("GitHub did not confirm the merge".to_string())
+    }
+}
+
+fn dependabot_remote(url: &str, number: u64) -> Option<gh::Remote> {
+    let url = tauri::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.collect();
+    let [owner, repo, "pull", pr_number] = parts.as_slice() else {
+        return None;
+    };
+    if pr_number.parse::<u64>().ok()? != number || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(gh::Remote {
+        host: url.host_str()?.to_string(),
+        owner: (*owner).to_string(),
+        repo: (*repo).to_string(),
+    })
+}
+
 /// Which merge methods this repo allows, and what it defaults to.
 #[tauri::command]
 pub async fn github_merge_policy(path: String) -> Result<MergePolicy, String> {

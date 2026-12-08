@@ -19,7 +19,7 @@ import { attentionQueue, markAcknowledged, type AttentionItem } from "../stores/
 import { projectBySlug } from "../stores/projectStore";
 import { terminalStore } from "../stores/terminalStore";
 import { resolveSessionTabLabel } from "../lib/harnessTabLabel";
-import { pendingPermissionForSession, replyPermission } from "../lib/notificationCenter";
+import { pendingRequestForSession, replyPermission } from "../lib/notificationCenter";
 import {
   ackGithubAttention,
   activateGithubAttention,
@@ -27,7 +27,7 @@ import {
   githubAttention,
   type GithubAttentionRow,
 } from "../lib/githubAttention";
-import { permissionSummary } from "../lib/permissionSummary";
+import { describeRequest, isReplyable, requestSentence } from "../lib/harnessRequest";
 import { HARNESS_ICONS, type HarnessIconKind } from "./icons";
 
 /** Format a blocked-since timestamp as a terse relative age ("8m", "2h"). */
@@ -168,15 +168,20 @@ export const AttentionRail: Component<AttentionRailProps> = (props) => {
                   : item.session.state === "completed"
                     ? "text-success"
                     : "text-warning";
-              // Replyable permission request for this session, if any. Rows
-              // without one keep today's focus-only behavior.
+              // What this session is waiting on, if it said. A permission it
+              // can answer gets Allow / Deny; a question, a plan or anything
+              // without a reply token keeps the focus-only behavior.
               const pending = () =>
-                item.session.state === "waiting" && id
-                  ? pendingPermissionForSession(id)
-                  : undefined;
-              const summary = createMemo(() => {
+                item.session.state === "waiting" && id ? pendingRequestForSession(id) : undefined;
+              const request = createMemo(() => {
                 const p = pending();
-                return p ? permissionSummary(item.session.harness, p.payload) : null;
+                if (!p) return null;
+                const d = describeRequest(p.payload);
+                return {
+                  sentence: requestSentence(item.session.harness, d),
+                  detail: d.detail,
+                  replyable: Boolean(p.requestId) && isReplyable(d),
+                };
               });
               // Latched per row for the duration of one in-flight reply, so a
               // double click can't send twice. Released in `finally`: the row
@@ -187,7 +192,7 @@ export const AttentionRail: Component<AttentionRailProps> = (props) => {
 
               async function reply(decision: "allow" | "deny"): Promise<void> {
                 const p = pending();
-                if (!p?.requestId || replying()) return;
+                if (!p || !request()?.replyable || replying()) return;
                 setReplying(true);
                 try {
                   // On failure the entry stays so the user can retry (or
@@ -246,43 +251,45 @@ export const AttentionRail: Component<AttentionRailProps> = (props) => {
                     </Show>
                   </div>
 
-                  <Show when={summary()}>
-                    {(s) => (
+                  <Show when={request()}>
+                    {(r) => (
                       <div
                         class="mt-1 flex items-center gap-1.5 pl-5"
                         data-testid="attention-permission"
                       >
                         <span
                           class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground"
-                          title={`${s().tool}${s().head ? `: ${s().head}` : ""}`}
+                          title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
                         >
-                          <span class="text-foreground/70">{s().tool}</span>
-                          {s().head ? ` ${s().head}` : ""}
+                          <span class="text-foreground/70">{r().sentence}</span>
+                          {r().detail ? ` ${r().detail}` : ""}
                         </span>
-                        <button
-                          type="button"
-                          class="focus-ring shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition-colors hover:bg-hover hover:text-foreground disabled:opacity-40"
-                          disabled={replying()}
-                          data-testid="attention-allow"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void reply("allow");
-                          }}
-                        >
-                          Allow
-                        </button>
-                        <button
-                          type="button"
-                          class="focus-ring shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition-colors hover:bg-hover hover:text-foreground disabled:opacity-40"
-                          disabled={replying()}
-                          data-testid="attention-deny"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void reply("deny");
-                          }}
-                        >
-                          Deny
-                        </button>
+                        <Show when={r().replyable}>
+                          <button
+                            type="button"
+                            class="focus-ring shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition-colors hover:bg-hover hover:text-foreground disabled:opacity-40"
+                            disabled={replying()}
+                            data-testid="attention-allow"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void reply("allow");
+                            }}
+                          >
+                            Allow
+                          </button>
+                          <button
+                            type="button"
+                            class="focus-ring shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition-colors hover:bg-hover hover:text-foreground disabled:opacity-40"
+                            disabled={replying()}
+                            data-testid="attention-deny"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void reply("deny");
+                            }}
+                          >
+                            Deny
+                          </button>
+                        </Show>
                       </div>
                     )}
                   </Show>

@@ -39,9 +39,6 @@ describe("navigationDiagnostics", () => {
     const { d, sink, advance } = harness(false);
     const token = d.beginNavigation("project", "mouse", { projectSlug: "p" });
     d.markNavigation(token, "handler");
-    d.expectVisibleTargets(token, ["s1"]);
-    d.markTargetRendered(token, "s1");
-    d.countScoped("fit", 3);
     advance(5000);
     d.finishNavigation(token, "complete");
     d.flushNow();
@@ -50,7 +47,6 @@ describe("navigationDiagnostics", () => {
     const snap = d.snapshotForTests();
     expect(snap.inFlight).toHaveLength(0);
     expect(snap.completed).toHaveLength(0);
-    expect(snap.counters).toEqual({});
   });
 
   it("keeps at most 256 completed records, evicting the oldest", () => {
@@ -77,7 +73,7 @@ describe("navigationDiagnostics", () => {
 
     const record = d.snapshotForTests().completed[0];
     expect(record?.milestones).toEqual({ handler: 2, "focus-ready": 8 });
-    expect(record?.milestones["target-rendered"]).toBeUndefined();
+    expect(record?.milestones["selection-committed"]).toBeUndefined();
   });
 
   it("supersedes the previous in-flight selection when a newer one starts", () => {
@@ -145,59 +141,6 @@ describe("navigationDiagnostics", () => {
     expect(d.snapshotForTests().inFlight).toHaveLength(2);
   });
 
-  it("completes all-visible-rendered from render marks alone, without waiting for output", () => {
-    const { d, advance } = harness();
-    const token = d.beginNavigation("worktree", "mouse", { scopeKey: "s" });
-    d.expectVisibleTargets(token, ["surf-a", "surf-b"]);
-    advance(7);
-    d.markTargetRendered(token, "surf-a");
-    expect(d.snapshotForTests().inFlight[0]?.milestones["all-visible-rendered"]).toBeUndefined();
-    advance(5);
-    d.markTargetRendered(token, "surf-b");
-    d.finishNavigation(token, "complete");
-
-    const record = d.snapshotForTests().completed[0];
-    expect(record?.milestones["target-rendered"]).toBe(7);
-    expect(record?.milestones["all-visible-rendered"]).toBe(12);
-  });
-
-  it("marks target-rendered only when the focused surface paints", () => {
-    const { d, advance } = harness();
-    const token = d.beginNavigation("project", "mouse", { projectSlug: "p" });
-    d.expectVisibleTargets(token, ["surf-a", "surf-b"], "surf-b");
-    advance(3);
-    d.markTargetRendered(token, "surf-a");
-    expect(d.snapshotForTests().inFlight[0]?.milestones["target-rendered"]).toBeUndefined();
-    advance(6);
-    d.markTargetRendered(token, "surf-b");
-    d.finishNavigation(token, "complete");
-
-    const record = d.snapshotForTests().completed[0];
-    expect(record?.milestones["target-rendered"]).toBe(9);
-    expect(record?.milestones["all-visible-rendered"]).toBe(9);
-  });
-
-  it("stops waiting for targets dropped by a newer navigation", () => {
-    const { d, advance } = harness();
-    const a = d.beginNavigation("worktree", "mouse", { scopeKey: "a" });
-    d.expectVisibleTargets(a, ["surf-a", "surf-b"]);
-    d.markTargetRendered(a, "surf-a");
-    advance(3);
-    const b = d.beginNavigation("worktree", "mouse", { scopeKey: "b" });
-    d.expectVisibleTargets(b, ["surf-c"]);
-    // The surface only the old scope contained never paints — and must not
-    // hold anything open.
-    advance(4);
-    d.markTargetRendered(b, "surf-c");
-    d.finishNavigation(b, "complete");
-
-    const [oldRecord, newRecord] = d.snapshotForTests().completed;
-    expect(oldRecord?.result).toBe("superseded");
-    expect(oldRecord?.milestones["all-visible-rendered"]).toBeUndefined();
-    expect(newRecord?.result).toBe("complete");
-    expect(newRecord?.milestones["all-visible-rendered"]).toBe(4);
-  });
-
   it("records the event-to-handler delay only when an event timestamp is given", () => {
     const { d, at } = harness();
     at(50);
@@ -211,12 +154,11 @@ describe("navigationDiagnostics", () => {
     expect(b?.eventDelayMs).toBeUndefined();
   });
 
-  it("flushes at most once per second, batching records and counters", () => {
+  it("flushes at most once per second, batching records", () => {
     const { d, sink, at } = harness();
     for (let i = 0; i < 40; i++) {
       at(i * 10);
       const token = d.beginNavigation("pane-focus", "keyboard", { cellId: `c${i}` });
-      d.countScoped("fit", 1);
       d.finishNavigation(token, "complete");
     }
     // 400 ms of traffic — still inside the first flush budget.
@@ -229,7 +171,7 @@ describe("navigationDiagnostics", () => {
     const payload = sink.mock.calls[0]?.[0];
     // The 41st record's own begin() ran the flush, so it lands in the next batch.
     expect(payload?.records).toHaveLength(40);
-    expect(payload?.counters).toEqual({ fit: { count: 40, totalMs: 40 } });
+    expect(Object.keys(payload ?? {})).toEqual(["records"]);
 
     // Next second of traffic adds exactly one more flush.
     for (let i = 0; i < 20; i++) {
@@ -269,10 +211,10 @@ describe("navigationDiagnostics", () => {
   it("__reset clears every bucket", () => {
     const { d } = harness();
     const token = d.beginNavigation("project", "mouse", { projectSlug: "a" });
-    d.countScoped("addon-install", 2);
     d.finishNavigation(token, "complete");
+    d.beginNavigation("worktree", "mouse", { scopeKey: "s" });
     d.__reset();
 
-    expect(d.snapshotForTests()).toEqual({ inFlight: [], completed: [], counters: {} });
+    expect(d.snapshotForTests()).toEqual({ inFlight: [], completed: [] });
   });
 });

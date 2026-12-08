@@ -23,10 +23,11 @@ use std::collections::HashSet;
 
 use raum_core::AgentKind;
 use raum_core::store::TrackedSessionUpsert;
-use raum_tmux::TmuxSession;
+use raum_tmux::{TmuxError, TmuxSession};
 use tauri::{AppHandle, Runtime};
 use tracing::{info, warn};
 
+use super::helpers::is_session_not_found;
 use super::kill::protected_session_ids;
 use crate::commands::terminal::{GhostEntry, TerminalListItem, emit_terminal_session_upserted};
 use crate::state::AppHandleState;
@@ -93,28 +94,79 @@ pub(crate) async fn reconcile_inner<R: Runtime>(
     app: &AppHandle<R>,
     state: &tauri::State<'_, AppHandleState>,
 ) -> Result<Vec<String>, String> {
+    reconcile_with(state, |item| emit_terminal_session_upserted(app, item)).await
+}
+
+/// [`reconcile_inner`] with the upsert emit passed in (tests). A listing
+/// that fails or times out adopts nothing and kills nothing; the next run
+/// (focus, timer) tries again.
+async fn reconcile_with(
+    state: &AppHandleState,
+    emit_upserted: impl Fn(&TerminalListItem),
+) -> Result<Vec<String>, String> {
     let tmux = state.tmux.clone();
     let live = tokio::task::spawn_blocking(move || tmux.list_sessions())
         .await
         .map_err(|e| format!("spawn_blocking join: {e}"))?
         .map_err(|e| format!("tmux list-sessions: {e}"))?;
 
-    // `known` = registry ghosts/entries ∪ every `sessions.toml` row.
+    // `known` = registry ghosts/entries ∪ every `sessions.toml` row. A
+    // session the user is closing is detached from both but still alive
+    // until its close has waited out a reattach in flight and killed it, and
+    // one whose close finished after the listing above was alive when
+    // listed: never adopt either back.
     let known = protected_session_ids(state)?;
-    let plan = adopt_plan(&live, &known);
+    let mut plan = adopt_plan(&live, &known);
+    plan.retain(|job| {
+        !state
+            .session_lifecycle
+            .is_closing_or_closed(&job.session_id)
+    });
     if plan.is_empty() {
         return Ok(Vec::new());
     }
 
-    // 1. Persist a tracked row per orphan so each session is authority going
-    //    forward: the reaper protects it, and the next boot rehydrates it
-    //    normally. Metadata (project/worktree) is unknown for an orphan — by
+    // 1. Probe pane health before adopting. `remain-on-exit on`
+    //    (manager.rs) keeps a pane whose process has exited on the socket
+    //    as a zombie, and `list_sessions` reports it as live — exactly why
+    //    the rehydrate REGISTER path probes `check_pane_dead` too. Without
+    //    this probe a dead-but-listed pane is adopted as `dead: false`,
+    //    the dock shows it as a placeable orphan, and clicking it attaches
+    //    a fresh bridge to a corpse: a blank pane with no Recover overlay
+    //    (the overlay only renders for `dead: true` ghosts). Mark it
+    //    `dead: true` so the frontend routes through the Recover/Close
+    //    overlay instead. We do NOT set `recoverable_after_reboot` — an
+    //    adopted orphan has no surviving tracked metadata to resume
+    //    against, so the manual Recover affordance is the right surface.
+    //    A session tmux no longer has (killed since the listing) is not
+    //    adopted at all.
+    //    The probes are tmux calls (up to their budget each): off the async
+    //    threads.
+    let tmux = state.tmux.clone();
+    let probed: Vec<(AdoptJob, bool)> = tokio::task::spawn_blocking(move || {
+        plan.into_iter()
+            .filter_map(|job| match tmux.check_pane_dead(&job.session_id) {
+                Ok(status) => Some((job, status.is_some())),
+                Err(TmuxError::NonZero { stderr, .. }) if is_session_not_found(&stderr) => None,
+                // Did not answer: surface it as live rather than not at all.
+                Err(_) => Some((job, false)),
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking join: {e}"))?;
+    if probed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. Persist a tracked row per orphan so each session is authority going
+    //    forward: the next boot rehydrates it normally. Metadata (project/worktree) is unknown for an orphan — by
     //    definition it had no surviving `sessions.toml` row — so `None`. One
     //    batched write; per-job writes rewrote the whole file N times.
     if let Ok(store) = state.config_store.lock() {
-        let rows: Vec<TrackedSessionUpsert<'_>> = plan
+        let rows: Vec<TrackedSessionUpsert<'_>> = probed
             .iter()
-            .map(|job| TrackedSessionUpsert {
+            .map(|(job, _)| TrackedSessionUpsert {
                 session_id: &job.session_id,
                 harness: job.kind,
                 project_slug: None,
@@ -131,45 +183,14 @@ pub(crate) async fn reconcile_inner<R: Runtime>(
     }
 
     let mut adopted = Vec::new();
-    for job in plan {
-        // 2. Probe pane health before adopting. `remain-on-exit on`
-        //    (manager.rs) keeps a pane whose process has exited on the socket
-        //    as a zombie, and `list_sessions` reports it as live — exactly why
-        //    the rehydrate REGISTER path probes `check_pane_dead` too. Without
-        //    this probe a dead-but-listed pane is adopted as `dead: false`,
-        //    the dock shows it as a placeable orphan, and clicking it attaches
-        //    a fresh bridge to a corpse: a blank pane with no Recover overlay
-        //    (the overlay only renders for `dead: true` ghosts). Mark it
-        //    `dead: true` so the frontend routes through the Recover/Close
-        //    overlay instead. We do NOT set `recoverable_after_reboot` — an
-        //    adopted orphan has no surviving tracked metadata to resume
-        //    against, so the manual Recover affordance is the right surface.
-        let dead = state
-            .tmux
-            .check_pane_dead(&job.session_id)
-            .ok()
-            .flatten()
-            .is_some();
-
+    for (job, dead) in probed {
         // 3. Insert the ghost and tell the frontend, so the session shows up
         //    in `terminal_list` (and thus the orphan tray) before any pane
         //    mounts. A live pane (`dead: false`) mounts a normal reattach; a
         //    dead one surfaces the Recover/Close overlay.
-        let inserted = state.terminals.lock().is_ok_and(|mut reg| {
-            reg.upsert_ghost(GhostEntry {
-                session_id: job.session_id.clone(),
-                project_slug: None,
-                worktree_id: None,
-                kind: job.kind,
-                created_unix: job.created_unix,
-                dead,
-                recoverable_after_reboot: false,
-            })
-        });
-        if inserted {
-            emit_terminal_session_upserted(
-                app,
-                &TerminalListItem {
+        state.session_lifecycle.unless_closing(&job.session_id, || {
+            let inserted = state.terminals.lock().is_ok_and(|mut reg| {
+                reg.upsert_ghost(GhostEntry {
                     session_id: job.session_id.clone(),
                     project_slug: None,
                     worktree_id: None,
@@ -177,9 +198,20 @@ pub(crate) async fn reconcile_inner<R: Runtime>(
                     created_unix: job.created_unix,
                     dead,
                     recoverable_after_reboot: false,
-                },
-            );
-        }
+                })
+            });
+            if inserted {
+                emit_upserted(&TerminalListItem {
+                    session_id: job.session_id.clone(),
+                    project_slug: None,
+                    worktree_id: None,
+                    kind: job.kind,
+                    created_unix: job.created_unix,
+                    dead,
+                    recoverable_after_reboot: false,
+                });
+            }
+        });
         adopted.push(job.session_id);
     }
     info!(count = adopted.len(), ids = ?adopted, "reconcile: adopted orphan tmux sessions");
@@ -189,6 +221,52 @@ pub(crate) async fn reconcile_inner<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tmux does not answer the reconcile's listing (review 9, A1): it fails,
+    /// adopts nothing, writes nothing, and nothing anywhere asks tmux to
+    /// kill a session — the boot path used to age-reap right after.
+    #[tokio::test]
+    async fn a_reconcile_whose_listing_times_out_adopts_and_kills_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexec sleep 30\n",
+                log.display()
+            ),
+        )
+        .expect("fake tmux");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Room for a loaded machine to start the fake and log the call; a
+        // hang still ends at the budget, far under the fake's 30 s sleep.
+        let short = std::time::Duration::from_secs(1);
+        let mut tmux = raum_tmux::TmuxManager::with_socket("raum-reconcile-test").with_timeouts(
+            raum_tmux::TmuxTimeouts {
+                call: short,
+                server: short,
+                capture: short,
+                deep_capture: short,
+                attach: short,
+            },
+        );
+        tmux.binary = fake;
+        let state = AppHandleState {
+            tmux: std::sync::Arc::new(tmux),
+            ..AppHandleState::default()
+        };
+        let emitted = std::cell::Cell::new(0);
+        let result = reconcile_with(&state, |_| emitted.set(emitted.get() + 1)).await;
+        let error = result.expect_err("the listing timed out");
+        assert!(error.contains("did not answer"), "{error}");
+        assert_eq!(emitted.get(), 0, "nothing surfaced");
+        assert!(state.terminals.lock().expect("registry").list().is_empty());
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(calls.contains("list-sessions"), "{calls}");
+        assert!(!calls.contains("kill"), "nothing killed: {calls}");
+    }
 
     fn sess(id: &str, created_unix: u64) -> TmuxSession {
         TmuxSession {

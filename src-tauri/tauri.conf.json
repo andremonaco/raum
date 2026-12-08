@@ -34,34 +34,25 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "targets": ["app", "dmg", "appimage", "deb"],
+    "targets": ["app", "dmg"],
     "category": "DeveloperTool",
     "shortDescription": "Lightning-fast, recoverable terminals for AI agent harnesses.",
-    "longDescription": "raum orchestrates terminals and agent CLIs (Claude Code, Codex, OpenCode) on macOS and Linux. Every pty lives inside a tmux session, so agents survive app restarts and crashes.",
+    "longDescription": "raum orchestrates terminals and agent CLIs (Claude Code, Codex, OpenCode) on macOS. Every pty lives inside a tmux session, so agents survive app restarts and crashes.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
+      "icons/icon.icns"
     ],
     "macOS": {
       "frameworks": [],
-      "minimumSystemVersion": "11.0",
+      "minimumSystemVersion": "26.0",
       "signingIdentity": null,
       "files": {
         "Resources/Assets.car": "icons/icon-compiled/Assets.car",
         "Resources/raum-cli": "../packaging/bin/raum-cli"
       },
       "infoPlist": "Info.plist"
-    },
-    "linux": {
-      "deb": {
-        "depends": ["tmux", "git"]
-      },
-      "appimage": {
-        "bundleMediaFramework": false
-      }
     }
   },
   "plugins": {

@@ -12,18 +12,23 @@
 //! token and opens no socket of its own — see [`gh`] for why that matters and
 //! `docs/privacy.md` for the promise it keeps.
 //!
-//! * [`gh`] — the subprocess wrapper, remote parsing and the install/auth probe.
+//! * [`gh`] — the subprocess wrapper (process cap, failure classification,
+//!   the global rate-limit pause), remote parsing and the install/auth probe.
+//! * [`pace`] — triggers, focus freshness, error backoff and tick jitter
+//!   shared by the pollers.
 //! * [`types`] — the wire contract (mirrored by `frontend/src/lib/githubTypes.ts`)
 //!   and the normalisation from gh's raw JSON.
-//! * [`pr_service`] — per-worktree poll tasks with an adaptive tick.
-//! * [`repo_service`] — deployments and releases for the active project.
+//! * [`pr_service`] — one poll task per repository with an adaptive tick.
+//! * [`pr_batch`] — every worktree's pull request in one GraphQL query.
+//! * [`repo_service`] — deployments, releases and open PRs for the active
+//!   project.
 //! * [`search`] — spotlight pull-request search.
 //! * [`merge`] — repo merge policy and `gh pr merge`.
 
-#![allow(dead_code)]
-
 pub mod gh;
 mod merge;
+mod pace;
+mod pr_batch;
 pub mod pr_service;
 mod repo_service;
 mod search;

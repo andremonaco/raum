@@ -1,14 +1,13 @@
 //! Disk-backed terminal-snapshot store.
 //!
-//! Persists xterm.js `SerializeAddon`-encoded VT blobs per pane so raum can
-//! restore inline-Claude / shell scrollback across restarts. The webview
-//! cannot do this in localStorage — Tauri's WKWebView/WebView2 cap localStorage
-//! at ~5 MiB per origin and macOS WebKit can purge it under the 7-day storage
-//! policy — so the bytes round-trip through Tauri commands and land in
+//! Persists a replayable VT capture of each session's scrollback and screen
+//! so raum can show it again after a reboot (the tmux server, and with it
+//! the session's history, is gone then). The backend captures it from tmux
+//! (`src-tauri`'s `native_snapshots.rs`) and it lands in
 //! `state/terminal-snapshots/<session_id>.vtgz`.
 //!
-//! The payload is NOT compressed on either side — it is raw UTF-8 VT text
-//! straight out of xterm.js's `SerializeAddon`. The `.vtgz` extension is a
+//! The payload is NOT compressed — it is raw UTF-8 VT text, as tmux's
+//! escape-preserving capture writes it. The `.vtgz` extension is a
 //! legacy name (an earlier design gzipped the blob); the `gz` no longer means
 //! anything. Bytes are written exactly as received; we do not interpret the VT
 //! stream here. `delete_for_session` clears a pane's snapshot when the harness

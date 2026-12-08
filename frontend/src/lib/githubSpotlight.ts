@@ -1,7 +1,7 @@
 /**
  * Pure helpers behind Spotlight's "Pull requests" group. Kept out of
  * `spotlight-dock.tsx` so the trigger grammar and the row copy are testable
- * without mounting the dock (which drags in xterm, CodeMirror and the keymap
+ * without mounting the dock (which drags in CodeMirror and the keymap
  * provider).
  */
 

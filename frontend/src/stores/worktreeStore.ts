@@ -141,12 +141,6 @@ export function hydrateActiveWorktreeScopes(scopes: Record<string, string>): voi
   }
 }
 
-/** Legacy reader — returns the pinned worktree path, or `undefined` when "all". */
-export function getActiveWorktree(projectSlug: string): string | undefined {
-  const scope = activeWorktreeStore.byProject[projectSlug];
-  return scope?.mode === "worktree" ? scope.path : undefined;
-}
-
 /**
  * Does a pane with `worktreeId` match the current scope? `mainPath` is the
  * project's root/main-worktree path — panes spawned before the worktree-id
@@ -273,11 +267,6 @@ export async function refreshWorktreeStatuses(
   }
 }
 
-export async function refreshWorktreeStatus(path: string): Promise<WorktreeStatus> {
-  const statuses = await refreshWorktreeStatuses([path]);
-  return statuses[path] ?? worktreeStatusByPath()[path] ?? EMPTY_WORKTREE_STATUS;
-}
-
 export function clearWorktreeListCache(projectSlug: string): void {
   setWorktreesByProject((prev) => {
     const next = { ...prev };
@@ -376,13 +365,32 @@ export function retainWorktreeStatusStream(path: string): void {
   if (refs === 0) pushStatusSubscriptions();
 }
 
+/**
+ * How long a released path stays subscribed. Re-listing a project's worktrees
+ * (after a create, delete or merge) unmounts and remounts every row; without
+ * this grace the backend would tear down and rebuild each row's working-tree
+ * watcher and recompute every status. A path retained again within the grace
+ * never leaves the pushed set. Explicit removal (`pruneWorktreeStatus`) does
+ * not wait.
+ */
+const RELEASE_GRACE_MS = 1000;
+let releasePushTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleReleasePush(): void {
+  if (releasePushTimer !== undefined) return;
+  releasePushTimer = setTimeout(() => {
+    releasePushTimer = undefined;
+    pushStatusSubscriptions();
+  }, RELEASE_GRACE_MS);
+}
+
 export function releaseWorktreeStatusStream(path: string): void {
   const refs = statusStreamRefs.get(path) ?? 0;
   if (refs > 1) {
     statusStreamRefs.set(path, refs - 1);
     return;
   }
-  if (statusStreamRefs.delete(path)) pushStatusSubscriptions();
+  if (statusStreamRefs.delete(path)) scheduleReleasePush();
 }
 
 /**

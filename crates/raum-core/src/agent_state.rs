@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentKind, AgentState, SessionId};
 use crate::config::DEFAULT_SILENCE_THRESHOLD_MS;
 use crate::harness::{Reliability, classify_notification_event, classify_notification_kind};
+use crate::provenance::{PromptAuthor, unmatched_author};
 
 /// Hook event shape consumed by the state machine.
 ///
@@ -79,6 +80,10 @@ pub struct PromptUpdated {
     pub harness: AgentKind,
     pub text: String,
     pub submitted_at_ms: u64,
+    /// Who wrote it. Set here from the developer's Enter and the text's
+    /// shape; a delivery record raum wrote for it replaces it before the
+    /// update is broadcast (`crate::provenance`).
+    pub author: PromptAuthor,
 }
 
 /// Hard cap on the bytes we store / forward for a single prompt. The UI
@@ -147,6 +152,36 @@ pub fn extract_user_prompt(harness: AgentKind, payload: &serde_json::Value) -> O
     Some(text.to_string())
 }
 
+/// Pull the agent's final reply of a turn out of a turn-end payload.
+///
+/// * Claude Code (2.1.47+) puts it in the `Stop` hook's
+///   `last_assistant_message`.
+/// * Codex puts it in its `Stop` hook's `last_assistant_message`, and in the
+///   legacy `notify` program's `agent-turn-complete` payload as
+///   `last-assistant-message`.
+/// * OpenCode's idle event carries no text; the caller reads the session's
+///   messages over OpenCode's HTTP server instead.
+///
+/// `None` when the field is absent, null or blank.
+#[must_use]
+pub fn extract_last_assistant_message(
+    harness: AgentKind,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    let candidate = match harness {
+        AgentKind::ClaudeCode => payload.get("last_assistant_message"),
+        AgentKind::Codex => payload
+            .get("last_assistant_message")
+            .or_else(|| payload.get("last-assistant-message")),
+        AgentKind::OpenCode | AgentKind::Shell => None,
+    };
+    candidate
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Pull the *harness's own* session id out of a hook / notification
 /// payload — the Claude Code / Codex / OpenCode id, distinct from raum's
 /// internal `session_id` (which lives at envelope level). Returns
@@ -162,8 +197,9 @@ pub fn extract_user_prompt(harness: AgentKind, payload: &serde_json::Value) -> O
 ///
 /// * Claude Code's hook payload includes a top-level `session_id`
 ///   (UUID) whose value matches its on-disk jsonl basename.
-/// * Codex's hook payload exposes the rollout's own `session_id`,
-///   which matches the `session_meta.id` field of the rollout file.
+/// * Codex hooks expose the rollout's `session_id`, which matches
+///   `session_meta.id`. Legacy notifications use `thread-id` and also
+///   report background threads, so callers must verify those separately.
 /// * OpenCode's SSE payloads expose its own resumable `sessionID`.
 #[must_use]
 pub fn extract_harness_session_id(
@@ -209,6 +245,9 @@ pub struct AgentStateMachine {
     /// in-place on each new submit; surfaced to the UI as the tab
     /// subtitle.
     last_prompt: Option<PromptEntry>,
+    /// The developer pressed Enter in this pane since its previous prompt.
+    /// Taken by the next prompt: only then can it be theirs.
+    developer_enter: bool,
 }
 
 impl AgentStateMachine {
@@ -222,6 +261,7 @@ impl AgentStateMachine {
             silence_only: false,
             activity_armed: false,
             last_prompt: None,
+            developer_enter: false,
         }
     }
 
@@ -290,6 +330,12 @@ impl AgentStateMachine {
         self.last_prompt.as_ref()
     }
 
+    /// The developer pressed Enter in this pane (raum saw the keystroke).
+    /// The next prompt may be theirs; see [`Self::record_user_prompt`].
+    pub fn note_developer_enter(&mut self) {
+        self.developer_enter = true;
+    }
+
     /// Seed the machine with a previously-persisted prompt so a freshly
     /// rehydrated session shows the same context the user left behind.
     pub fn seed_last_prompt(&mut self, entry: PromptEntry) {
@@ -306,11 +352,14 @@ impl AgentStateMachine {
             submitted_at_ms,
         };
         self.last_prompt = Some(entry.clone());
+        // Decided on the full text, before it was cut for storage.
+        let author = unmatched_author(std::mem::take(&mut self.developer_enter), &text);
         PromptUpdated {
             session_id: self.session_id.clone(),
             harness: self.harness,
             text: entry.text,
             submitted_at_ms: entry.submitted_at_ms,
+            author,
         }
     }
 
@@ -385,6 +434,46 @@ impl AgentStateMachine {
             }
             _ => None,
         }
+    }
+
+    /// The pane visibly shows a dialog waiting for the user (see
+    /// [`crate::harness::screen`]) while the machine believes a turn is
+    /// running: no hook reported the prompt, or the harness has none.
+    /// Working → Waiting. Only from `Working` — a dialog on an idle pane is
+    /// a menu the user opened, not the agent asking for something.
+    pub fn on_screen_blocked(&mut self) -> Option<AgentStateChanged> {
+        if self.state != AgentState::Working {
+            return None;
+        }
+        self.activity_armed = false;
+        self.transition(AgentState::Waiting, Reliability::EventDriven)
+    }
+
+    /// A visible turn can recover from a missed start or premature completion.
+    pub fn on_screen_working(&mut self) -> Option<AgentStateChanged> {
+        if !matches!(self.state, AgentState::Idle | AgentState::Completed) {
+            return None;
+        }
+        self.transition(AgentState::Working, Reliability::EventDriven)
+    }
+
+    /// The pane visibly shows no dialog any more: the prompt was answered
+    /// or dismissed in the harness's own TUI, which no hook reports.
+    /// Waiting → Working when the turn is visibly running again, Waiting →
+    /// Idle when the input box is at rest.
+    pub fn on_screen_unblocked(&mut self, working: bool) -> Option<AgentStateChanged> {
+        if self.state != AgentState::Waiting {
+            return None;
+        }
+        // Armed either way: if "at rest" was a misread of a turn that is in
+        // fact running, its output still reclaims Working.
+        self.activity_armed = true;
+        let next = if working {
+            AgentState::Working
+        } else {
+            AgentState::Idle
+        };
+        self.transition(next, Reliability::EventDriven)
     }
 
     /// Activity/silence heuristic tick. The caller supplies the age of the
@@ -646,6 +735,26 @@ mod tests {
         let mut m = sm();
         let change = m.on_hook_event(&ev("PermissionRequest")).unwrap();
         assert_eq!(change.to, AgentState::Waiting);
+    }
+
+    #[test]
+    fn screen_readings_only_move_the_blocked_dimension() {
+        let mut m = AgentStateMachine::new(SessionId::new("s"), AgentKind::ClaudeCode);
+        // Idle pane with a dialog: a menu the user opened.
+        assert!(m.on_screen_blocked().is_none());
+        m.on_hook_event(&ev("UserPromptSubmit"));
+        let blocked = m.on_screen_blocked().unwrap();
+        assert_eq!(
+            (blocked.from, blocked.to),
+            (AgentState::Working, AgentState::Waiting)
+        );
+        assert!(m.on_screen_blocked().is_none());
+        let resumed = m.on_screen_unblocked(true).unwrap();
+        assert_eq!(resumed.to, AgentState::Working);
+        // Not waiting: an unblocked reading changes nothing.
+        assert!(m.on_screen_unblocked(false).is_none());
+        m.on_hook_event(&ev("PermissionRequest"));
+        assert_eq!(m.on_screen_unblocked(false).unwrap().to, AgentState::Idle);
     }
 
     #[test]
@@ -1076,6 +1185,38 @@ mod tests {
     }
 
     #[test]
+    fn extract_last_assistant_message_per_harness() {
+        let stop = serde_json::json!({
+            "session_id": "s",
+            "stop_hook_active": false,
+            "last_assistant_message": "  Run `! make` yourself.\n",
+        });
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::ClaudeCode, &stop).as_deref(),
+            Some("Run `! make` yourself.")
+        );
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::Codex, &stop).as_deref(),
+            Some("Run `! make` yourself.")
+        );
+        // Codex's legacy notify program uses kebab-case.
+        let notify = serde_json::json!({
+            "type": "agent-turn-complete",
+            "last-assistant-message": "done",
+        });
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::Codex, &notify).as_deref(),
+            Some("done")
+        );
+        // OpenCode's idle event has no text; null / blank is no reply.
+        assert!(extract_last_assistant_message(AgentKind::OpenCode, &stop).is_none());
+        let null = serde_json::json!({ "last_assistant_message": null });
+        assert!(extract_last_assistant_message(AgentKind::Codex, &null).is_none());
+        let blank = serde_json::json!({ "last_assistant_message": "  " });
+        assert!(extract_last_assistant_message(AgentKind::ClaudeCode, &blank).is_none());
+    }
+
+    #[test]
     fn extract_user_prompt_missing_field_returns_none() {
         let payload = serde_json::json!({ "other": "stuff" });
         assert!(extract_user_prompt(AgentKind::ClaudeCode, &payload).is_none());
@@ -1168,6 +1309,32 @@ mod tests {
         assert_eq!(
             extract_user_prompt(AgentKind::ClaudeCode, decoded.as_ref()).as_deref(),
             Some("refactor session.ts")
+        );
+    }
+
+    #[test]
+    fn typed_needs_the_developers_enter() {
+        let mut m = sm();
+        assert_eq!(
+            m.record_user_prompt("fix the test".into(), 1).author,
+            PromptAuthor::Unknown
+        );
+        m.note_developer_enter();
+        assert_eq!(
+            m.record_user_prompt("fix the test".into(), 2).author,
+            PromptAuthor::Typed
+        );
+        // One Enter, one prompt.
+        assert_eq!(
+            m.record_user_prompt("and again".into(), 3).author,
+            PromptAuthor::Unknown
+        );
+        // An Enter does not make a delivered shape the developer's.
+        m.note_developer_enter();
+        let launch = "Fix it.\n\n(doppel:ab12cd)";
+        assert_eq!(
+            m.record_user_prompt(launch.into(), 4).author,
+            PromptAuthor::Unknown
         );
     }
 

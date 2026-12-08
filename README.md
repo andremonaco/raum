@@ -1,6 +1,6 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
     <img src="assets/logo-light.svg" alt="raum" width="140">
   </picture>
 
@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/andremonaco/raum/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/andremonaco/raum?style=flat-square"></a>
     <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square"></a>
-    <img alt="platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey?style=flat-square">
+    <img alt="platform" src="https://img.shields.io/badge/platform-macOS%2026%2B-lightgrey?style=flat-square">
   </p>
 
   <br>
@@ -27,14 +27,18 @@
 - **One workbench for every agent.** Spawn Claude Code, Codex, OpenCode, or a plain shell into resizable panes and work them in parallel.
 - **Crash-safe by design.** Every pane runs inside a dedicated tmux socket (`-L raum`). Quit or crash the app, reopen it — your agents are still running, your scrollback is intact.
 - **Stay in flow on permission prompts.** raum hooks into each harness's notification surface, pops a notification when a pane needs permission, and focuses the right terminal so you can answer in-context.
-- **Git worktrees that hydrate themselves.** Create a worktree from the UI; raum copies or symlinks the dotfiles, caches, and env files you've marked — no manual `cp -r node_modules` ever again.
-- **Global scrollback search.** `⌘F` opens a spotlight dock that searches scrollback across every open pane (100 000 lines deep), jumps to project files, and switches harness sessions.
+- **Git worktrees that hydrate themselves.** Create a worktree from the UI and it is ready to run: raum carries over everything git ignores — dependencies, build output, env files — as copy-on-write clones that take no extra disk until they change. Nothing to configure, and no manual `cp -r node_modules` ever again.
+- **Global scrollback search.** `⌘F` opens a spotlight dock that searches scrollback across every open pane (100 000 lines deep), jumps to project files, and switches harness sessions. In a focused terminal, `⌘F` finds in that pane instead.
 - **Pull requests where the branch lives.** Install GitHub's `gh` CLI and every worktree row shows its PR, check rollup, review state, deployments and releases — merge from the sidebar without opening github.com.
 - **Your config, your files.** Everything lives in plain TOML under `~/.config/raum/`. Commit a `.raum.toml` to a repo to share worktree and hydration defaults with your team.
 
 ## Install
 
-### macOS — Homebrew
+raum runs on macOS 26 or newer (Apple silicon and Intel). On macOS 15 or
+older, stay on v0.1.23 and decline the in-app update: later versions do not
+launch there.
+
+### Homebrew
 
 ```sh
 brew install --cask andremonaco/raum/raum
@@ -42,14 +46,9 @@ brew install --cask andremonaco/raum/raum
 
 That's it. The tap is auto-added, `tmux` is pulled in as a dependency, and `brew upgrade` keeps you on the latest release.
 
-### Linux
+### DMG
 
-Grab the `.deb` (Debian/Ubuntu) or `.AppImage` (anything with FUSE) from the [releases page][releases].
-
-```sh
-sudo apt install tmux git
-sudo dpkg -i raum_*.deb
-```
+Download the signed, notarized `.dmg` for your Mac from the [releases page][releases], drag raum to Applications, and install `tmux` (`brew install tmux`). raum updates itself from Settings → Updates.
 
 ### Agent harnesses (optional, detected at launch)
 
@@ -82,11 +81,9 @@ Full walkthrough: [`docs/quickstart.md`](docs/quickstart.md).
 | `⌘⇧O` | New OpenCode pane |
 | `⌘T` | New tab in the focused pane (same harness) |
 | `⌘⇧M` | Maximize / restore the focused pane |
-| `⌘F` | Global search (scrollback + sessions + project files) |
-| `⌘/` | Cheat-sheet of every shortcut |
-| `⌘⇧N` | New worktree · `⌘P` Switch worktree |
+| `⌘F` | Global search (scrollback + sessions + project files); in a focused terminal, find in that pane |
+| `⌘⇧N` | New worktree |
 | `⌘B` | Toggle sidebar |
-| `⌘⌥R` | Focus raum window (global) · `⌘⌥T` Spawn shell in active worktree (global) |
 
 Remappable in Settings → Keybindings, or directly in `~/.config/raum/keybindings.toml`.
 
@@ -102,13 +99,17 @@ Remappable in Settings → Keybindings, or directly in `~/.config/raum/keybindin
 ## Build from source
 
 ```sh
-# prerequisites: Rust stable (1.85+), bun, tmux 3.2+, git 2.30+, Task (https://taskfile.dev)
+# prerequisites: macOS 26+, Xcode 26+ (Swift 6.2, for the native terminal library)
+# with its Metal Toolchain (xcodebuild -downloadComponent MetalToolchain),
+# Rust stable (1.90+), bun, tmux 3.2+, git 2.30+, Task (https://taskfile.dev),
+# Tauri's CLI for `task dev` / `task build`: cargo install tauri-cli --version "^2" --locked
 git clone https://github.com/andremonaco/raum.git
 cd raum
 
 task install        # bun install + fetch bundled fonts
+task native:zig     # the pinned Zig that builds Ghostty from source (once)
 task dev            # hot-reload dev build (cargo tauri dev with the dev config)
-task build          # release bundle (.app / .deb / .AppImage)
+task build          # release bundle (.app / .dmg)
 ```
 
 Contributor tooling (formatters, linters, pre-commit hooks, split target dirs) all lives behind the `task` runner — see [`AGENTS.md`](AGENTS.md) for the full task list.
@@ -120,3 +121,10 @@ raum is inspired by [daintree](https://github.com/daintreehq/daintree).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+raum's native terminal library is built from source with
+[Ghostty](https://github.com/ghostty-org/ghostty) and the libraries it links
+(FreeType, GNU libintl under the LGPL 2.1, and others). Their licences and
+notices ship in `raum.app/Contents/Resources/THIRD-PARTY-NOTICES`, generated
+from the pinned sources by [`native/ghostty/notices.py`](native/ghostty/notices.py)
+(see [`native/README.md`](native/README.md), "Ghostty, built from source").

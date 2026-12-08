@@ -2,11 +2,13 @@
  * §8 — Top row navigation.
  *
  * Layout (left → right):
- *   [raum brand] [project tabs… +] [search] [working · awaiting · completed]
+ *   [sidebar toggle] [raum brand] [companion] [recent project tabs · stack of
+ *   the rest · +]                       [settings · shortcuts] [spawn harness]
  *
- * The working / awaiting / completed counters on the right double as
- * cross-project view toggles: clicking one paints every matching pane across
- * projects; clicking again returns to the active project's grid.
+ * A project tab is its sigil and name, plus counts of the sessions that need
+ * the user; each count explains itself on hover. It is the same width
+ * selected or not: nothing shows on the selected tab only.
+ * Search has no field here — ⌘F opens the spotlight with its own input.
  */
 
 import {
@@ -22,7 +24,6 @@ import {
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "solid-sonner";
 import {
   activeProjectSlug,
@@ -35,6 +36,7 @@ import {
   type ProjectListItem,
 } from "../stores/projectStore";
 import { otherProjects, visibleProjects } from "../stores/projectVisibility";
+import { recentProjects, stackedProjects } from "../stores/projectRecents";
 import { clearPendingAddProject, openProjectFromCli, pendingAddProjectPath } from "../lib/cliOpen";
 import { markStart } from "../lib/perf";
 import {
@@ -44,37 +46,27 @@ import {
   type AgentListItem,
 } from "../stores/agentStore";
 import {
-  activeCount,
   harnessCountsForProject,
-  idleCount,
   refreshTerminals,
   seedLastPromptsFromAgents,
   setTerminals,
   subscribeTerminalEvents,
-  terminalStore,
   unreadCompletedForProject,
   type TerminalListItem,
-  type TerminalRecord,
 } from "../stores/terminalStore";
-import { placedSessionIds, subscribePaneActivity } from "../stores/runtimeLayoutStore";
+import { subscribePaneActivity } from "../stores/runtimeLayoutStore";
+import { subscribeSessionRelocation } from "../lib/sessionRelocation";
 import { startTerminalAutoDock } from "../stores/terminalAutoDock";
 import { subscribeReviewLinkEvents } from "../stores/reviewLinkStore";
-import { attentionQueue, waitingByBlockedLongest } from "../stores/agentStore";
-import {
-  broadcastActive,
-  broadcastMemberIds,
-  broadcastScope,
-  setBroadcastScope,
-  toggleBroadcast,
-  type BroadcastScope,
-} from "../lib/broadcastStore";
+import { waitingByBlockedLongest } from "../stores/agentStore";
+import { broadcastActive, broadcastMemberIds, toggleBroadcast } from "../lib/broadcastStore";
 import { useKeymap } from "../lib/keymapContext";
 import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
 import { toggleSidebarHidden } from "../lib/sidebarVisibility";
 import { setPreviewOnboarding } from "../lib/devOnboardingPreview";
-import { closeSpotlight, setTopBarQuery, spotlightOpen } from "../lib/spotlightState";
 import { AddProjectModal } from "./add-project-modal";
+import { Doppel } from "./doppel";
 import { KeymapSettingsModal } from "./keymap-settings-modal";
 import { SettingsModal } from "./settings-modal";
 import type { SectionId } from "./settings-modal/types";
@@ -89,7 +81,6 @@ import {
   DialogPortal,
   DialogTitle,
 } from "./ui/dialog";
-import { HoverCard, HoverCardContent, HoverCardPortal, HoverCardTrigger } from "./ui/hover-card";
 import { Popover, PopoverContent, PopoverPortal, PopoverTrigger } from "./ui/popover";
 import {
   DropdownMenu,
@@ -100,27 +91,15 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { CloseGlyph } from "./terminal-grid/glyphs";
+import { Hint } from "./ui/hint";
 import { Scrollable } from "./ui/scrollable";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
+import { HARNESS_ICONS, PlusIcon, RaumLogo } from "./icons";
 import {
-  ActivityIcon,
-  AlertCircleIcon,
-  CheckIcon,
-  ChevronDownIcon,
-  GitBranchIcon,
-  HARNESS_ICONS,
-  type HarnessIconKind,
-  KeyboardIcon,
-  LoaderIcon,
-  PlusIcon,
-  RaumLogo,
-  SearchIcon,
-} from "./icons";
-import {
-  branchForProject,
   subscribeWorktreeBranchEvents,
   subscribeWorktreeStatusEvents,
 } from "../stores/worktreeStore";
+import { windowPointer } from "../lib/panePlacement";
 import { resolveSpawnWorktree } from "../lib/resolveSpawnWorktree";
 import {
   activateView,
@@ -129,7 +108,6 @@ import {
   type CrossProjectViewMode,
 } from "../lib/viewActivation";
 import { ProjectSettingsDialog } from "./project-settings-dialog";
-import { AttentionRail } from "./attention-rail";
 
 // Internal value kept as "needs-input" so the keymap wiring (§8.5) and the
 // grid-side consumer don't have to rename. UI surfaces the label "Waiting".
@@ -164,11 +142,6 @@ async function handleCliOpen(path: string): Promise<void> {
   }
 }
 
-// On macOS decorum sets TitleBarStyle::Overlay — native traffic lights, drag,
-// and zoom animation are all handled by the OS. On Linux/Windows we use our
-// own buttons and startDragging().
-const isMacOS = /Mac/.test(navigator.platform);
-
 type SpawnKind = "shell" | "claude-code" | "codex" | "opencode";
 interface SpawnDef {
   kind: SpawnKind;
@@ -181,13 +154,6 @@ const SPAWN_DEFS: SpawnDef[] = [
   { kind: "codex", label: "Codex", action: "spawn-codex" },
   { kind: "opencode", label: "OpenCode", action: "spawn-opencode" },
 ];
-
-// Broadcast scope choices, in the order the scope picker lists them. "manual"
-// is intentionally omitted: there is no per-pane "add to broadcast" UI yet, so
-// the manual member set can never be populated — selecting it would arm
-// broadcast with zero members (every keystroke goes nowhere). Re-add once a
-// membership affordance exists (broadcastStore already has the setters).
-const BROADCAST_SCOPES: BroadcastScope[] = ["all-visible", "active-project"];
 
 function prettifyAccel(accel: string | undefined): string {
   if (!accel) return "";
@@ -214,19 +180,17 @@ interface ProjectTabProps {
   onHide: () => void;
 }
 
-const ProjectTab: Component<ProjectTabProps> = (props) => {
+export const ProjectTab: Component<ProjectTabProps> = (props) => {
   const [menuOpen, setMenuOpen] = createSignal(false);
   const [swatchOpen, setSwatchOpen] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [hexInput, setHexInput] = createSignal("");
 
-  const branch = createMemo(() => branchForProject(props.project.slug, props.project.rootPath));
-
-  // Per-project attention counts driving the small status dots on the
-  // project tab. `waiting` mirrors the cross-project "needs input"
-  // counter; `unreadCompleted` mirrors the pane-level green
-  // unread-completed chrome — both clear automatically as the user
-  // focuses panes inside the project.
+  // Per-project attention counts driving the tab's two count badges (one
+  // corner mark in compact mode). `waiting` mirrors the cross-project "needs
+  // input" counter; `unreadCompleted` mirrors the pane-level green
+  // unread-completed chrome — both clear automatically as the user focuses
+  // panes inside the project.
   const waitingForProject = createMemo(() => harnessCountsForProject(props.project.slug).waiting);
   const unreadCompletedForProj = createMemo(() => unreadCompletedForProject(props.project.slug));
   const attentionTooltip = () => {
@@ -268,10 +232,18 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
     <div
       class="group relative flex h-7 items-stretch rounded-md transition-colors duration-150"
       classList={{
-        "bg-selected": props.active,
+        // The selected tab: the fill plus a neutral hairline, so it stands
+        // out on themes where `--selected` alone is a faint tint.
+        "bg-selected ring-1 ring-inset ring-border-strong": props.active,
         "hover:bg-selected/40": !props.active,
       }}
       data-project-slug={props.project.slug}
+      // One container, like a browser tab: a click anywhere on a tab that is
+      // not selected selects it. Its parts act on their own (color, settings)
+      // only once it is selected.
+      onClick={() => {
+        if (!props.active) props.onSelect();
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenuOpen(true);
@@ -283,19 +255,25 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
           <>
             {/* The color swatch owns its own Popover for quick color changes.
                 Clicking the tab text itself (when active) opens the full settings
-                dialog with color, hydration, and in-repo toggle. */}
-            <Popover open={swatchOpen()} onOpenChange={setSwatchOpen}>
+                dialog with color, hydration, and in-repo toggle. On the
+                selected tab each is its own chip and tints under the pointer,
+                like the pull-request numbers, so it shows what a click lands
+                on; on any other tab both just select it (the container's
+                click), and the tab hovers as one. */}
+            <Popover
+              open={swatchOpen()}
+              onOpenChange={(open) => setSwatchOpen(open && props.active)}
+            >
               <PopoverTrigger
                 as="button"
                 type="button"
-                class="inline-flex select-none items-center pl-2.5 pr-1 font-mono text-[13px] leading-none tabular-nums rounded-l-md transition-opacity"
+                class="ml-1 inline-flex h-5 select-none items-center self-center rounded-[4px] pl-1.5 pr-1 font-mono text-[13px] leading-none tabular-nums transition-[opacity,background-color] duration-150"
                 classList={{
-                  "opacity-100": props.active,
+                  "opacity-100 hover:bg-hover": props.active,
                   "opacity-60 group-hover:opacity-100": !props.active,
                 }}
                 style={{ color: props.project.color }}
                 aria-label={`Project sigil ${props.project.sigil} — click to edit color and sigil`}
-                onClick={(e: MouseEvent) => e.stopPropagation()}
               >
                 {props.project.sigil}
               </PopoverTrigger>
@@ -373,56 +351,48 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
 
             <button
               type="button"
-              class="flex items-center gap-1.5 pl-0.5 pr-3 text-xs transition-colors rounded-r-md"
+              class="mr-0.5 flex h-5 items-center self-center rounded-[4px] pl-1 pr-1.5 text-xs transition-colors duration-150"
               classList={{
-                "text-foreground font-medium": props.active,
+                "text-foreground font-medium hover:bg-hover": props.active,
                 "text-muted-foreground group-hover:text-foreground": !props.active,
               }}
               onClick={() => {
-                if (props.active) {
-                  setSettingsOpen(true);
-                } else {
-                  props.onSelect();
-                }
+                if (props.active) setSettingsOpen(true);
               }}
             >
               <span class="truncate">{props.project.name || props.project.slug}</span>
-              <Show when={waitingForProject() > 0 || unreadCompletedForProj() > 0}>
-                <span
-                  class="inline-flex shrink-0 items-center gap-1"
-                  aria-label={attentionTooltip()}
-                  title={attentionTooltip()}
-                >
-                  <Show when={waitingForProject() > 0}>
-                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-warning animate-pulse" />
-                  </Show>
-                  <Show when={unreadCompletedForProj() > 0}>
-                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-success" />
-                  </Show>
-                </span>
-              </Show>
-              <Show when={branch()}>
-                <span
-                  class="inline-flex items-center gap-0.5 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] transition-colors"
-                  classList={{
-                    "text-foreground": props.active,
-                    "text-muted-foreground group-hover:text-foreground": !props.active,
-                  }}
-                >
-                  <GitBranchIcon class="size-2.5" />
-                  <span class="max-w-[12ch] truncate">{branch()}</span>
-                </span>
-              </Show>
             </button>
 
-            {/* Hover-reveal shelve button. Non-destructive: hides the tab and
-                moves the project to the "+" → "Other projects" list; any
-                running sessions keep going. */}
+            {/* Counts of the sessions that need the user, each explained by
+                its tooltip. Siblings of the name button, not children. */}
+            <span class="flex items-center gap-2 pr-1">
+              <Show when={waitingForProject() > 0}>
+                <Hint
+                  label={`${waitingForProject()} session${waitingForProject() === 1 ? " is" : "s are"} waiting for your input`}
+                  class="rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+                >
+                  {waitingForProject()}
+                </Hint>
+              </Show>
+              <Show when={unreadCompletedForProj() > 0}>
+                <Hint
+                  label={`${unreadCompletedForProj()} session${unreadCompletedForProj() === 1 ? " has" : "s have"} finished and not been looked at yet`}
+                  class="rounded-[4px] bg-success/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-success"
+                >
+                  {unreadCompletedForProj()}
+                </Hint>
+              </Show>
+            </span>
+
+            {/* Shelve the project in "Other projects" while its sessions keep
+                running. Always in the layout, so selecting a tab does not
+                resize it; shown, and clickable, on the selected tab only. */}
             <button
               type="button"
               aria-label={`Hide ${props.project.name || props.project.slug}`}
               data-testid={`hide-project-${props.project.slug}`}
-              class="mr-1 hidden shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground group-hover:flex"
+              class="mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+              style={{ visibility: props.active ? "visible" : "hidden" }}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onHide();
@@ -446,27 +416,23 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
             style={{ color: props.project.color }}
             aria-label={props.project.name || props.project.slug}
             onClick={() => {
-              if (props.active) {
-                setSettingsOpen(true);
-              } else {
-                props.onSelect();
-              }
+              if (props.active) setSettingsOpen(true);
             }}
           >
             {props.project.sigil}
             {/* Waiting takes precedence — it represents a harness blocked on
                 the user; unread completed is the gentler nudge. Only one
                 dot in compact mode so the sigil stays legible. */}
-            <Show when={waitingForProject() > 0}>
+            <Show when={waitingForProject() > 0 || unreadCompletedForProj() > 0}>
               <span
                 aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-warning animate-pulse group-hover:hidden"
-              />
-            </Show>
-            <Show when={waitingForProject() === 0 && unreadCompletedForProj() > 0}>
-              <span
-                aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-success group-hover:hidden"
+                class="pointer-events-none absolute right-0.5 h-1.5 w-1.5 rounded-[2px]"
+                classList={{
+                  "bottom-0.5": props.active,
+                  "top-0.5": !props.active,
+                  "bg-warning animate-pulse": waitingForProject() > 0,
+                  "bg-success": waitingForProject() === 0,
+                }}
               />
             </Show>
           </TooltipTrigger>
@@ -481,17 +447,14 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
         </Tooltip>
       </Show>
 
-      {/* Compact mode: hover-reveal shelve X in the corner — mirrors the
-          expanded tab's hide button. It swaps in where the attention dot sits
-          (the dot is `group-hover:hidden`), so the 28 px tab never shows both.
-          Sibling of the trigger (not nested — can't nest buttons) and absolutely
-          positioned within the `relative` wrapper. */}
-      <Show when={props.compact}>
+      {/* The close button occupies the upper corner on compact tabs. The
+          selected tab keeps its attention dot in the lower corner. */}
+      <Show when={props.compact && props.active}>
         <button
           type="button"
           aria-label={`Hide ${props.project.name || props.project.slug}`}
           data-testid={`hide-project-${props.project.slug}`}
-          class="absolute right-0 top-0 z-10 hidden h-3.5 w-3.5 items-center justify-center rounded-full bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground group-hover:flex"
+          class="absolute right-0 top-0 z-10 flex h-3.5 w-3.5 items-center justify-center rounded-[4px] bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground"
           onClick={(e) => {
             e.stopPropagation();
             props.onHide();
@@ -561,79 +524,6 @@ export const TopRow: Component = () => {
   };
   const [keymapSettingsOpen, setKeymapSettingsOpen] = createSignal(false);
   const [confirmRemove, setConfirmRemove] = createSignal<ProjectListItem | undefined>(undefined);
-  const [orphanSweepResult, setOrphanSweepResult] = createSignal<
-    | { count: number; ids?: string[]; error?: undefined }
-    | { count: 0; ids?: undefined; error: string }
-    | null
-  >(null);
-
-  // Backend sessions with no on-screen home: live tmux sessions the reconcile
-  // pass adopted (or that outlived their pane) but which aren't bound to any
-  // grid tab. These are the "harnesses I can't see" — surfaced so the user can
-  // close them. Closing one calls `terminal_kill`, which kills the tmux
-  // session, prunes `sessions.toml`, and emits `terminal-session-removed`, so
-  // this list (and the counter) shrink live without a reload.
-  //
-  // A freshly-spawned session lands in `byId` (the backend emits the upsert
-  // mid-`terminal_spawn`) BEFORE the frontend resolves `terminal_spawn` and
-  // binds the new id to its tab — so for the spawn round-trip it is briefly
-  // "unplaced." Without a guard it would flash into this list and the user
-  // could close their own new session. The `ORPHAN_GRACE_SECS` floor on
-  // `created_unix` (seconds; set to spawn time) skips that window; a slow
-  // `nowSec` tick re-evaluates so a genuinely-old orphan still surfaces.
-  const ORPHAN_GRACE_SECS = 20;
-  const [nowSec, setNowSec] = createSignal(Math.floor(Date.now() / 1000));
-  onMount(() => {
-    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 5000);
-    onCleanup(() => clearInterval(t));
-  });
-  // Two memos on purpose: the scan + sort depends only on the session set and
-  // the placement index, while the grace cutoff moves every 5 s tick. Folding
-  // them together re-sorted every session on every tick for nothing.
-  const unplacedSessions = createMemo<TerminalRecord[]>(() => {
-    const placed = placedSessionIds();
-    return Object.values(terminalStore.byId)
-      .filter((t) => !placed.has(t.session_id))
-      .sort((a, b) => a.created_unix - b.created_unix);
-  });
-  const orphanedSessions = createMemo<TerminalRecord[]>(() => {
-    const cutoff = nowSec() - ORPHAN_GRACE_SECS;
-    return unplacedSessions().filter((t) => t.created_unix === 0 || t.created_unix <= cutoff);
-  });
-
-  async function closeOrphan(sessionId: string): Promise<void> {
-    try {
-      await invoke("terminal_kill", { sessionId });
-    } catch (e) {
-      console.warn("[top-row] terminal_kill (orphan) failed", e);
-    }
-  }
-
-  async function closeAllOrphans(): Promise<void> {
-    const ids = orphanedSessions().map((t) => t.session_id);
-    let killed = 0;
-    for (const id of ids) {
-      try {
-        await invoke("terminal_kill", { sessionId: id });
-        killed += 1;
-      } catch (e) {
-        console.warn("[top-row] terminal_kill (orphan) failed", e);
-      }
-    }
-    setOrphanSweepResult({ count: killed, ids });
-  }
-
-  // Attention rail pin: the rail anchors off the awaiting counter as a
-  // click-to-open Popover. It no longer auto-opens — `AttentionToasts`
-  // surfaces every new queue entry as a top-right toast, and a popover
-  // dropping onto the same corner would double-notify. Closes itself once
-  // the queue drains.
-  const [railOpen, setRailOpen] = createSignal(false);
-  const attentionCount = createMemo(() => attentionQueue().length);
-  createEffect(() => {
-    if (attentionCount() === 0) setRailOpen(false);
-  });
-
   // Round-robin cursor for "focus-next-waiting": each press advances through
   // the wait-duration-sorted queue (oldest-blocked first). Stored as the last
   // focused session id rather than an index so list churn between presses
@@ -662,24 +552,6 @@ export const TopRow: Component = () => {
   // would still fit even while we're currently rendering in compact mode.
   let lastFullTabsWidth = 0;
 
-  // Top-bar search input — controlled so we can clear it when the spotlight closes.
-  const [topBarSearchValue, setTopBarSearchValue] = createSignal("");
-  let topBarInputEl: HTMLInputElement | undefined;
-  let topBarBlurTimer: ReturnType<typeof setTimeout> | null = null;
-
-  // Clear and blur the top-bar input whenever the spotlight closes (e.g. user
-  // hits Esc, activates a result, or toggles via ⌘F).
-  createEffect(() => {
-    if (!spotlightOpen()) {
-      setTopBarSearchValue("");
-      topBarInputEl?.blur();
-    }
-  });
-
-  onCleanup(() => {
-    if (topBarBlurTimer !== null) clearTimeout(topBarBlurTimer);
-  });
-
   onMount(() => {
     let unlistenProject: UnlistenFn | undefined;
     let unlistenAgent: UnlistenFn | undefined;
@@ -688,6 +560,7 @@ export const TopRow: Component = () => {
     let unlistenWorktreeStatus: UnlistenFn | undefined;
     let unlistenMenu: UnlistenFn | undefined;
     let unlistenPaneActivity: UnlistenFn | undefined;
+    let unlistenSessionRelocation: UnlistenFn | undefined;
     let unlistenReviewLinks: UnlistenFn | undefined;
     let unlistenCliOpen: UnlistenFn | undefined;
 
@@ -760,6 +633,13 @@ export const TopRow: Component = () => {
     subscribePaneActivity()
       .then((u) => {
         unlistenPaneActivity = u;
+      })
+      .catch(() => {
+        /* Tauri context unavailable (tests). */
+      });
+    subscribeSessionRelocation()
+      .then((u) => {
+        unlistenSessionRelocation = u;
       })
       .catch(() => {
         /* Tauri context unavailable (tests). */
@@ -853,6 +733,7 @@ export const TopRow: Component = () => {
       unlistenWorktreeStatus?.();
       unlistenMenu?.();
       unlistenPaneActivity?.();
+      unlistenSessionRelocation?.();
       unlistenReviewLinks?.();
       unlistenCliOpen?.();
       window.removeEventListener("raum:open-settings", onOpenSettings);
@@ -869,20 +750,21 @@ export const TopRow: Component = () => {
     // Estimates per-tab width from the actual project name length: sigil (28)
     // + padding/gap (~44) + name text at monospace ~8px/char + branch badge (~48).
     let total = 0;
-    const shown = visibleProjects();
+    const shown = recentProjects();
     for (const p of shown) {
       const nameLen = (p.name || p.slug).length;
       total += 28 + 44 + nameLen * 8 + 48;
     }
-    // inter-tab gap-0.5 (2px) + trailing "+" add-project button (~28px)
-    return total + Math.max(0, shown.length - 1) * 2 + 28;
+    // inter-tab gap-0.5 (2px) + the stack button (~72px, when there is one)
+    // + trailing "+" add-project button (~28px)
+    return total + Math.max(0, shown.length - 1) * 2 + (stackedProjects().length > 0 ? 72 : 0) + 28;
   };
 
   const evaluateCompact = () => {
     if (!headerRef || !leftSectionRef || !rightSectionRef || !tabsScrollRef) {
       return;
     }
-    const tabCount = visibleProjects().length;
+    const tabCount = recentProjects().length;
     if (tabCount === 0) return;
     const headerWidth = headerRef.clientWidth;
     const leftWidth = leftSectionRef.scrollWidth;
@@ -918,7 +800,8 @@ export const TopRow: Component = () => {
   // Re-evaluate when the visible tab set changes — ResizeObserver won't fire
   // since the center section's width doesn't change with tab count.
   createEffect(() => {
-    void visibleProjects().length;
+    void recentProjects();
+    void stackedProjects().length;
     if (typeof requestAnimationFrame !== "undefined") {
       requestAnimationFrame(evaluateCompact);
     } else {
@@ -968,7 +851,7 @@ export const TopRow: Component = () => {
       );
     }
     for (const def of SPAWN_DEFS) {
-      unregs.push(keymap.register(def.action, () => void spawn(def.kind)));
+      unregs.push(keymap.register(def.action, () => void spawn(def.kind, true)));
     }
     // FLEET mission-control hotkeys.
     unregs.push(keymap.register("focus-next-waiting", () => focusNextWaiting()));
@@ -988,6 +871,35 @@ export const TopRow: Component = () => {
     });
   });
 
+  // A project picked with the pointer, from a tab or from the stack menu.
+  function selectProject(slug: string): void {
+    markStart("project-switch:active");
+    const clickedAt = performance.now();
+    batch(() => {
+      setSelectedFilter("active");
+      // Scope omitted on purpose: a tab click restores the project's last
+      // worktree selection rather than resetting it to All Worktrees.
+      activateView({ projectSlug: slug, crossProjectMode: null, source: "mouse" });
+    });
+    // Click → first frame painted with the new project, into the daily log
+    // next to the `webgl-install` lines.
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const ms = Math.round(performance.now() - clickedAt);
+        void invoke("webview_wake_report", { phase: "project-switch-paint", ms }).catch(() => {});
+      }),
+    );
+  }
+
+  // Attention among the stacked projects, so nothing waits unseen behind the
+  // stack button. Waiting outranks finished, as on a compact tab.
+  const stackWaiting = createMemo(() =>
+    stackedProjects().some((p) => harnessCountsForProject(p.slug).waiting > 0),
+  );
+  const stackUnread = createMemo(() =>
+    stackedProjects().some((p) => unreadCompletedForProject(p.slug) > 0),
+  );
+
   function cycleTab(dir: 1 | -1): () => void {
     return () => {
       const items = visibleProjects();
@@ -1006,7 +918,7 @@ export const TopRow: Component = () => {
     };
   }
 
-  function spawn(kind: SpawnKind) {
+  async function spawn(kind: SpawnKind, fromShortcut = false) {
     const slug = activeProjectSlug();
     if (kind !== "shell" && !slug) {
       setModalOpen(true);
@@ -1015,7 +927,12 @@ export const TopRow: Component = () => {
     const worktreeId = slug ? resolveSpawnWorktree(slug) : undefined;
     window.dispatchEvent(
       new CustomEvent("raum:spawn-requested", {
-        detail: { kind, projectSlug: slug, worktreeId },
+        detail: {
+          kind,
+          projectSlug: slug,
+          worktreeId,
+          pointer: fromShortcut ? await windowPointer() : undefined,
+        },
       }),
     );
   }
@@ -1054,91 +971,29 @@ export const TopRow: Component = () => {
     });
   }
 
-  // Toggle a cross-project view from a clickable counter on the right side of
-  // the header. Re-clicking the active mode returns to the single-project grid.
-  function toggleCrossProjectView(mode: CrossProjectViewMode) {
-    const next = crossProjectViewMode() === mode ? null : mode;
-    if (next) markStart(`filter-click:${next}`);
-    setCrossProjectViewMode(next);
-  }
-
   return (
     <>
       <header
         data-tauri-drag-region
         ref={(el) => (headerRef = el)}
-        class="grid h-10 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center gap-2 bg-background px-3 text-sm"
+        class="grid h-10 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center gap-2 bg-canvas px-3 text-sm"
       >
-        {/* LEFT — window controls + brand + spawn icons */}
+        {/* LEFT — brand mark, then the sidebar toggle (above the sidebar it
+            opens). The left inset clears the native
+            traffic lights: the window uses TitleBarStyle::Overlay (set in
+            lib.rs), so the OS draws them and handles drag and zoom. */}
         <div
           data-tauri-drag-region
           ref={(el) => (leftSectionRef = el)}
-          class={`flex items-center gap-1.5 justify-self-start${isMacOS ? " pl-[72px]" : ""}`}
+          class="flex items-center gap-1.5 justify-self-start pl-[72px]"
         >
-          <Show when={!isMacOS}>
-            <div class="group mr-1.5 flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Close window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().close()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#e24b41" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#ed6a5f" />
-                  <g
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    fill="#460804"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  >
-                    <path d="m22.5 57.8 35.3-35.3c1.4-1.4 3.6-1.4 5 0l.1.1c1.4 1.4 1.4 3.6 0 5l-35.3 35.3c-1.4 1.4-3.6 1.4-5 0l-.1-.1c-1.3-1.4-1.3-3.6 0-5z" />
-                    <path d="m27.6 22.5 35.3 35.3c1.4 1.4 1.4 3.6 0 5l-.1.1c-1.4 1.4-3.6 1.4-5 0l-35.3-35.3c-1.4-1.4-1.4-3.6 0-5l.1-.1c1.4-1.3 3.6-1.3 5 0z" />
-                  </g>
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                aria-label="Minimize window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().minimize()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#e1a73e" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#f6be50" />
-                  <path
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    d="m17.8 39.1h49.9c1.9 0 3.5 1.6 3.5 3.5v.1c0 1.9-1.6 3.5-3.5 3.5h-49.9c-1.9 0-3.5-1.6-3.5-3.5v-.1c0-1.9 1.5-3.5 3.5-3.5z"
-                    fill="#90591d"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                aria-label="Maximize window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().toggleMaximize()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#2dac2f" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#61c555" />
-                  <path
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    d="m54.2 20.8h-26.7c-3.6 0-6.5 2.9-6.5 6.5v26.7zm-23.2 43.7h26.8c3.6 0 6.5-2.9 6.5-6.5v-26.8z"
-                    fill="#2a6218"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              </button>
-            </div>
-          </Show>
-          <RaumLogo
-            class="mr-1 size-5 shrink-0 cursor-default"
+          {/* The app icon in small: the 3D mark on its tile, as the dock
+              preview in Settings draws it. A click opens Settings. */}
+          <button
+            type="button"
+            aria-label="Settings"
+            class="focus-ring flex size-6 shrink-0 cursor-default items-center justify-center rounded-md border border-border bg-gradient-to-br from-card to-background shadow-sm transition-colors duration-150 hover:border-border-strong"
+            onClick={() => openAppSettings()}
             onContextMenu={(e) => {
               // Right-click the brand logo to open the WebView devtools.
               // Global contextmenu suppressor still owns regular right-clicks
@@ -1151,34 +1006,8 @@ export const TopRow: Component = () => {
                 console.warn("open_devtools invoke failed", err);
               });
             }}
-          />
-          <button
-            type="button"
-            aria-label="Open settings"
-            class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-            onClick={() => openAppSettings()}
           >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              class="size-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            aria-label="Edit keyboard shortcuts"
-            class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-            onClick={() => setKeymapSettingsOpen(true)}
-          >
-            <KeyboardIcon class="size-3.5" />
+            <RaumLogo class="size-3.5" />
           </button>
           <button
             type="button"
@@ -1200,74 +1029,15 @@ export const TopRow: Component = () => {
               <path d="M9 3v18" />
             </svg>
           </button>
-          <Show when={import.meta.env.DEV}>
-            <Tooltip>
-              <TooltipTrigger
-                as="button"
-                type="button"
-                aria-label="Replay onboarding wizard (dev only)"
-                class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-                onClick={() => setPreviewOnboarding(true)}
-                data-testid="dev-replay-onboarding"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  class="size-3.5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M3 12a9 9 0 1 0 3-6.7" />
-                  <path d="M3 4v5h5" />
-                </svg>
-              </TooltipTrigger>
-              <TooltipPortal>
-                <TooltipContent>Replay onboarding (dev)</TooltipContent>
-              </TooltipPortal>
-            </Tooltip>
-          </Show>
-          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
-          <For each={SPAWN_DEFS}>
-            {(def) => {
-              const Icon = HARNESS_ICONS[def.kind];
-              return (
-                <Tooltip>
-                  <TooltipTrigger
-                    as={Button}
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    class="h-7 w-7 text-muted-foreground hover:text-foreground"
-                    onClick={() => void spawn(def.kind)}
-                    aria-label={`Spawn ${def.label}`}
-                    data-testid={`spawn-${def.kind}`}
-                  >
-                    <Icon class="size-3.5" />
-                  </TooltipTrigger>
-                  <TooltipPortal>
-                    <TooltipContent>
-                      Spawn {def.label}
-                      <Show when={keymap.accelerator(def.action)}>
-                        <span class="ml-1 opacity-70">
-                          ({prettifyAccel(keymap.accelerator(def.action))})
-                        </span>
-                      </Show>
-                    </TooltipContent>
-                  </TooltipPortal>
-                </Tooltip>
-              );
-            }}
-          </For>
+          <div aria-hidden="true" class="ml-1 h-4 w-px shrink-0 bg-border" />
         </div>
 
-        {/* CENTER — project tabs (scrollable). The inner flex wrapper +
+        {/* CENTER — project tabs (scrollable), packed to the left so they
+            follow the sidebar toggle. The inner flex wrapper +
             `min-w-0` lets the tabs column shrink below its natural content
             width, at which point the `Scrollable` host caps at `max-w-full`
             and scrolls inside. */}
-        <div data-tauri-drag-region class="flex min-w-0 items-center justify-center">
+        <div data-tauri-drag-region class="flex min-w-0 items-center justify-start">
           <Scrollable axis="x" class="max-w-full" hideScrollbar>
             <nav
               data-tauri-drag-region
@@ -1276,43 +1046,85 @@ export const TopRow: Component = () => {
               aria-label="Projects"
               data-testid="project-tabs"
             >
-              <For each={visibleProjects()}>
+              <For each={recentProjects()}>
                 {(project) => (
                   <ProjectTab
                     project={project}
                     active={activeProjectSlug() === project.slug}
                     compact={compactTabs()}
-                    onSelect={() => {
-                      markStart("project-switch:active");
-                      const clickedAt = performance.now();
-                      batch(() => {
-                        setSelectedFilter("active");
-                        // Scope omitted on purpose: a tab click restores the
-                        // project's last worktree selection rather than
-                        // resetting it to All Worktrees.
-                        activateView({
-                          projectSlug: project.slug,
-                          crossProjectMode: null,
-                          source: "mouse",
-                        });
-                      });
-                      // Click → first frame painted with the new project, into
-                      // the daily log next to the `webgl-install` lines.
-                      requestAnimationFrame(() =>
-                        requestAnimationFrame(() => {
-                          const ms = Math.round(performance.now() - clickedAt);
-                          void invoke("webview_wake_report", {
-                            phase: "project-switch-paint",
-                            ms,
-                          }).catch(() => {});
-                        }),
-                      );
-                    }}
+                    onSelect={() => selectProject(project.slug)}
                     onRemove={() => setConfirmRemove(project)}
                     onHide={() => void setProjectHidden(project.slug, true)}
                   />
                 )}
               </For>
+              {/* The stack: every visible project without a tab. Picking one
+                  gives it the tab that was used longest ago. */}
+              <Show when={stackedProjects().length > 0}>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    as="button"
+                    type="button"
+                    class="focus-ring relative ml-1 flex h-7 shrink-0 items-center rounded-md pl-1 pr-2 text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground data-[expanded]:bg-hover"
+                    aria-label={`${stackedProjects().length} more projects`}
+                    data-testid="project-stack"
+                  >
+                    <For each={stackedProjects().slice(0, 3)}>
+                      {(project, i) => (
+                        <span
+                          class="flex size-5 items-center justify-center rounded-[5px] bg-surface-raised font-mono text-[11px] leading-none ring-[1.5px] ring-canvas"
+                          classList={{ "-ml-1.5": i() > 0 }}
+                          style={{ color: project.color }}
+                          aria-hidden="true"
+                        >
+                          {project.sigil}
+                        </span>
+                      )}
+                    </For>
+                    <span class="ml-1.5 text-[10px] tabular-nums">{stackedProjects().length}</span>
+                    <Show when={stackWaiting()}>
+                      <span
+                        aria-hidden="true"
+                        class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-[2px] bg-warning"
+                      />
+                    </Show>
+                    <Show when={!stackWaiting() && stackUnread()}>
+                      <span
+                        aria-hidden="true"
+                        class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-success"
+                      />
+                    </Show>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuContent class="min-w-56">
+                      <For each={stackedProjects()}>
+                        {(project) => (
+                          <DropdownMenuItem
+                            onSelect={() => selectProject(project.slug)}
+                            data-testid={`project-stack-item-${project.slug}`}
+                          >
+                            <span
+                              class="w-4 text-center font-mono"
+                              style={{ color: project.color }}
+                            >
+                              {project.sigil}
+                            </span>
+                            <span class="min-w-0 flex-1 truncate">
+                              {project.name || project.slug}
+                            </span>
+                            <Show when={harnessCountsForProject(project.slug).waiting > 0}>
+                              <span class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-[2px] bg-warning" />
+                            </Show>
+                            <Show when={unreadCompletedForProject(project.slug) > 0}>
+                              <span class="h-1.5 w-1.5 shrink-0 rounded-[2px] bg-success" />
+                            </Show>
+                          </DropdownMenuItem>
+                        )}
+                      </For>
+                    </DropdownMenuContent>
+                  </DropdownMenuPortal>
+                </DropdownMenu>
+              </Show>
               <DropdownMenu>
                 <DropdownMenuTrigger
                   as={Button}
@@ -1354,348 +1166,72 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — search input + status counters */}
+        {/* RIGHT — broadcast status, doppel (app handles), spawn icons */}
         <div
           data-tauri-drag-region
           ref={(el) => (rightSectionRef = el)}
-          class="flex items-center gap-2 justify-self-end"
+          class="flex items-center gap-1.5 justify-self-end"
         >
-          {/* Separate the center filter nav from the search input so their
-              adjacent clock/search icons don't visually merge. */}
-          <div aria-hidden="true" class="h-4 w-px bg-border" />
-          {/* Inline search affordance — clicking or typing opens the spotlight */}
-          <div class="flex items-center gap-1.5 h-7 rounded-md bg-selected px-2 cursor-text transition-colors">
-            <SearchIcon class="size-3 shrink-0 text-muted-foreground/40" />
-            <input
-              ref={(el) => (topBarInputEl = el)}
-              type="text"
-              placeholder="type or press ⌘F"
-              data-testid="search-input-affordance"
-              class="w-36 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/40 focus:outline-none"
-              value={topBarSearchValue()}
-              onInput={(e) => {
-                const v = e.currentTarget.value;
-                setTopBarSearchValue(v);
-                setTopBarQuery(v);
-              }}
-              onBlur={() => {
-                topBarBlurTimer = setTimeout(() => {
-                  topBarBlurTimer = null;
-                  closeSpotlight();
-                }, 150);
-              }}
-              onFocus={() => {
-                if (topBarBlurTimer !== null) {
-                  clearTimeout(topBarBlurTimer);
-                  topBarBlurTimer = null;
-                }
-              }}
-            />
-          </div>
-
-          <div
-            data-tauri-drag-region
-            class="flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[10px]"
-            data-testid="harness-counters"
-          >
-            {/* Working — toggles the cross-project working view */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "working";
+          {/* Synchronize input (broadcast) is toggled from the keymap; the
+              chip only exists while it is ON so mirrored keystrokes are never
+              invisible. Click turns it off. */}
+          <Show when={broadcastActive()}>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-primary transition-colors hover:bg-primary/25"
+              onClick={() => toggleBroadcast()}
+              aria-label="Stop synchronizing input"
+              data-testid="broadcast-toggle"
+            >
+              sync
+              <span class="tabular-nums">{broadcastMemberIds().length}</span>
+            </button>
+          </Show>
+          {/* While doppel is off or watches nothing, its popover holds the
+              app's own handles: settings, shortcuts, and in dev the onboarding
+              replay. Its chat has a gear to Settings instead, where the
+              shortcuts are a button in the header. */}
+          <Doppel
+            actions={[
+              { label: "Settings", onSelect: () => openAppSettings() },
+              { label: "Keyboard shortcuts", onSelect: () => setKeymapSettingsOpen(true) },
+              ...(import.meta.env.DEV
+                ? [{ label: "Replay onboarding (dev)", onSelect: () => setPreviewOnboarding(true) }]
+                : []),
+            ]}
+          />
+          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
+          <For each={SPAWN_DEFS}>
+            {(def) => {
+              const Icon = HARNESS_ICONS[def.kind];
               return (
                 <Tooltip>
                   <TooltipTrigger
-                    as="button"
+                    as={Button}
                     type="button"
-                    class="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition-colors"
-                    classList={{
-                      "bg-selected text-foreground": active(),
-                      "text-success": !active() && activeCount() > 0,
-                      "text-muted-foreground hover:text-foreground":
-                        !active() && activeCount() === 0,
-                    }}
-                    onClick={() => toggleCrossProjectView("working")}
-                    aria-pressed={active()}
-                    aria-label="Show working across projects"
-                    data-testid="active-count"
+                    variant="ghost"
+                    size="icon-sm"
+                    class="h-7 w-7 text-muted-foreground hover:text-foreground"
+                    onClick={() => void spawn(def.kind)}
+                    aria-label={`Spawn ${def.label}`}
+                    data-testid={`spawn-${def.kind}`}
                   >
-                    <Show when={activeCount() > 0} fallback={<ActivityIcon class="size-3" />}>
-                      <LoaderIcon class="size-3 animate-spin" />
-                    </Show>
-                    {activeCount()}
+                    <Icon mono class="size-3.5" />
                   </TooltipTrigger>
                   <TooltipPortal>
                     <TooltipContent>
-                      {active() ? "Hide" : "Show"} {activeCount()} working harness
-                      {activeCount() === 1 ? "" : "es"} across projects
+                      Spawn {def.label}
+                      <Show when={keymap.accelerator(def.action)}>
+                        <span class="ml-1 opacity-70">
+                          ({prettifyAccel(keymap.accelerator(def.action))})
+                        </span>
+                      </Show>
                     </TooltipContent>
                   </TooltipPortal>
                 </Tooltip>
               );
-            })()}
-
-            {/* Awaiting — the trigger doubles as the attention-rail anchor.
-                Left-click pins the rail (mission control); the small caret
-                toggles the cross-project awaiting view so both affordances
-                stay reachable from one compact control. */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "awaiting";
-              const has = () => attentionCount() > 0;
-              return (
-                <Popover open={railOpen()} onOpenChange={setRailOpen}>
-                  <div
-                    class="inline-flex items-center gap-0.5 rounded-md transition-colors"
-                    classList={{
-                      "bg-selected": active(),
-                      "bg-warning/15": !active() && has(),
-                    }}
-                  >
-                    <PopoverTrigger
-                      as="button"
-                      type="button"
-                      class="inline-flex items-center gap-1 rounded-l-md px-1.5 py-0.5 text-[10px] font-medium transition-colors"
-                      classList={{
-                        "text-foreground": active(),
-                        "text-warning animate-pulse": !active() && has(),
-                        "text-muted-foreground hover:text-foreground font-mono":
-                          !active() && !has(),
-                      }}
-                      aria-label="Open attention rail"
-                      data-testid="waiting-count"
-                    >
-                      <AlertCircleIcon class={has() ? "size-3.5 shrink-0" : "size-3 shrink-0"} />
-                      <Show when={has()} fallback={<>0</>}>
-                        {attentionCount()} need you
-                      </Show>
-                    </PopoverTrigger>
-                    {/* Caret: cross-project awaiting view toggle (the legacy
-                        behaviour). Kept distinct from the rail trigger. */}
-                    <button
-                      type="button"
-                      class="rounded-r-md px-0.5 py-0.5 text-[10px] transition-colors"
-                      classList={{
-                        "text-foreground": active(),
-                        "text-warning": !active() && has(),
-                        "text-muted-foreground hover:text-foreground": !active() && !has(),
-                      }}
-                      onClick={() => toggleCrossProjectView("awaiting")}
-                      aria-pressed={active()}
-                      aria-label="Show awaiting across projects"
-                      data-testid="awaiting-view-toggle"
-                    >
-                      <ActivityIcon class="size-2.5" />
-                    </button>
-                  </div>
-                  <PopoverPortal>
-                    <PopoverContent
-                      class="w-80 p-1"
-                      data-testid="attention-rail-popover"
-                      // The rail auto-opens when an agent needs attention; it
-                      // must never steal keyboard focus from whatever pane the
-                      // user is typing in (a stray Enter on the first row would
-                      // jump them to another project). Same on close: don't
-                      // yank focus back to the trigger. Mouse clicks still work.
-                      onOpenAutoFocus={(e) => e.preventDefault()}
-                      onCloseAutoFocus={(e) => e.preventDefault()}
-                    >
-                      <AttentionRail onClose={() => setRailOpen(false)} />
-                    </PopoverContent>
-                  </PopoverPortal>
-                </Popover>
-              );
-            })()}
-
-            {/* Synchronize input (broadcast) — mirror keystrokes from the
-                focused pane to the synced set. The toggle exposes the scope
-                picker on its caret so the user can target all-visible /
-                active-project / manual sets. The visible synced-set count
-                doubles as the obviousness affordance the contract calls for. */}
-            {(() => {
-              const on = () => broadcastActive();
-              const count = () => (on() ? broadcastMemberIds().length : 0);
-              const scopeLabel = (s: BroadcastScope): string =>
-                s === "all-visible"
-                  ? "All visible"
-                  : s === "active-project"
-                    ? "Active project"
-                    : "Manual";
-              return (
-                <Popover>
-                  <div
-                    class="inline-flex items-center gap-0.5 rounded-md transition-colors"
-                    classList={{ "bg-primary/15": on() }}
-                    data-broadcast-active={on() ? "true" : undefined}
-                  >
-                    <Tooltip>
-                      <TooltipTrigger
-                        as="button"
-                        type="button"
-                        class="inline-flex items-center gap-1 rounded-l-md px-1.5 py-0.5 font-mono text-[10px] transition-colors"
-                        classList={{
-                          "text-primary": on(),
-                          "text-muted-foreground hover:text-foreground": !on(),
-                        }}
-                        onClick={() => toggleBroadcast()}
-                        aria-pressed={on()}
-                        aria-label="Toggle synchronize input"
-                        data-testid="broadcast-toggle"
-                      >
-                        {/* Concentric-ring "broadcast" glyph. */}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          class="size-3 shrink-0"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <circle cx="12" cy="12" r="2" />
-                          <path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14" />
-                        </svg>
-                        <Show when={on()}>
-                          <span class="tabular-nums">{count()}</span>
-                        </Show>
-                      </TooltipTrigger>
-                      <TooltipPortal>
-                        <TooltipContent>
-                          {on() ? `Synchronizing input → ${count()} panes` : "Synchronize input"}
-                          <Show when={keymap.accelerator("toggle-broadcast")}>
-                            <span class="ml-1 opacity-70">
-                              ({prettifyAccel(keymap.accelerator("toggle-broadcast"))})
-                            </span>
-                          </Show>
-                        </TooltipContent>
-                      </TooltipPortal>
-                    </Tooltip>
-                    <PopoverTrigger
-                      as="button"
-                      type="button"
-                      class="rounded-r-md px-0.5 py-0.5 text-[10px] transition-colors"
-                      classList={{
-                        "text-primary": on(),
-                        "text-muted-foreground hover:text-foreground": !on(),
-                      }}
-                      aria-label="Broadcast scope"
-                      data-testid="broadcast-scope"
-                    >
-                      <ChevronDownIcon class="size-2.5" />
-                    </PopoverTrigger>
-                  </div>
-                  <PopoverPortal>
-                    <PopoverContent class="w-48 p-1 text-xs">
-                      <div class="mb-1 px-2 py-1 text-[10px] uppercase tracking-wider text-muted-foreground">
-                        Synchronize scope
-                      </div>
-                      <For each={BROADCAST_SCOPES}>
-                        {(s) => (
-                          <button
-                            type="button"
-                            class="flex w-full items-center justify-between rounded px-2 py-1 text-left hover:bg-hover"
-                            onClick={() => setBroadcastScope(s)}
-                          >
-                            <span>{scopeLabel(s)}</span>
-                            <Show when={broadcastScope() === s}>
-                              <CheckIcon class="size-3 text-primary" />
-                            </Show>
-                          </button>
-                        )}
-                      </For>
-                    </PopoverContent>
-                  </PopoverPortal>
-                </Popover>
-              );
-            })()}
-
-            {/* Completed — toggles the cross-project completed view; hover-card
-                hosts the orphan-sweep tooling. */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "completed";
-              return (
-                <HoverCard>
-                  <HoverCardTrigger
-                    as="button"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition-colors"
-                    classList={{
-                      "bg-selected text-foreground": active(),
-                      "text-muted-foreground hover:text-foreground": !active(),
-                    }}
-                    onClick={() => toggleCrossProjectView("completed")}
-                    aria-pressed={active()}
-                    aria-label="Show completed across projects"
-                    data-testid="done-count"
-                  >
-                    <CheckIcon class="size-3" />
-                    {idleCount()}
-                  </HoverCardTrigger>
-                  <HoverCardPortal>
-                    <HoverCardContent class="w-72 p-2 text-xs">
-                      <div class="text-foreground/90">
-                        {idleCount()} completed harness{idleCount() === 1 ? "" : "es"}
-                      </div>
-                      {/* Orphaned sessions: live tmux sessions raum tracks but
-                          which aren't placed in any pane — the "harnesses I
-                          can't see". Each row closes via `terminal_kill`. */}
-                      <Show when={orphanedSessions().length > 0}>
-                        <div class="mt-2 border-t border-border pt-2">
-                          <div class="mb-1 flex items-center justify-between gap-2">
-                            <span class="text-foreground/90">
-                              {orphanedSessions().length} orphaned session
-                              {orphanedSessions().length === 1 ? "" : "s"}
-                            </span>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              class="h-6 px-2 text-[11px]"
-                              onClick={() => void closeAllOrphans()}
-                            >
-                              Close all
-                            </Button>
-                          </div>
-                          <p class="mb-1.5 text-[10px] leading-snug text-muted-foreground">
-                            Live tmux sessions with no pane in your layout. Closing kills the tmux
-                            session and removes it.
-                          </p>
-                          <ul class="max-h-48 space-y-0.5 overflow-y-auto">
-                            <For each={orphanedSessions()}>
-                              {(t) => {
-                                const Icon =
-                                  HARNESS_ICONS[t.kind as HarnessIconKind] ??
-                                  HARNESS_ICONS["shell" as HarnessIconKind];
-                                return (
-                                  <li class="flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-selected/50">
-                                    <Icon class="size-3 shrink-0" />
-                                    <span class="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground">
-                                      {t.project_slug ?? "—"} · {t.session_id}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      class="shrink-0 rounded px-1 text-[10px] text-muted-foreground transition-colors hover:text-destructive"
-                                      onClick={() => void closeOrphan(t.session_id)}
-                                      aria-label={`Close ${t.session_id}`}
-                                    >
-                                      Close
-                                    </button>
-                                  </li>
-                                );
-                              }}
-                            </For>
-                          </ul>
-                        </div>
-                      </Show>
-                      <Show when={idleCount() === 0 && orphanedSessions().length === 0}>
-                        <p class="mt-1 text-[10px] leading-snug text-muted-foreground">
-                          No completed or orphaned sessions.
-                        </p>
-                      </Show>
-                    </HoverCardContent>
-                  </HoverCardPortal>
-                </HoverCard>
-              );
-            })()}
-          </div>
+            }}
+          </For>
         </div>
       </header>
 
@@ -1757,61 +1293,16 @@ export const TopRow: Component = () => {
         open={appSettingsOpen()}
         initialSection={settingsInitialSection()}
         onClose={() => setAppSettingsOpen(false)}
+        onOpenShortcuts={() => {
+          setAppSettingsOpen(false);
+          setKeymapSettingsOpen(true);
+        }}
       />
 
       <KeymapSettingsModal
         open={keymapSettingsOpen()}
         onClose={() => setKeymapSettingsOpen(false)}
       />
-
-      <Dialog
-        open={orphanSweepResult() !== null}
-        onOpenChange={(isOpen) => {
-          if (!isOpen) setOrphanSweepResult(null);
-        }}
-      >
-        <DialogPortal>
-          <DialogContent showCloseButton={false} class="sm:max-w-[420px]">
-            <Show when={orphanSweepResult()}>
-              {(res) => (
-                <>
-                  <DialogHeader>
-                    <DialogTitle>
-                      <Show when={!res().error} fallback={<>Orphan sweep failed</>}>
-                        Orphan sweep complete
-                      </Show>
-                    </DialogTitle>
-                    <DialogDescription>
-                      <Show
-                        when={!res().error}
-                        fallback={<span class="text-destructive">{res().error}</span>}
-                      >
-                        <Show
-                          when={res().count > 0}
-                          fallback={<>No orphan tmux sessions to kill.</>}
-                        >
-                          Killed {res().count} orphan tmux session
-                          {res().count === 1 ? "" : "s"}.
-                        </Show>
-                      </Show>
-                    </DialogDescription>
-                  </DialogHeader>
-                  <DialogFooter>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setOrphanSweepResult(null)}
-                    >
-                      OK
-                    </Button>
-                  </DialogFooter>
-                </>
-              )}
-            </Show>
-          </DialogContent>
-        </DialogPortal>
-      </Dialog>
     </>
   );
 };

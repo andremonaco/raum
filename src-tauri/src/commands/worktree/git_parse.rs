@@ -254,13 +254,15 @@ pub(super) fn parse_log_z(bytes: &[u8]) -> Vec<RawCommit> {
         tokens.pop();
     }
     tokens
-        .chunks_exact(5)
-        .map(|c| RawCommit {
-            hash: c[0].clone(),
-            short_hash: c[1].clone(),
-            author: c[2].clone(),
-            timestamp: c[3].parse().unwrap_or(0),
-            subject: c[4].clone(),
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .map(|[hash, short_hash, author, timestamp, subject]| RawCommit {
+            hash: hash.clone(),
+            short_hash: short_hash.clone(),
+            author: author.clone(),
+            timestamp: timestamp.parse().unwrap_or(0),
+            subject: subject.clone(),
         })
         .collect()
 }

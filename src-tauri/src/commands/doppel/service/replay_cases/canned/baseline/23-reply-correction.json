@@ -1,0 +1,35 @@
+{
+  "reply": "Understood: the Sunday failures are expected while the warehouse is offline.",
+  "ops": [
+    {
+      "op": "rule",
+      "id": null,
+      "title": null,
+      "why": null,
+      "kind": null,
+      "evidence": null,
+      "prompt": null,
+      "worktree": null,
+      "session": null,
+      "note": "The nightly sync is expected to fail on Sundays (the warehouse is offline); do not raise it.",
+      "mode": null,
+      "watch": null,
+      "sources": null
+    },
+    {
+      "op": "retire",
+      "id": "c7b1a2",
+      "title": null,
+      "why": null,
+      "kind": null,
+      "evidence": null,
+      "prompt": null,
+      "worktree": null,
+      "session": null,
+      "note": "Failing on Sundays is intended.",
+      "mode": null,
+      "watch": null,
+      "sources": null
+    }
+  ]
+}

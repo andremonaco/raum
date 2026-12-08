@@ -6,7 +6,7 @@
  * fire several signals for one return, and sidebar remounts churn refcounts
  * that net out to the same set.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
 
@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import {
+  pruneWorktreeStatus,
   releaseWorktreeStatusStream,
   resyncStatusSubscriptions,
   retainWorktreeStatusStream,
@@ -29,20 +30,31 @@ const settle = async () => {
   for (let i = 0; i < 4; i += 1) await Promise.resolve();
 };
 
+/** A release is pushed after a grace period (see `RELEASE_GRACE_MS`). */
+const settleRelease = async () => {
+  await vi.advanceTimersByTimeAsync(5_000);
+  await settle();
+};
+
 const subscribeCalls = () =>
   invokeMock.mock.calls.filter(([cmd]) => cmd === "worktree_status_subscribe");
 
 describe("worktree status subscriptions", () => {
   beforeEach(async () => {
+    vi.useFakeTimers();
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(undefined);
     // Leave the module's refcounts and last-pushed key in a known state.
     retainWorktreeStatusStream("/reset");
     await settle();
     releaseWorktreeStatusStream("/reset");
-    await settle();
+    await settleRelease();
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("pushes the full set once for a burst of retains", async () => {
@@ -53,7 +65,7 @@ describe("worktree status subscriptions", () => {
 
     releaseWorktreeStatusStream("/a");
     releaseWorktreeStatusStream("/b");
-    await settle();
+    await settleRelease();
   });
 
   it("skips a refcount churn that lands on the same set", async () => {
@@ -69,8 +81,43 @@ describe("worktree status subscriptions", () => {
 
     releaseWorktreeStatusStream("/a");
     await settle();
+    // Held for the grace period, then pushed.
+    expect(subscribeCalls()).toHaveLength(1);
+    await settleRelease();
     expect(subscribeCalls()).toHaveLength(2);
     expect(subscribeCalls()[1]).toEqual(["worktree_status_subscribe", { paths: [] }]);
+  });
+
+  it("keeps a row that unmounts and remounts subscribed throughout", async () => {
+    retainWorktreeStatusStream("/a");
+    retainWorktreeStatusStream("/b");
+    await settle();
+    expect(subscribeCalls()).toHaveLength(1);
+
+    // The worktree list is re-fetched: every row unmounts, then remounts.
+    releaseWorktreeStatusStream("/a");
+    releaseWorktreeStatusStream("/b");
+    await settle();
+    await vi.advanceTimersByTimeAsync(100);
+    retainWorktreeStatusStream("/a");
+    retainWorktreeStatusStream("/b");
+    await settleRelease();
+    expect(subscribeCalls()).toHaveLength(1);
+
+    releaseWorktreeStatusStream("/a");
+    releaseWorktreeStatusStream("/b");
+    await settleRelease();
+  });
+
+  it("drops a pruned worktree at once", async () => {
+    retainWorktreeStatusStream("/a");
+    await settle();
+    pruneWorktreeStatus("/a");
+    await settle();
+    expect(subscribeCalls()).toEqual([
+      ["worktree_status_subscribe", { paths: ["/a"] }],
+      ["worktree_status_subscribe", { paths: [] }],
+    ]);
   });
 
   it("collapses repeated focus resyncs into one in-flight request", async () => {
@@ -101,7 +148,7 @@ describe("worktree status subscriptions", () => {
     expect(subscribeCalls()).toHaveLength(3);
 
     releaseWorktreeStatusStream("/a");
-    await settle();
+    await settleRelease();
   });
 
   it("re-pushes an unchanged set on resync so a dead watch task revives", async () => {
@@ -117,6 +164,6 @@ describe("worktree status subscriptions", () => {
     ]);
 
     releaseWorktreeStatusStream("/a");
-    await settle();
+    await settleRelease();
   });
 });

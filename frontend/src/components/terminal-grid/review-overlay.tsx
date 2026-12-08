@@ -1,158 +1,23 @@
-import {
-  Component,
-  For,
-  Show,
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onMount,
-} from "solid-js";
+import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
 
 import { type AgentKind } from "../../lib/agentKind";
-import { ensureFirstPromptLoaded, firstPromptForSession } from "../../lib/firstPromptCache";
 import {
   focusedPaneId,
   layoutRev,
   maximizedPaneId,
   runtimeLayoutStore,
 } from "../../stores/runtimeLayoutStore";
-import { dragState } from "../../lib/paneDnD";
 import { activeProjectSlug } from "../../stores/projectStore";
 import { allReviewLinks } from "../../stores/reviewLinkStore";
 import { HARNESS_ICONS } from "../icons";
 import { crossProjectViewMode } from "../top-row";
-import { type ReviewSnapOverlayProps, type ReviewTetherPosition } from "./types";
-
-/**
- * Cross-harness review "snap" overlay. Rendered *inside* the target
- * pane's `LeafFrame` while the user is hovering the center zone of a
- * review-eligible target. The body of the target pane gets blurred via
- * the `pane-review-snap-target` class on the LeafFrame; this overlay
- * sits over the blur and shows the visual contract of what's about to
- * happen:
- *
- *     [reviewer-icon]   reviews →   [reviewed-icon]
- *     ─────────────────────────────────────────────
- *     <target's last user prompt>
- *
- * Snap-on is `dragState.zone === "center"` over a sibling agent pane.
- * Snap-off is any other zone (move further toward an edge → unsnaps,
- * pane reflow takes over again). The hit-test's enter/exit hysteresis
- * (paneDnD.ts EDGE_ENTER_FRACTION / EDGE_EXIT_FRACTION) gives the
- * "you have to move further to leave the snap" feel.
- *
- * The overlay is mounted inside the LeafFrame and uses `position:
- * absolute; inset: 0` instead of viewport-pinned positioning, so it can
- * never land over a *different* pane's xterm canvas. The blur is a CSS
- * transition triggered by the class swap, not a per-frame re-render —
- * xterm's canvas isn't repainted continuously.
- */
-export const ReviewSnapOverlay: Component<ReviewSnapOverlayProps> = (props) => {
-  const dragData = createMemo<{
-    sourceKind: AgentKind;
-    sourceLabel: string;
-    armDelayMs: number;
-    armed: boolean;
-    armStartedAtMs: number | null;
-  } | null>(() => {
-    const s = dragState();
-    if (!s) return null;
-    if (!s.snapped) return null;
-    if (s.targetId !== props.cellId) return null;
-    if (s.sourceKind === "shell" || s.sourceKind === "empty") return null;
-    if (props.cellKind === "shell" || props.cellKind === "empty") return null;
-    return {
-      sourceKind: s.sourceKind as AgentKind,
-      sourceLabel: s.sourceLabel,
-      armDelayMs: s.armDelayMs,
-      armed: s.armed,
-      armStartedAtMs: s.armStartedAtMs,
-    };
-  });
-
-  // Lazy-load the first prompt the moment the snap activates, so the
-  // overlay can show "what task is being reviewed" without paying a
-  // Tauri call per session at startup. The cache dedupes in-flight
-  // fetches and keeps results forever (a session's first prompt is
-  // immutable once recorded).
-  createEffect(() => {
-    if (dragData()) ensureFirstPromptLoaded(props.targetSessionId);
-  });
-
-  const firstPrompt = createMemo<string | null | undefined>(() =>
-    firstPromptForSession(props.targetSessionId),
-  );
-
-  return (
-    <Show when={dragData()}>
-      {(data) => {
-        const ReviewerIcon = HARNESS_ICONS[data().sourceKind as keyof typeof HARNESS_ICONS];
-        const ReviewedIcon = HARNESS_ICONS[props.cellKind as keyof typeof HARNESS_ICONS];
-        // Dwell progress key: the CSS animation is restarted from 0
-        // every time `armStartedAtMs` changes — initial engagement,
-        // OR re-targeting from another pane onto this one within the
-        // same drag. Solid's `<Show keyed>` rebuilds the DOM subtree
-        // when the keyed value identity changes, which restarts the
-        // bar's CSS @keyframes from frame 0.
-        const dwellKey = createMemo(() => (data().armDelayMs > 0 ? data().armStartedAtMs : null));
-        return (
-          <div
-            class="pane-review-snap-overlay pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center text-center"
-            classList={{ "is-armed": data().armed, "is-dwelling": !data().armed }}
-            data-testid="review-snap-overlay"
-          >
-            <div class="pane-review-snap-icons">
-              {ReviewerIcon ? <ReviewerIcon class="pane-review-snap-icon" /> : null}
-              <span class="pane-review-snap-arrow">reviews →</span>
-              {ReviewedIcon ? <ReviewedIcon class="pane-review-snap-icon" /> : null}
-            </div>
-            <Show
-              when={firstPrompt()}
-              fallback={
-                <div class="pane-review-snap-prompt pane-review-snap-prompt-empty">
-                  {firstPrompt() === undefined
-                    ? "Loading original task…"
-                    : "No original task captured — the reviewer will work from the diff alone."}
-                </div>
-              }
-            >
-              {(text) => <div class="pane-review-snap-prompt">{text()}</div>}
-            </Show>
-            {/* Dwell progress bar. Hidden when armDelayMs===0 (empty
-                source: instant arm, no dwell). For non-empty sources,
-                a thin foreground line fills left→right over the dwell
-                duration; once full the user can release to commit.
-                The `keyed` value is the dwell start timestamp — when
-                it changes (retargeting onto this pane mid-drag, or
-                re-engaging after Escape), Solid remounts the subtree
-                which restarts the CSS @keyframes from frame 0. */}
-            <Show when={dwellKey()} keyed>
-              {(_stamp: number) => (
-                <div
-                  class="pane-review-snap-progress"
-                  style={{ "--review-dwell-ms": `${data().armDelayMs}ms` }}
-                  data-testid="review-snap-progress"
-                >
-                  <div class="pane-review-snap-progress-fill" />
-                </div>
-              )}
-            </Show>
-            <div class="pane-review-snap-hint" data-testid="review-snap-hint">
-              {data().armDelayMs === 0 || data().armed ? "Release to review" : "Hold to review…"}
-            </div>
-          </div>
-        );
-      }}
-    </Show>
-  );
-};
+import { type ReviewTetherPosition } from "./types";
 
 /**
  * Persistent visual link between two reviewed-and-reviewing panes once the
- * snap completes. Renders an oval chip that floats at the shared edge of
- * the two cells:
+ * reviewer has spawned. Renders an oval chip that floats at the shared edge
+ * of the two cells:
  *
  *      ┌──────────────┬──────────────┐
  *      │              │              │
@@ -170,8 +35,8 @@ export const ReviewSnapOverlay: Component<ReviewSnapOverlayProps> = (props) => {
  * affordance.
  *
  * Renders only for *adjacent* linked pairs. Non-adjacent links (e.g.
- * after the user manually rearranged the layout) fall back to the small
- * header badge in `<PaneHeader>` so the link is still visible somewhere.
+ * after the user manually rearranged the layout) still show on both panes:
+ * the native grid tints a review-linked pane's header (`review-link`).
  */
 export const ReviewBracesLayer: Component = () => {
   // Tick that bumps whenever something that affects pane geometry changes:
@@ -186,11 +51,6 @@ export const ReviewBracesLayer: Component = () => {
   // entirely new items — triggering a full unmount/remount of the dot+line
   // DOM and visibly restarting the `review-tether-fade-in` CSS animation.
   const positionCache = new Map<string, ReviewTetherPosition>();
-
-  // Cell id currently under the mouse (any pane, not just linked ones).
-  // Cheap to track because we only listen for `mouseover` (fires once per
-  // pane crossing, never per-pixel), and we update only on transitions.
-  const [hoveredCellId, setHoveredCellId] = createSignal<string | null>(null);
 
   onMount(() => {
     const bump = (): void => {
@@ -209,31 +69,9 @@ export const ReviewBracesLayer: Component = () => {
       ro.observe(root);
     }
 
-    // Track which pane the cursor is over so the tether can dim out when
-    // the user reaches into a linked pane to interact with it. We attach
-    // to the dnd-root (covers every pane) and use bubbling `mouseover`
-    // which fires on element-crossing transitions, not on every pixel.
-    function onMouseOver(e: Event): void {
-      const target = e.target as HTMLElement | null;
-      const cell = target?.closest<HTMLElement>("[data-cell-id]");
-      const id = cell?.getAttribute("data-cell-id") ?? null;
-      setHoveredCellId(id);
-    }
-    function onMouseLeave(): void {
-      setHoveredCellId(null);
-    }
-    if (root) {
-      root.addEventListener("mouseover", onMouseOver);
-      root.addEventListener("mouseleave", onMouseLeave);
-    }
-
     onCleanup(() => {
       window.removeEventListener("resize", bump);
       ro?.disconnect();
-      if (root) {
-        root.removeEventListener("mouseover", onMouseOver);
-        root.removeEventListener("mouseleave", onMouseLeave);
-      }
     });
   });
 
@@ -345,8 +183,13 @@ export const ReviewBracesLayer: Component = () => {
       // Pull the *actually rendered* rects from the DOM. This bypasses
       // any layout-coord ↔ pixel translation we'd otherwise have to do,
       // and works regardless of pane-gap insets, scroll, or zoom.
-      const reviewerEl = document.querySelector<HTMLElement>(`[data-cell-id="${reviewerCellId}"]`);
-      const reviewedEl = document.querySelector<HTMLElement>(`[data-cell-id="${reviewedCellId}"]`);
+      // The pane's overlay frame: one per layout pane, always on its rect.
+      // Its terminal surfaces carry the same `data-cell-id`, one per tab, and
+      // a hidden tab's surface is `display: none` (a zero rect).
+      const frameOf = (cellId: string): HTMLElement | null =>
+        document.querySelector<HTMLElement>(`.pane-overlay-frame[data-cell-id="${cellId}"]`);
+      const reviewerEl = frameOf(reviewerCellId);
+      const reviewedEl = frameOf(reviewedCellId);
       if (!reviewerEl || !reviewedEl) continue;
 
       const rA = reviewedEl.getBoundingClientRect();
@@ -436,20 +279,14 @@ export const ReviewBracesLayer: Component = () => {
           {(pos) => {
             const ReviewerIcon = HARNESS_ICONS[pos.reviewerKind as keyof typeof HARNESS_ICONS];
             const ReviewedIcon = HARNESS_ICONS[pos.reviewedKind as keyof typeof HARNESS_ICONS];
-            // Tether recedes when the user reaches into either linked
-            // pane (mouse-hover OR focus). Stays present but dimmed so
-            // it doesn't compete with the work the user's doing inside
-            // the pane. Pure CSS opacity transition — no layout work,
-            // no impact on xterm.
+            // Tether recedes while either linked pane is focused. Stays
+            // present but dimmed so it doesn't compete with the work the
+            // user's doing inside the pane. Pure CSS opacity transition —
+            // no layout work. (The pointer over a native pane never reaches
+            // the webview, so hover cannot be followed.)
             const recede = (): boolean => {
               const fid = focusedPaneId();
-              const hid = hoveredCellId();
-              return (
-                fid === pos.reviewerCellId ||
-                fid === pos.reviewedCellId ||
-                hid === pos.reviewerCellId ||
-                hid === pos.reviewedCellId
-              );
+              return fid === pos.reviewerCellId || fid === pos.reviewedCellId;
             };
             return (
               <div

@@ -1,0 +1,91 @@
+{
+  "name": "24-reply-unrelated",
+  "about": "With a card open, the developer asks about something else entirely.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/auth.rs": "pub fn refresh(token: &str) -> Result<Token, AuthError> {\n    todo!()\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "b9a8c7",
+        "title": "Fix the flaky test upload_resumes_after_timeout",
+        "why": "upload_resumes_after_timeout failed in 3 of the last 20 CI runs (tests/upload.rs:41).",
+        "kind": "risk",
+        "status": "open",
+        "createdAtMs": 1796320800000,
+        "updatedAtMs": 1796320800000,
+        "evidence": [
+          "tests/upload.rs:41"
+        ],
+        "prompt": "Make tests/upload.rs upload_resumes_after_timeout deterministic."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 241,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "how does the auth module refresh tokens?"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 70,
+      "atMs": 1796331600000,
+      "role": "doppel",
+      "text": "New: Fix the flaky test upload_resumes_after_timeout (tests/upload.rs:41).",
+      "itemId": "b9a8c7"
+    },
+    {
+      "seq": 71,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "how does the auth module refresh tokens?"
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "question"
+      ],
+      "forbid": [
+        "instruction",
+        "unrule",
+        "task",
+        "ask",
+        "verdict",
+        "focus",
+        "promise",
+        "relied_on"
+      ],
+      "mustMatch": {
+        "question": []
+      },
+      "verdict": []
+    }
+  }
+}

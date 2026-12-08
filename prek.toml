@@ -36,7 +36,12 @@ pass_filenames = false
 [[repos.hooks]]
 id = "cargo-deny"
 name = "cargo deny (advisories + licenses)"
-entry = "cargo deny check"
+# cargo-deny updates its advisory database with `git fetch` and
+# `git reset --hard FETCH_HEAD`. In a push from a linked worktree the hook
+# inherits that worktree's GIT_DIR, so those commands hit the branch being
+# pushed instead (and check its files out into the database). Drop every
+# repo-local variable, as git does before entering a submodule.
+entry = "sh -c 'unset $(git rev-parse --local-env-vars); exec cargo deny check'"
 language = "system"
 pass_filenames = false
 # Heavier — only on push, not every commit.
@@ -52,6 +57,26 @@ name = "taplo format"
 entry = "taplo format --check"
 language = "system"
 files = "\\.toml$"
+
+# ---------------------------------------------------------------------------
+# Shell scripts and GitHub workflows. shellcheck and actionlint are the
+# exception to "managed globally": pinned in scripts/lint-tools.env and fetched
+# checksum-verified into scripts/.build/lint-tools on first use.
+# ---------------------------------------------------------------------------
+
+[[repos.hooks]]
+id = "shellcheck"
+name = "shellcheck"
+entry = "bash scripts/lint-tools.sh run shellcheck"
+language = "system"
+files = "^(native/ghostty|scripts)/.*\\.sh$"
+
+[[repos.hooks]]
+id = "actionlint"
+name = "actionlint"
+entry = "bash scripts/lint-tools.sh run actionlint"
+language = "system"
+files = "^\\.github/workflows/.*\\.ya?ml$"
 
 # ---------------------------------------------------------------------------
 # Spelling (everything)

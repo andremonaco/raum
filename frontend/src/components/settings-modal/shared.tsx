@@ -1,15 +1,38 @@
-import type { JSXElement } from "solid-js";
-import { Component } from "solid-js";
+import {
+  type Component,
+  type JSXElement,
+  type ParentComponent,
+  Show,
+  createMemo,
+  createUniqueId,
+} from "solid-js";
 
 import { cx } from "~/lib/cva";
-import {
-  notificationDevMode,
-  openNotificationSystemSettings,
-  permissionState,
-  refreshNotificationAuthorization,
-} from "../../lib/notificationCenter";
+import { notificationDevMode, permissionState } from "../../lib/notificationCenter";
+import "./settings.css";
 
-import { linuxNotificationServiceUnavailable } from "./utils";
+export const SettingsPanel: ParentComponent<{ title?: JSXElement; class?: string }> = (props) => (
+  <section class={cx("settings-panel", props.class)}>
+    <Show when={props.title}>
+      <h3 class="settings-panel-heading">{props.title}</h3>
+    </Show>
+    {props.children}
+  </section>
+);
+
+export const SettingsCloseIcon: Component = () => (
+  <svg
+    class="size-4"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    aria-hidden="true"
+  >
+    <path d="M6 6l12 12M18 6 6 18" />
+  </svg>
+);
 
 // ---------------------------------------------------------------------------
 // Permission status badge
@@ -18,46 +41,15 @@ import { linuxNotificationServiceUnavailable } from "./utils";
 export const PermissionBadge: Component = () => {
   const label = () => {
     if (notificationDevMode()) return "Dev build";
-    if (linuxNotificationServiceUnavailable()) return "Unavailable";
     const s = permissionState();
     return s === "granted" ? "Granted" : s === "denied" ? "Denied" : "Not set";
   };
-  const color = () => {
-    if (notificationDevMode()) {
-      return "bg-muted text-muted-foreground hover:bg-muted/70";
-    }
-    if (linuxNotificationServiceUnavailable()) {
-      return "bg-warning/15 text-warning hover:bg-warning/25";
-    }
-    const s = permissionState();
-    return s === "granted"
-      ? "bg-success/15 text-success hover:bg-success/25"
-      : s === "denied"
-        ? "bg-destructive/15 text-destructive hover:bg-destructive/25"
-        : "bg-muted text-muted-foreground hover:bg-muted/70";
+  const tone = () => {
+    if (notificationDevMode()) return "muted";
+    const state = permissionState();
+    return state === "granted" ? "ok" : state === "denied" ? "error" : "muted";
   };
-
-  const onClick = async () => {
-    await openNotificationSystemSettings();
-    // Best-effort re-probe a moment after the user returns. The OS pane
-    // opens asynchronously and the user may toggle in either direction;
-    // a delayed refresh covers both cases without polling.
-    window.setTimeout(() => void refreshNotificationAuthorization(), 1500);
-  };
-
-  return (
-    <button
-      type="button"
-      class={cx(
-        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        color(),
-      )}
-      onClick={onClick}
-      title="Open System Settings → Notifications"
-    >
-      {label()}
-    </button>
-  );
+  return <StatusPill tone={tone()}>{label()}</StatusPill>;
 };
 
 // ---------------------------------------------------------------------------
@@ -71,35 +63,27 @@ export const ToggleRow: Component<{
   onChange: (v: boolean) => void;
   disabled?: boolean;
 }> = (props) => {
+  const descriptionId = createUniqueId();
+  const checked = createMemo(() => props.checked);
   return (
-    <label class="flex cursor-pointer items-center justify-between gap-3 rounded border border-border bg-card/30 px-3 py-2">
-      <div class="min-w-0 flex-1">
-        <p class="text-xs text-foreground">{props.label}</p>
-        <p class="text-[10px] text-muted-foreground">{props.description}</p>
-      </div>
-      {/* Custom toggle switch */}
-      <button
-        type="button"
-        role="switch"
-        aria-checked={props.checked}
-        disabled={props.disabled}
-        class={cx(
-          "relative h-4 w-7 shrink-0 rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
-          props.checked ? "bg-primary" : "bg-input",
-        )}
-        onClick={(e) => {
-          e.stopPropagation();
-          props.onChange(!props.checked);
-        }}
-      >
-        <span
-          class={cx(
-            "block size-3 rounded-full bg-background shadow-sm transition-transform",
-            props.checked ? "translate-x-3" : "translate-x-0",
-          )}
-        />
-      </button>
-    </label>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked()}
+      aria-label={props.label}
+      aria-describedby={descriptionId}
+      disabled={props.disabled}
+      class="settings-row settings-toggle w-full text-left enabled:hover:bg-hover disabled:opacity-50"
+      onClick={() => props.onChange(!checked())}
+    >
+      <span class="min-w-0">
+        <span class="settings-row-title block font-medium">{props.label}</span>
+        <span id={descriptionId} class="settings-description mt-0.5 block">
+          {props.description}
+        </span>
+      </span>
+      <span class="settings-switch" aria-hidden="true" />
+    </button>
   );
 };
 
@@ -126,7 +110,7 @@ export const StatusPill: Component<{
   return (
     <span
       class={cx(
-        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium",
         color(),
       )}
     >

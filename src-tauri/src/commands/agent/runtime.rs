@@ -13,8 +13,11 @@ use raum_core::agent_state::{
 };
 use raum_core::harness::setup::{SetupContext, which_cached};
 use raum_core::harness::traits::SessionSpec;
-use raum_core::harness::{Reliability, decode_payload};
+use raum_core::harness::{
+    NotificationKind, Reliability, classify_notification_event, decode_payload,
+};
 use raum_core::paths;
+use raum_core::provenance::{Deliveries, prompt_digest};
 use raum_hooks::HookEvent;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -26,7 +29,6 @@ use super::persistence::{
     persist_last_prompt, persist_last_state, seed_session_activity_for_persisted_state,
 };
 use super::registry::AgentEventBus;
-use super::spawn::emit_missing_binary_notification;
 use crate::commands::harness_runtime::{SessionRuntime, harness_wire_name, spawn_channel_task};
 use crate::state::AppHandleState;
 
@@ -54,6 +56,158 @@ pub(super) struct PermissionNotificationEvent {
     pub payload: serde_json::Value,
 }
 
+/// The working directory a hook payload reports for the session's own
+/// (main) agent. Claude Code and Codex put `cwd` at the top level of every
+/// hook payload. Hooks fired from inside a subagent carry an `agent_id` and
+/// share the pane's `$RAUM_SESSION`; a subagent isolated in its own worktree
+/// must not drag the pane along, so those are skipped.
+fn hook_session_cwd(payload: &serde_json::Value) -> Option<String> {
+    if payload.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    payload
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+}
+
+/// What to do with a legacy Codex `notify` turn end.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotifyRoute {
+    /// The pane's own thread: apply it, and bind the pane to `(pane, id)`.
+    Bind(String, String),
+    /// The pane's own turn end, as far as the screen can tell, from a
+    /// thread raum cannot verify: apply it without binding an id.
+    Apply,
+    /// Another thread's (or the pane is gone): drop it.
+    Drop,
+}
+
+/// Identify the pane's own thread before applying a legacy completion.
+/// Auxiliary threads can send the same notification with the same raum
+/// session id. When no hook has bound the pane, verify the rollout source;
+/// when raum cannot see the rollout at all (Codex writes it under a
+/// `CODEX_HOME` set only in the pane's shell), let the pane's screen decide.
+async fn codex_notify_route(ev: &HookEvent, state: &AppHandleState) -> NotifyRoute {
+    let Some(pane) = ev.session_id.as_deref() else {
+        return NotifyRoute::Drop;
+    };
+    let bound = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|store| store.read_sessions().ok())
+        .and_then(|st| st.sessions.into_iter().find(|row| row.session_id == pane))
+        .and_then(|row| row.harness_session_id);
+    let Some(id) = codex_notify_thread_id(&ev.payload, bound.as_deref()) else {
+        return NotifyRoute::Drop;
+    };
+    if bound.is_some() {
+        return NotifyRoute::Bind(pane.to_string(), id);
+    }
+    // Skip the rollout search for completions inherited by a closed pane.
+    let routed = state
+        .agents
+        .lock()
+        .ok()
+        .and_then(|r| r.route_target(AgentKind::Codex, Some(pane)).map(|_| ()));
+    let Some(home) = routed.and_then(|()| dirs::home_dir()) else {
+        return NotifyRoute::Drop;
+    };
+    let lookup_id = id.clone();
+    let interactive = tokio::task::spawn_blocking(move || {
+        raum_core::review::transcript::is_interactive_codex_session(&home, &lookup_id)
+    })
+    .await
+    .ok()
+    .flatten();
+    match interactive {
+        // The drain checks the route after the lookup, which can outlast
+        // the pane.
+        Some(true) => NotifyRoute::Bind(pane.to_string(), id),
+        Some(false) => NotifyRoute::Drop,
+        None => {
+            let tmux = state.tmux.clone();
+            let pane = pane.to_string();
+            let applies = tokio::task::spawn_blocking(move || pane_turn_is_over(&tmux, &pane))
+                .await
+                .unwrap_or(false);
+            if applies {
+                NotifyRoute::Apply
+            } else {
+                NotifyRoute::Drop
+            }
+        }
+    }
+}
+
+/// Whether a Codex pane visibly shows no running turn and no dialog. Read a
+/// few times over a short window: the notice can arrive a moment before the
+/// TUI has taken its timer down.
+fn pane_turn_is_over(tmux: &raum_tmux::TmuxManager, pane: &str) -> bool {
+    let rules = raum_core::harness::screen::ScreenRules::load(
+        AgentKind::Codex,
+        &paths::config_root().join("screen-rules"),
+    );
+    let Some(rules) = rules else { return false };
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let Ok(screens) = tmux.capture_screens(&[pane]) else {
+            return false;
+        };
+        let Some(screen) = screens.get(pane) else {
+            return false;
+        };
+        if unverified_turn_end_applies(&rules.read(&screen.title, &screen.text)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Who wrote a submitted prompt: the author of the delivery record raum
+/// wrote for it, when one matches (and is used up); otherwise what the
+/// state machine decided from the developer's Enter and the text's shape.
+pub(super) fn settle_prompt_author(
+    deliveries: &Deliveries,
+    update: &mut PromptUpdated,
+    digest: &str,
+) {
+    if let Some(author) =
+        deliveries.take(update.session_id.as_str(), digest, update.submitted_at_ms)
+    {
+        update.author = author;
+    }
+}
+
+/// A turn end raum cannot tie to the pane's thread counts only while the
+/// pane shows neither a running turn nor a dialog: Codex draws its timer
+/// for the pane's own turn, so a visible one means the notice came from a
+/// background thread.
+pub(super) fn unverified_turn_end_applies(
+    reading: &raum_core::harness::screen::ScreenReading,
+) -> bool {
+    use raum_core::harness::screen::ScreenState;
+    !matches!(
+        reading.state(),
+        Some(ScreenState::Working | ScreenState::Blocked)
+    )
+}
+
+pub(super) fn codex_notify_thread_id(
+    payload: &serde_json::Value,
+    bound: Option<&str>,
+) -> Option<String> {
+    let payload = decode_payload(payload);
+    let id = uuid::Uuid::parse_str(payload.get("thread-id")?.as_str()?)
+        .ok()?
+        .to_string();
+    bound.is_none_or(|bound| bound == id).then_some(id)
+}
+
 fn fallback_permission_key(ev: &HookEvent) -> String {
     let mut hasher = DefaultHasher::new();
     ev.harness.hash(&mut hasher);
@@ -63,16 +217,37 @@ fn fallback_permission_key(ev: &HookEvent) -> String {
     format!("legacy-{:016x}", hasher.finish())
 }
 
+/// The `notification-event` for a hook event that asks the user for
+/// something, `None` for every other event.
+///
+/// That is a permission (`PermissionRequest` from any channel, a Codex
+/// `notify` approval) or a question (Claude Code's MCP elicitation, an
+/// OpenCode `question.asked`). The payload goes along as the harness sent
+/// it, so the webview can say what is asked ("OpenCode has a question:
+/// Deploy to staging?") instead of only that something is. A question has
+/// no reply token: it is keyed `question:<session>`, and the webview drops
+/// it once the session leaves `waiting`.
 pub(super) fn build_permission_notification_event(
     ev: &HookEvent,
+    kind: AgentKind,
 ) -> Option<PermissionNotificationEvent> {
-    if ev.event != "PermissionRequest" {
-        return None;
-    }
+    let asks = classify_notification_event(kind, &ev.event, ev.source.as_deref(), &ev.payload)?;
+    let question = match asks {
+        NotificationKind::PermissionNeeded => false,
+        NotificationKind::IdlePromptNeeded => true,
+        _ => return None,
+    };
     let permission_key = ev
         .request_id
         .clone()
-        .or_else(|| ev.session_id.clone())
+        .or_else(|| {
+            let sid = ev.session_id.as_deref()?;
+            Some(if question {
+                format!("question:{sid}")
+            } else {
+                sid.to_owned()
+            })
+        })
         .unwrap_or_else(|| fallback_permission_key(ev));
     Some(PermissionNotificationEvent {
         harness: ev.harness.clone(),
@@ -109,6 +284,34 @@ pub async fn drive_event_socket<R: Runtime>(
     app: AppHandle<R>,
 ) {
     while let Some(ev) = rx.recv().await {
+        // raum's own CLI, not a harness: `raum worktree create` ran inside a
+        // pane. Handled before the harness lookup (its `harness` is "raum")
+        // and never routed to a state machine.
+        if ev.event == raum_hooks::WORKTREE_CREATED_EVENT {
+            let decoded = decode_payload(&ev.payload);
+            let path = decoded.get("path").and_then(serde_json::Value::as_str);
+            // `follow` is absent from a CLI older than the flag: it only sent
+            // the event when the pane was to follow.
+            let follow = decoded
+                .get("follow")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if let Some((session_id, path)) = ev.session_id.as_deref().zip(path).filter(|_| follow)
+            {
+                crate::commands::terminal::on_worktree_created(&app, session_id, path).await;
+            }
+            // An agent creating worktrees is the common case: this is where a
+            // project that still needs a setup script gets one written, and
+            // the new worktree gets it run.
+            if let Some(slug) = decoded.get("project").and_then(serde_json::Value::as_str) {
+                crate::commands::worktree_setup::maybe_start(
+                    &app,
+                    slug,
+                    path.map(std::path::PathBuf::from),
+                );
+            }
+            continue;
+        }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
             warn!(
                 harness = %ev.harness,
@@ -125,15 +328,25 @@ pub async fn drive_event_socket<R: Runtime>(
             payload: ev.payload.clone(),
         };
         let state: tauri::State<'_, crate::state::AppHandleState> = app.state();
+        let notify_session_id = if kind == AgentKind::Codex
+            && ev.source.as_deref() == Some("notify")
+            && classify_notification_event(kind, &ev.event, ev.source.as_deref(), &ev.payload)
+                == Some(NotificationKind::TurnEnd)
+        {
+            match codex_notify_route(&ev, &state).await {
+                NotifyRoute::Bind(pane, id) => Some((pane, id)),
+                NotifyRoute::Apply => None,
+                NotifyRoute::Drop => continue,
+            }
+        } else {
+            None
+        };
         // Synthetic socket-server GC signal: a parked PermissionRequest
         // expired unanswered (hook script timed out to "ask" or died).
         // Short-circuit BEFORE the registry block — this is load-bearing:
         // in `silence_only` mode `on_hook_event` treats *any* event name as
         // activity and would promote the machine to Working regardless of
-        // the classifier's `PermissionExpired => None`. Also before the
-        // `last_hook_at` diagnostic stamp: this event is raum's own, and
-        // recording it would make the Harness Health panel report a live
-        // hook pipeline using an event no harness ever emits. Here we (a)
+        // the classifier's `PermissionExpired => None`. Here we (a)
         // re-arm output-based recovery so the machine can leave `Waiting`
         // once the user answers in the harness's own TUI and output flows,
         // and (b) tell the frontend to drop the stale pending-permission
@@ -146,28 +359,27 @@ pub async fn drive_event_socket<R: Runtime>(
             }
             let permission_key = ev.request_id.clone().or_else(|| ev.session_id.clone());
             if let Some(permission_key) = permission_key {
-                let payload = serde_json::json!({
-                    "session_id": ev.session_id,
-                    "permission_key": permission_key,
-                });
-                if let Err(e) = app.emit("permission-expired", &payload) {
-                    warn!(error = %e, "permission-expired emit failed");
-                }
+                crate::commands::permission::emit_permission_expired(
+                    &app,
+                    ev.session_id.as_deref(),
+                    &permission_key,
+                );
             }
             continue;
         }
-        // Diagnostic surface: record "we received a hook from X at T"
-        // so the Harness Health panel can tell the user whether the
-        // pipeline is dead or merely quiet. (After the PermissionExpired
-        // short-circuit — only genuine harness traffic counts.)
-        if let Ok(mut slot) = state.last_hook_at.lock() {
-            *slot = Some(crate::state::LastHook {
-                at_unix: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-                harness: ev.harness.clone(),
-                event: ev.event.clone(),
-            });
+        // A request id on anything but the request itself is the harness
+        // reporting that request answered in its own UI (OpenCode's
+        // `permission.replied`). Nothing is parked on raum's side for it and
+        // no expiry will ever follow, so this is the only chance to retire
+        // the webview's entry.
+        if ev.event != "PermissionRequest"
+            && let Some(request_id) = ev.request_id.as_deref()
+        {
+            crate::commands::permission::emit_permission_resolved(
+                &app,
+                ev.session_id.as_deref(),
+                request_id,
+            );
         }
         // Try to capture the harness's *own* session id from the
         // payload of *every* hook event, not just UserPromptSubmit.
@@ -185,23 +397,37 @@ pub async fn drive_event_socket<R: Runtime>(
         // type-complexity budget).
         struct Drained {
             changes: Vec<AgentStateChanged>,
-            prompt_update: Option<PromptUpdated>,
+            /// The prompt and the digest of its full text.
+            prompt_update: Option<(PromptUpdated, String)>,
             harness_session_id: Option<(String, String)>,
+            /// Working directory the hook reported for the session itself
+            /// (see `hook_session_cwd`).
+            cwd: Option<String>,
             /// Whether `route_target` resolved a machine — gates the
             /// permission notification below.
             routable: bool,
         }
-        let siblings_parked = ev.event == "PostToolUse"
+        let tool_result = raum_hooks::is_tool_result_event(&ev.event);
+        let siblings_parked = tool_result
             && ev.session_id.as_deref().is_some_and(|sid| {
                 state.event_socket.lock().is_ok_and(|slot| {
                     slot.as_ref()
                         .is_some_and(|h| h.pending.parked_for_session(sid) > 0)
                 })
             });
+        // A tool call the user interrupted (Esc / Ctrl-C) reports as a
+        // failure too. The abort already took the machine to Idle; counting
+        // this as activity would bounce it straight back to Working.
+        let interrupted = ev.event == "PostToolUseFailure"
+            && decode_payload(&ev.payload)
+                .get("is_interrupt")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
         let Drained {
             changes,
             prompt_update,
             harness_session_id,
+            cwd,
             routable,
         } = {
             let Ok(mut registry) = state.agents.lock() else {
@@ -215,13 +441,13 @@ pub async fn drive_event_socket<R: Runtime>(
             // onto the wrong machine or insert phantom rows into
             // sessions.toml via `update_session_harness_id`.
             //
-            // `PostToolUse` is the Working edge for a prompt answered in
-            // the harness TUI (the socket server evicted its parked
-            // request just before forwarding this). While sibling
+            // `PostToolUse` / `PostToolUseFailure` is the Working edge for
+            // a prompt answered in the harness TUI (the socket server
+            // evicted its parked request just before forwarding this). While sibling
             // requests are still parked the session is still blocked on
             // a prompt, so leave the machine in Waiting — mirrors the
             // reply path in `commands::permission`.
-            let routed = if siblings_parked {
+            let routed = if siblings_parked || interrupted {
                 registry
                     .route_target(kind, ev.session_id.as_deref())
                     .map(|_| Vec::new())
@@ -265,8 +491,18 @@ pub async fn drive_event_socket<R: Runtime>(
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis() as u64);
-                        registry.record_user_prompt(sid, text, now_ms)
+                        // Of the full text: what raum recorded before it
+                        // delivered was not cut either.
+                        let digest = prompt_digest(&text);
+                        registry
+                            .record_user_prompt(sid, text, now_ms)
+                            .map(|update| (update, digest))
                     })
+            } else {
+                None
+            };
+            let cwd = if routable {
+                hook_session_cwd(decoded.as_ref())
             } else {
                 None
             };
@@ -274,6 +510,7 @@ pub async fn drive_event_socket<R: Runtime>(
                 changes,
                 prompt_update,
                 harness_session_id,
+                cwd,
                 routable,
             }
         };
@@ -284,7 +521,8 @@ pub async fn drive_event_socket<R: Runtime>(
         // fetch can land before the id is persisted, fall through to
         // the directory-newest fallback, and surface the wrong Task.
         // Strict ordering here makes the fetch deterministic.
-        if let Some((session_id, harness_id)) = harness_session_id {
+        if routable && let Some((session_id, harness_id)) = harness_session_id.or(notify_session_id)
+        {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
@@ -306,18 +544,52 @@ pub async fn drive_event_socket<R: Runtime>(
                 ),
             }
         }
+        // The agent moved into another worktree of its project (or back):
+        // move the pane with it. A map lookup unless the cwd changed.
+        if let Some((session_id, cwd)) = ev.session_id.as_deref().zip(cwd.as_deref()) {
+            crate::commands::terminal::observe_hook_cwd(&app, session_id, cwd).await;
+        }
         for change in changes {
             // Broadcast buffer fills silently when the bridge task is
             // behind; the `ensure_bridge_running` task logs the lag.
             let _ = bus.tx.send(change);
         }
-        if let Some(update) = prompt_update {
+        if let Some((mut update, digest)) = prompt_update {
+            // A readdir of a few small files, never under the registry lock.
+            settle_prompt_author(&state.deliveries, &mut update, &digest);
             let _ = bus.prompt_tx.send(update);
         }
 
-        // Surface permission-needed events to the webview. Some harnesses
-        // provide a replyable `request_id`; others are observation-only and
-        // should still produce a focus-the-pane notification.
+        // Commands the agent's final reply asks its user to run. A new prompt
+        // makes the last suggestion stale; a turn end brings the next one.
+        if routable && let Some(session_id) = ev.session_id.as_deref() {
+            if ev.event == "UserPromptSubmit" {
+                state.suggested_commands.clear(session_id);
+            } else if ev.request_id.is_none()
+                // (a request id marks a permission answered mid-turn, which
+                // OpenCode reports as a turn end too)
+                && classify_notification_event(
+                kind,
+                &ev.event,
+                ev.source.as_deref(),
+                &ev.payload,
+            ) == Some(NotificationKind::TurnEnd)
+            {
+                let decoded = decode_payload(&ev.payload);
+                // A subagent's turn end is not the reply its user reads.
+                if decoded
+                    .get("agent_id")
+                    .is_none_or(serde_json::Value::is_null)
+                {
+                    super::suggest::on_turn_end(&app, session_id, kind, &decoded);
+                }
+            }
+        }
+
+        // Surface what the harness asks for (a permission, a question) to the
+        // webview. Some harnesses provide a replyable `request_id`; others are
+        // observation-only and should still produce a focus-the-pane
+        // notification.
         //
         // Gate: routable (a machine will enter `waiting`, whose exit clears
         // the badge) OR replyable (`request_id` present — the request is
@@ -328,7 +600,7 @@ pub async fn drive_event_socket<R: Runtime>(
         // no pane would ever show it as waiting and nothing could ever
         // clear its badge.
         if routable || ev.request_id.is_some() {
-            if let Some(payload) = build_permission_notification_event(&ev) {
+            if let Some(payload) = build_permission_notification_event(&ev, kind) {
                 if let Err(e) = app.emit("notification-event", &payload) {
                     warn!(error=%e, "notification-event emit failed");
                 }
@@ -399,10 +671,20 @@ pub fn ensure_bridge_running<R: Runtime>(app: &AppHandle<R>, bus: &AgentEventBus
     let _ = SPAWNED.set(());
 }
 
+/// What the fast launch preflight found: whether the harness binary is on
+/// `$PATH`, and whether the session must start on the silence heuristic
+/// because raum's hooks are not (yet) installed for it.
+#[derive(Debug)]
+pub struct LaunchPreflight {
+    pub binary_missing: bool,
+    pub binary: String,
+    pub hook_fallback: bool,
+}
+
 /// Fast spawn-time preflight for `terminal_spawn`.
 ///
-/// This intentionally avoids version probing, `git worktree list`, setup-plan
-/// writes, and selftests. Those are useful health checks, but they should not
+/// This intentionally avoids `git worktree list`, setup-plan writes, and
+/// selftests. Those are useful health checks, but they should not
 /// sit between the user's click and the harness process starting. We still
 /// verify the binary exists and do a cheap on-disk scan so sessions with hooks
 /// missing can start in silence-fallback mode until the background refresh
@@ -416,7 +698,7 @@ pub async fn prepare_harness_launch_fast_async<R: Runtime>(
     harness: AgentKind,
     project_slug: Option<String>,
     project_dir: PathBuf,
-) -> Result<super::spawn::AgentSpawnReport, String> {
+) -> Result<LaunchPreflight, String> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let state: tauri::State<'_, AppHandleState> = app.state();
@@ -432,7 +714,7 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
     harness: AgentKind,
     project_slug: Option<&str>,
     project_dir: PathBuf,
-) -> Result<super::spawn::AgentSpawnReport, String> {
+) -> Result<LaunchPreflight, String> {
     ensure_bridge_running(app, &state.agent_events);
 
     let adapter = {
@@ -451,15 +733,10 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
             harness = ?harness,
             "prepare_harness_launch_fast: binary missing on PATH"
         );
-        emit_missing_binary_notification(app, adapter.binary_path(), harness);
-        return Ok(super::spawn::AgentSpawnReport {
-            session_id: String::new(),
+        return Ok(LaunchPreflight {
             binary_missing: true,
             binary: adapter.binary_path().to_string(),
-            version_ok: None,
-            version_raw: None,
             hook_fallback: false,
-            supports_native_events: adapter.supports_native_events(),
         });
     }
 
@@ -483,14 +760,10 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
         hook_fallback = !scan.raum_hooks_installed;
     }
 
-    Ok(super::spawn::AgentSpawnReport {
-        session_id: String::new(),
+    Ok(LaunchPreflight {
         binary_missing: false,
         binary: adapter.binary_path().to_string(),
-        version_ok: None,
-        version_raw: None,
         hook_fallback,
-        supports_native_events: adapter.supports_native_events(),
     })
 }
 

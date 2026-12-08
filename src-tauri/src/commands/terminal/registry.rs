@@ -1,11 +1,11 @@
 //! In-memory registry of live + ghost terminal sessions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use raum_core::AgentKind;
-use raum_tmux::TerminalBridge;
+use raum_tmux::ControlBridgeHandle;
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
@@ -21,7 +21,7 @@ pub struct TerminalListItem {
     /// True when the rehydrate path detected this session's tmux pane
     /// is dead (`pane_dead == 1`) and could not auto-revive it — so the
     /// frontend should render the Recover overlay instead of attaching
-    /// a PTY bridge. Skipped from the wire when false to keep the
+    /// a bridge. Skipped from the wire when false to keep the
     /// shape stable for the common case.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dead: bool,
@@ -38,7 +38,7 @@ pub struct TerminalListItem {
 
 /// Identity-only terminal record. Populated by the startup rehydrate
 /// bootstrap for tmux sessions that survived the previous app run but
-/// have no PTY bridge yet; promoted to a full `TerminalEntry` when
+/// have no bridge yet; promoted to a full `TerminalEntry` when
 /// `TerminalPane` mounts and `terminal_reattach` opens the bridge.
 ///
 /// Kept in a separate map from real entries so `get_bridge` / resize /
@@ -86,14 +86,10 @@ impl GhostEntry {
 pub struct TerminalRegistry {
     entries: HashMap<String, TerminalEntry>,
     /// Identity-only rows for sessions whose tmux window is alive but
-    /// whose PTY bridge hasn't been opened yet (populated by the
+    /// whose bridge hasn't been opened yet (populated by the
     /// startup rehydrate task). Promoted via `promote_ghost` at the
     /// start of `terminal_reattach`.
     ghosts: HashMap<String, GhostEntry>,
-    /// Session ids with a `terminal_reattach` currently opening a fresh PTY
-    /// bridge. Guards against duplicate frontend surfaces repeatedly tearing
-    /// down and replacing each other's bridge for the same tmux session.
-    reattaching: HashSet<String>,
 }
 
 impl TerminalRegistry {
@@ -110,25 +106,13 @@ impl TerminalRegistry {
         self.entries.remove(session_id)
     }
 
-    pub fn get_bridge(&self, session_id: &str) -> Option<TerminalBridge> {
+    pub fn get_bridge(&self, session_id: &str) -> Option<ControlBridgeHandle> {
         self.entries.get(session_id).map(|e| e.bridge.clone())
     }
 
-    /// Fetch both the bridge and the last-known dims atomically under the
-    /// registry lock. Used by `terminal_resize` to pick a resize ordering
-    /// that avoids tmux's hatched "|..." pattern.
-    pub fn get_bridge_and_size(&self, session_id: &str) -> Option<(TerminalBridge, u16, u16)> {
-        self.entries
-            .get(session_id)
-            .map(|e| (e.bridge.clone(), e.last_cols, e.last_rows))
-    }
-
-    /// Update the last-applied cols/rows after a successful resize.
-    pub fn update_size(&mut self, session_id: &str, cols: u16, rows: u16) {
-        if let Some(e) = self.entries.get_mut(session_id) {
-            e.last_cols = cols;
-            e.last_rows = rows;
-        }
+    /// Every session with a bridge (not the ghosts): the live ones.
+    pub fn bridged_session_ids(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
     }
 
     pub(super) fn set_monitor_task(
@@ -150,11 +134,12 @@ impl TerminalRegistry {
     /// removing the entry itself. The entry stays visible to
     /// `terminal_list` so the top-row counters don't flash to zero while
     /// `terminal_reattach` is mid-flight; a follow-up `replace_bridge`
-    /// lands the fresh bridge. Returns `true` iff the entry existed.
-    pub fn detach_bridge(&mut self, session_id: &str) -> bool {
-        let Some(entry) = self.entries.get_mut(session_id) else {
-            return false;
-        };
+    /// lands the fresh bridge. Returns the stale bridge iff the entry
+    /// existed: the caller shuts it down (`shutdown_silent`) after releasing
+    /// the registry lock, so a client tmux stopped reading from never holds
+    /// up the registry.
+    pub fn detach_bridge(&mut self, session_id: &str) -> Option<ControlBridgeHandle> {
+        let entry = self.entries.get_mut(session_id)?;
         if let Some(m) = entry.monitor_task.take() {
             m.abort();
         }
@@ -162,21 +147,19 @@ impl TerminalRegistry {
             context.abort();
         }
         entry.bridge_output_cancelled.store(true, Ordering::SeqCst);
-        entry.bridge.shutdown_silent();
-        true
+        Some(entry.bridge.clone())
     }
 
-    /// Swap the live bridge/monitor/dims on an existing entry. Identity
+    /// Swap the live bridge/monitor on an existing entry. Identity
     /// columns (`project_slug`, `worktree_id`, `kind`, `created_unix`)
-    /// are preserved. Returns `true` iff the entry existed; when it
-    /// returns `false` the caller's bridge + monitor are dropped.
+    /// are preserved. `Err` with the caller's bridge when the entry is gone:
+    /// its monitor and watcher are aborted here, and the caller shuts the
+    /// bridge down after releasing the registry lock.
     pub(super) fn replace_bridge(
         &mut self,
         session_id: &str,
         runtime: BridgeRuntime,
-        cols: u16,
-        rows: u16,
-    ) -> bool {
+    ) -> Result<(), ControlBridgeHandle> {
         let Some(entry) = self.entries.get_mut(session_id) else {
             if let Some(monitor) = runtime.monitor_task {
                 monitor.abort();
@@ -187,17 +170,14 @@ impl TerminalRegistry {
             runtime
                 .bridge_output_cancelled
                 .store(true, Ordering::SeqCst);
-            runtime.bridge.shutdown_silent();
-            return false;
+            return Err(runtime.bridge);
         };
         entry.bridge_output_cancelled.store(true, Ordering::SeqCst);
         entry.bridge = runtime.bridge;
         entry.bridge_output_cancelled = runtime.bridge_output_cancelled;
         entry.monitor_task = runtime.monitor_task;
         entry.context_task = runtime.context_task;
-        entry.last_cols = cols;
-        entry.last_rows = rows;
-        true
+        Ok(())
     }
 
     pub fn item(&self, session_id: &str) -> Option<TerminalListItem> {
@@ -205,6 +185,29 @@ impl TerminalRegistry {
             return Some(e.list_item());
         }
         self.ghosts.get(session_id).map(GhostEntry::list_item)
+    }
+
+    /// Rebind a session (live entry or ghost) to another worktree. Returns
+    /// the updated list item, or `None` when the session is unknown or
+    /// already bound to `worktree_id`.
+    pub fn set_worktree(
+        &mut self,
+        session_id: &str,
+        worktree_id: &str,
+    ) -> Option<TerminalListItem> {
+        if let Some(e) = self.entries.get_mut(session_id) {
+            if e.worktree_id.as_deref() == Some(worktree_id) {
+                return None;
+            }
+            e.worktree_id = Some(worktree_id.to_string());
+            return Some(e.list_item());
+        }
+        let g = self.ghosts.get_mut(session_id)?;
+        if g.worktree_id.as_deref() == Some(worktree_id) {
+            return None;
+        }
+        g.worktree_id = Some(worktree_id.to_string());
+        Some(g.list_item())
     }
 
     pub fn list(&self) -> Vec<TerminalListItem> {
@@ -255,14 +258,6 @@ impl TerminalRegistry {
     pub fn promote_ghost(&mut self, session_id: &str) -> Option<GhostEntry> {
         self.ghosts.remove(session_id)
     }
-
-    pub fn begin_reattach(&mut self, session_id: &str) -> bool {
-        self.reattaching.insert(session_id.to_string())
-    }
-
-    pub fn finish_reattach(&mut self, session_id: &str) {
-        self.reattaching.remove(session_id);
-    }
 }
 
 impl std::fmt::Debug for TerminalRegistry {
@@ -270,18 +265,17 @@ impl std::fmt::Debug for TerminalRegistry {
         f.debug_struct("TerminalRegistry")
             .field("count", &self.entries.len())
             .field("ghosts", &self.ghosts.len())
-            .field("reattaching", &self.reattaching.len())
             .finish()
     }
 }
 
-/// Bundle of fresh PTY bridge handles passed into
+/// Bundle of fresh bridge handles passed into
 /// [`TerminalRegistry::replace_bridge`] when an in-flight reattach
 /// finishes. Lets the registry decide atomically whether to install
 /// them on the existing entry or drop them when the entry has been
 /// removed concurrently.
 pub(super) struct BridgeRuntime {
-    pub(super) bridge: TerminalBridge,
+    pub(super) bridge: ControlBridgeHandle,
     pub(super) bridge_output_cancelled: Arc<AtomicBool>,
     pub(super) monitor_task: Option<JoinHandle<()>>,
     pub(super) context_task: Option<JoinHandle<()>>,

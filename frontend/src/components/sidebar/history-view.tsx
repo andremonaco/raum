@@ -1,22 +1,24 @@
 /**
- * §6 — read-only commit history, rendered as a vertical commit TIMELINE.
- * Pages `git_log` in chunks of 50 via an explicit "Load older commits" button
- * (scroll-bottom detection inside the single worktree-tab viewport buys nothing
- * at this scale). Each commit is a node on a spine — a small filled dot, a
- * hollow ring for merge commits, a bright ringed node while expanded — beside a
- * card that hangs off the node: a two-line row (subject, with a quiet
- * conventional-commit type accent, + relative time; author chip · name · short
- * hash). Commits are split by frontend-derived "day divider" headers (Today /
- * Yesterday / "Mon D") styled as a labelled rule, pinned below the view-tab bar
- * so they read as a higher-level break than the rows. Clicking a commit expands
- * the card (surface-raised, matching the active worktree card): the subject
- * un-truncates IN PLACE (no duplicate message) and the detail body adds the
- * absolute date, a diffstat, and the changed files — clicking a file opens the
- * diff viewer in commit mode.
+ * §6 — read-only commit history as a flat list. Pages `git_log` in chunks of
+ * 50 via an explicit "Load older commits" button (scroll-bottom detection
+ * inside the single worktree-tab viewport buys nothing at this scale).
+ *
+ * One line per commit: the subject (its conventional-commit type in that
+ * type's accent colour, a merge commit dimmed whole) and the relative time. Commits are split by
+ * frontend-derived day headers (Today / Yesterday / "Mon D"), pinned below the
+ * view-tab bar. Clicking a commit opens it in place: the subject un-truncates,
+ * and below it come author and hash (copyable), the absolute date, a diffstat
+ * and the changed files — clicking a file opens the diff viewer in commit
+ * mode.
  *
  * Re-activating the tab refetches the newest page and resets the list only
  * when the head commit actually moved — cheap staleness fix after commits
- * land, without losing pagination on every tab switch.
+ * land, without losing pagination on every tab switch. While the tab is
+ * visible, every change of the worktree's live status runs the same
+ * head-check, so a commit made in a pane appears in place. The owning
+ * `WorktreeTab` retains the status stream for this path; the check is
+ * coalesced (one in flight, one trailing re-run) so an agent's burst of file
+ * writes costs a `git log` or two, not one per push.
  *
  * No inner scroll container: rows flow flat into the worktree tab's single
  * Scrollable; sticky date headers rely on `position: sticky` against that one
@@ -31,9 +33,11 @@ import {
   createMemo,
   createResource,
   createSignal,
+  on,
   onCleanup,
 } from "solid-js";
 
+import { createCoalescedTask } from "../../lib/coalescedTask";
 import { formatRelativeShort } from "../../lib/relativeTime";
 import { CopyIcon, LoaderIcon } from "../icons";
 import { CommitDetailCard } from "./commit-detail-card";
@@ -42,6 +46,8 @@ import type { HistoryViewProps } from "./types";
 
 const PAGE_SIZE = 50;
 const DAY_MS = 86_400_000;
+/** Settle time for a burst of status pushes before the head is re-checked. */
+const HEAD_CHECK_DEBOUNCE_MS = 250;
 
 /** Start-of-day epoch (local) for calendar-day bucketing. */
 function startOfDay(d: Date): number {
@@ -64,22 +70,14 @@ function commitDateGroup(unixSeconds: number, now: Date): string {
   );
 }
 
-/** First-letter initials for the restrained author chip (no avatar service). */
-function authorInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
-/** Heuristic merge detection (CommitInfo carries no parent count) — drives the
- *  hollow-ring timeline node so merges stand out from regular commits. */
+/** Heuristic merge detection (CommitInfo carries no parent count) — merges are
+ *  dimmed so the commits that carry work stand out. */
 function isMergeCommit(c: CommitInfo): boolean {
   return /^Merge\b/.test(c.subject ?? "");
 }
 
-// Conventional-commit prefix (`type(scope)!:`) split out so the type can carry a
-// quiet semantic accent. Returns null for non-conventional subjects (e.g. merges).
+// Conventional-commit prefix (`type(scope)!:`) split out so the type can carry
+// its accent. Returns null for non-conventional subjects (e.g. merges).
 const CONVENTIONAL_RE = /^([a-z]+)(\([^)]*\))?(!)?:\s/i;
 function splitConventional(subject: string): { type: string; prefix: string; rest: string } | null {
   const m = CONVENTIONAL_RE.exec(subject);
@@ -95,30 +93,23 @@ function splitConventional(subject: string): { type: string; prefix: string; res
  * Per-conventional-commit-type accent. Each type carries its own hue so the log
  * scans by category at a glance — but never green or red, which read as a
  * pass/fail status rather than a *kind* of change. Housekeeping / tooling stays
- * a muted neutral grey: it isn't user-facing, so it recedes.
+ * dim: it isn't user-facing, so it recedes.
  */
 function typeAccentClass(type: string): string {
   switch (type) {
     case "feat":
-      return "text-sky-400"; // new features → blue
+      return "text-sky-400";
     case "fix":
     case "revert":
-      return "text-violet-400"; // corrections / undos → purple
+      return "text-violet-400";
     case "perf":
-      return "text-amber-400"; // performance → amber
+      return "text-amber-400";
     case "refactor":
-      return "text-fuchsia-400"; // restructuring → magenta
+      return "text-fuchsia-400";
     case "docs":
-      return "text-cyan-400"; // documentation → cyan
-    // Housekeeping / tooling — muted neutral grey, recedes.
-    case "chore":
-    case "build":
-    case "ci":
-    case "test":
-    case "style":
-      return "text-muted-foreground";
+      return "text-cyan-400";
     default:
-      return "text-foreground-subtle";
+      return "text-foreground-dim";
   }
 }
 
@@ -131,6 +122,9 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
   // Which full hash was just copied (drives the brief copy affordance feedback).
   const [copiedHash, setCopiedHash] = createSignal<string | null>(null);
   let initialized = false;
+  /** Bumped whenever the list is replaced from the top, so an older page
+   *  fetched against the previous list is dropped instead of appended. */
+  let listGeneration = 0;
 
   const [commitFiles] = createResource(expandedHash, (hash) =>
     gitCommitFiles(props.worktree.path, hash),
@@ -170,6 +164,7 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
     setError(null);
     try {
       const page = await gitLog(props.worktree.path, 0, PAGE_SIZE);
+      listGeneration += 1;
       setCommits(page);
       setExhausted(page.length < PAGE_SIZE);
       initialized = true;
@@ -182,10 +177,14 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
 
   const loadOlder = async () => {
     if (loading() || exhausted()) return;
+    const generation = listGeneration;
     setLoading(true);
     setError(null);
     try {
       const page = await gitLog(props.worktree.path, commits().length, PAGE_SIZE);
+      // A head-check replaced the list meanwhile: this page's offset belonged
+      // to the old one.
+      if (generation !== listGeneration) return;
       setCommits((prev) => [...prev, ...page]);
       setExhausted(page.length < PAGE_SIZE);
     } catch (e) {
@@ -195,6 +194,27 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
     }
   };
 
+  // Cheap staleness probe: refetch the newest page and replace the list only
+  // when the head commit moved, so scroll position and the open commit survive
+  // a no-op check. Skipped while hidden — re-activation checks again anyway.
+  const checkHead = async () => {
+    if (!props.active || !initialized) return;
+    try {
+      const page = await gitLog(props.worktree.path, 0, PAGE_SIZE);
+      if (page[0]?.hash !== commits()[0]?.hash) {
+        listGeneration += 1;
+        setCommits(page);
+        setExhausted(page.length < PAGE_SIZE);
+        setExpandedHash(null);
+      }
+    } catch {
+      /* Keep showing the stale list — the next status change or explicit
+         action retries. */
+    }
+  };
+  const headCheck = createCoalescedTask(checkHead, HEAD_CHECK_DEBOUNCE_MS);
+  onCleanup(() => headCheck.dispose());
+
   // First fetch on mount (the panel only mounts when first visited), then a
   // head-check on every re-activation.
   createEffect(() => {
@@ -203,19 +223,20 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
       void loadInitial();
       return;
     }
-    void (async () => {
-      try {
-        const page = await gitLog(props.worktree.path, 0, PAGE_SIZE);
-        if (page[0]?.hash !== commits()[0]?.hash) {
-          setCommits(page);
-          setExhausted(page.length < PAGE_SIZE);
-          setExpandedHash(null);
-        }
-      } catch {
-        /* Keep showing the stale list — the next explicit action retries. */
-      }
-    })();
+    headCheck.request();
   });
+
+  // …and on every live status change while visible: a commit empties the
+  // changes list and bumps `ahead`, so it virtually always lands here.
+  createEffect(
+    on(
+      () => props.status,
+      () => {
+        if (props.active && initialized) headCheck.request();
+      },
+      { defer: true },
+    ),
+  );
 
   return (
     <div class="flex flex-col">
@@ -254,156 +275,92 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
             <For each={groups()}>
               {(group) => (
                 <section>
-                  {/* Day divider — a labelled rule on the timeline. Pinned below
-                      the view-tab bar (h-8 → top-8) so it never collides with it,
-                      and visually distinct from the Changes groups: this reads as
-                      a higher-level dated break, not another row. */}
-                  <h3 class="sticky top-8 z-20 flex items-center gap-2 bg-background py-2 pl-6 pr-1">
-                    <span class="shrink-0 font-mono text-[10px] font-semibold tracking-wide text-foreground-subtle">
-                      {group.label}
-                    </span>
-                    <span
-                      class="h-px flex-1 bg-gradient-to-r from-border-subtle to-transparent"
-                      aria-hidden
-                    />
+                  {/* Day header, pinned below the view-tab bar (h-8 → top-8). */}
+                  <h3 class="sticky top-8 z-20 bg-canvas px-2 pb-1 pt-3 font-sans text-[9px] font-semibold uppercase tracking-[0.08em] text-foreground-dim/70">
+                    {group.label}
                   </h3>
-                  <ul>
+                  <ul class="flex flex-col gap-px">
                     <For each={group.commits}>
                       {(commit) => {
                         const active = () => expandedHash() === commit.hash;
                         const merge = isMergeCommit(commit);
                         const conv = splitConventional(commit.subject ?? "");
                         return (
-                          <li class="group/commit relative py-px">
-                            {/* Timeline spine + node, in the left gutter. The card
-                                to the right hangs off the node. */}
-                            <span
-                              class="pointer-events-none absolute bottom-0 left-3 top-0 w-px bg-border-subtle"
-                              aria-hidden
-                            />
-                            <span
-                              class="pointer-events-none absolute left-[7.5px] top-[10px] z-10 flex size-2.5 items-center justify-center"
-                              aria-hidden
+                          <li
+                            class="group/commit overflow-hidden rounded-lg transition-colors duration-150"
+                            classList={{ "bg-selected": active() }}
+                          >
+                            <button
+                              type="button"
+                              class="focus-ring flex min-h-[26px] w-full items-baseline gap-2 rounded-lg px-2 py-[5px] text-left text-[11px]"
+                              classList={{ "hover:bg-hover": !active() }}
+                              aria-expanded={active()}
+                              title={`${commit.author} · ${commit.shortHash}`}
+                              onClick={() => toggle(commit.hash)}
                             >
+                              {/* Subject — truncates collapsed, wraps when open. */}
                               <span
-                                class="rounded-full transition-all"
+                                class="min-w-0 flex-1 break-words leading-snug"
                                 classList={{
-                                  "size-2 bg-foreground ring-2 ring-foreground/15": active(),
-                                  "size-2 border border-foreground-dim bg-background":
-                                    !active() && merge,
-                                  "size-[5px] bg-foreground-dim": !active() && !merge,
-                                }}
-                              />
-                            </span>
-
-                            {/* Commit card — matches the active worktree card
-                                (surface-raised + soft shadow) when expanded. */}
-                            <div
-                              class="ml-6 overflow-hidden rounded-md transition-[background-color,box-shadow] duration-150"
-                              classList={{
-                                "bg-surface-raised shadow-[0_6px_18px_-8px_rgba(0,0,0,0.7)]":
-                                  active(),
-                              }}
-                            >
-                              <div
-                                role="button"
-                                tabindex="0"
-                                class="focus-ring flex w-full cursor-pointer flex-col px-2 py-1.5 text-left"
-                                classList={{ "rounded-md hover:bg-hover": !active() }}
-                                aria-expanded={active()}
-                                onClick={() => toggle(commit.hash)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    toggle(commit.hash);
-                                  }
+                                  truncate: !active(),
+                                  "text-foreground": active(),
+                                  "text-foreground-dim": !active() && merge,
+                                  "text-foreground-subtle group-hover/commit:text-foreground":
+                                    !active() && !merge,
                                 }}
                               >
-                                {/* Line 1 (hero): subject (with conventional-type
-                                    accent) — truncates collapsed, wraps when open. */}
-                                <div class="flex items-baseline gap-2">
-                                  <span
-                                    class="min-w-0 flex-1 break-words font-mono text-[12.5px] font-medium leading-snug text-foreground/80 group-hover/commit:text-foreground"
-                                    classList={{
-                                      "text-foreground": active(),
-                                      truncate: !active(),
-                                    }}
-                                  >
-                                    {conv ? (
-                                      <>
-                                        <span class={typeAccentClass(conv.type)}>
-                                          {conv.prefix}
-                                        </span>{" "}
-                                        {conv.rest}
-                                      </>
-                                    ) : (
-                                      commit.subject || "(no subject)"
-                                    )}
-                                  </span>
-                                  <span class="shrink-0 font-mono text-[9px] tabular-nums text-foreground-dim">
-                                    {formatRelativeShort(commit.timestamp)}
-                                  </span>
-                                </div>
-
-                                {/* Line 2 (metadata): smaller + dimmer than the
-                                    subject; inline copy-hash on hover. */}
-                                <div class="mt-1 flex items-center gap-1.5">
-                                  <span class="shrink-0 select-none rounded bg-foreground/10 px-1 font-mono text-[8px] font-medium leading-[1.5] text-foreground-subtle">
-                                    {authorInitials(commit.author)}
-                                  </span>
-                                  <span class="min-w-0 truncate font-mono text-[9.5px] text-foreground-dim">
-                                    {commit.author}
-                                  </span>
-                                  <span
-                                    class="shrink-0 font-mono text-[9.5px] text-foreground-dim opacity-60"
-                                    aria-hidden
-                                  >
-                                    ·
-                                  </span>
-                                  <span class="shrink-0 font-mono text-[9.5px] text-foreground-dim">
-                                    {commit.shortHash}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-foreground-dim opacity-0 transition-opacity hover:bg-hover hover:text-foreground focus-visible:opacity-100 group-hover/commit:opacity-100"
-                                    classList={{ "opacity-100": copiedHash() === commit.hash }}
-                                    title={
-                                      copiedHash() === commit.hash ? "Copied" : "Copy commit hash"
-                                    }
-                                    aria-label="Copy commit hash"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      copyHash(commit);
-                                    }}
-                                  >
-                                    <CopyIcon
-                                      class="size-3"
-                                      classList={{ "text-success": copiedHash() === commit.hash }}
-                                    />
-                                  </button>
-                                  <Show when={commit.unpushed}>
-                                    <span
-                                      class="ml-auto shrink-0 font-mono text-[9px] text-foreground-subtle"
-                                      title="Not pushed to upstream"
-                                    >
-                                      ↑
-                                    </span>
-                                  </Show>
-                                </div>
-                              </div>
-
-                              {/* Expanded detail — date + diffstat + files only
-                                  (no repeated subject / author / hash). */}
-                              <Show when={active()}>
-                                <CommitDetailCard
-                                  commit={commit}
-                                  files={commitFiles()}
-                                  loading={commitFiles.loading}
-                                  error={Boolean(commitFiles.error)}
-                                  onOpenDiff={props.onOpenDiff}
-                                />
+                                {conv ? (
+                                  <>
+                                    <span class={typeAccentClass(conv.type)}>{conv.prefix}</span>{" "}
+                                    {conv.rest}
+                                  </>
+                                ) : (
+                                  commit.subject || "(no subject)"
+                                )}
+                              </span>
+                              <Show when={commit.unpushed}>
+                                <span
+                                  class="shrink-0 font-mono text-[10px] text-foreground-subtle"
+                                  title="Not pushed to upstream"
+                                >
+                                  ↑
+                                </span>
                               </Show>
-                            </div>
+                              <span class="shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
+                                {formatRelativeShort(commit.timestamp)}
+                              </span>
+                            </button>
+
+                            {/* Open: who and which commit, then date, diffstat
+                                and files (no repeated subject). */}
+                            <Show when={active()}>
+                              <div class="flex items-center gap-1.5 px-2 pb-1 text-[10px] text-foreground-dim">
+                                <span class="min-w-0 truncate">{commit.author}</span>
+                                <span aria-hidden="true">·</span>
+                                <span class="shrink-0 font-mono">{commit.shortHash}</span>
+                                <button
+                                  type="button"
+                                  class="focus-ring flex size-4 shrink-0 items-center justify-center rounded hover:bg-hover hover:text-foreground"
+                                  title={
+                                    copiedHash() === commit.hash ? "Copied" : "Copy commit hash"
+                                  }
+                                  aria-label="Copy commit hash"
+                                  onClick={() => copyHash(commit)}
+                                >
+                                  <CopyIcon
+                                    class="size-3"
+                                    classList={{ "text-success": copiedHash() === commit.hash }}
+                                  />
+                                </button>
+                              </div>
+                              <CommitDetailCard
+                                commit={commit}
+                                files={commitFiles()}
+                                loading={commitFiles.loading}
+                                error={Boolean(commitFiles.error)}
+                                onOpenDiff={props.onOpenDiff}
+                              />
+                            </Show>
                           </li>
                         );
                       }}
@@ -415,7 +372,7 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
             <Show when={!exhausted()}>
               <button
                 type="button"
-                class="w-full rounded py-1 text-center font-mono text-[10px] text-foreground-dim hover:bg-hover hover:text-foreground disabled:opacity-50"
+                class="mt-2 h-7 w-full rounded-lg text-center text-[11px] text-foreground-dim hover:bg-hover hover:text-foreground disabled:opacity-50"
                 disabled={loading()}
                 onClick={() => void loadOlder()}
               >

@@ -27,6 +27,8 @@
 
 use serde::Serialize;
 
+use tauri::Manager;
+
 use crate::state::AppHandleState;
 
 /// Whether the "tmux has a known display bug" notice should be shown.
@@ -42,26 +44,35 @@ pub struct TmuxVersionStatus {
     /// first.
     pub binary_fixed: bool,
     /// How many sessions a restart would take down, for an honest prompt.
-    pub live_sessions: u32,
+    /// `None` when tmux did not answer: unknown, not zero.
+    pub live_sessions: Option<u32>,
 }
 
 const NOT_NEEDED: TmuxVersionStatus = TmuxVersionStatus {
     needed: false,
     server_version: String::new(),
     binary_fixed: false,
-    live_sessions: 0,
+    live_sessions: Some(0),
 };
 
 /// Report whether the running `-L raum` server is on a known-buggy tmux.
+/// It asks tmux (bounded calls, up to seconds when tmux is slow), so it runs
+/// on the blocking pool, never on the main thread.
 #[tauri::command]
-pub fn tmux_version_status(state: tauri::State<'_, AppHandleState>) -> TmuxVersionStatus {
+pub async fn tmux_version_status(app: tauri::AppHandle) -> Result<TmuxVersionStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || version_status(&app.state::<AppHandleState>()))
+        .await
+        .map_err(|e| format!("tmux version status: {e}"))
+}
+
+fn version_status(state: &AppHandleState) -> TmuxVersionStatus {
     let Some(server_version) = state.tmux.server_version() else {
         return NOT_NEEDED;
     };
     if !has_sync_output_bug(&server_version) {
         return NOT_NEEDED;
     }
-    let dismissed_for = super::server_restart::read_config(&state)
+    let dismissed_for = super::server_restart::read_config(state)
         .and_then(|c| c.terminals.tmux_version_hint_dismissed_for);
     if dismissed_for.as_deref() == Some(server_version.as_str()) {
         return NOT_NEEDED;
@@ -70,10 +81,7 @@ pub fn tmux_version_status(state: tauri::State<'_, AppHandleState>) -> TmuxVersi
         .tmux
         .client_version()
         .is_some_and(|v| !has_sync_output_bug(&v));
-    let live_sessions = state
-        .tmux
-        .list_sessions()
-        .map_or(0, |s| u32::try_from(s.len()).unwrap_or(u32::MAX));
+    let live_sessions = super::server_restart::count_live_sessions(state);
     tracing::info!(
         server_version,
         binary_fixed,

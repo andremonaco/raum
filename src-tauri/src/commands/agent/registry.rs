@@ -9,6 +9,7 @@ use raum_core::agent_state::{
     AgentStateChanged, AgentStateMachine, HookEvent as CoreHookEvent, PromptEntry, PromptUpdated,
 };
 use raum_core::harness::default_registry;
+use raum_core::harness::screen::ScreenState;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -43,6 +44,11 @@ pub struct AgentListItem {
     /// acknowledged-set from this so an acked "done" stays quiet across a
     /// webview reload / app restart. Always `false` on adapter rows.
     pub state_acked: bool,
+    /// What the pane visibly showed at the last screen reading
+    /// (`blocked` / `working` / `idle`); omitted when unread or
+    /// inconclusive. See [`AgentRegistry::screen_state_for`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenState>,
 }
 
 /// Shared agent registry + state-machine map. Stored behind `Arc<Mutex<_>>`
@@ -52,6 +58,10 @@ pub struct AgentListItem {
 pub struct AgentRegistry {
     adapters: Vec<Arc<dyn AgentAdapter>>,
     machines: HashMap<String, AgentStateMachine>,
+    /// Latest definite screen reading per session (see
+    /// [`super::screen`]). Absent = never read, or the last reading was
+    /// inconclusive.
+    screen_states: HashMap<String, ScreenState>,
 }
 
 impl std::fmt::Debug for AgentRegistry {
@@ -59,6 +69,7 @@ impl std::fmt::Debug for AgentRegistry {
         f.debug_struct("AgentRegistry")
             .field("adapter_count", &self.adapters.len())
             .field("machine_count", &self.machines.len())
+            .field("screen_states", &self.screen_states)
             .finish()
     }
 }
@@ -69,18 +80,13 @@ impl AgentRegistry {
         Self {
             adapters: default_registry(),
             machines: HashMap::new(),
+            screen_states: HashMap::new(),
         }
     }
 
     #[must_use]
     pub fn find_adapter(&self, kind: AgentKind) -> Option<Arc<dyn AgentAdapter>> {
         self.adapters.iter().find(|a| a.kind() == kind).cloned()
-    }
-
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn adapters(&self) -> &[Arc<dyn AgentAdapter>] {
-        &self.adapters
     }
 
     /// Clobbering register (inserts unconditionally). Production callers
@@ -127,7 +133,62 @@ impl AgentRegistry {
     /// the silence-tick task doesn't keep emitting heuristic transitions
     /// on a dead session id.
     pub fn remove_machine(&mut self, session_id: &str) -> bool {
+        self.screen_states.remove(session_id);
         self.machines.remove(session_id).is_some()
+    }
+
+    /// Every harness session the screen watcher should consider, with the
+    /// state the machine currently believes.
+    #[must_use]
+    pub fn screen_targets(&self) -> Vec<(String, AgentKind, raum_core::agent::AgentState)> {
+        self.machines
+            .iter()
+            .filter(|(_, m)| m.harness() != AgentKind::Shell)
+            .map(|(sid, m)| (sid.clone(), m.harness(), m.state()))
+            .collect()
+    }
+
+    /// Record the latest screen reading for a session (`None` = inconclusive).
+    pub fn set_screen_state(&mut self, session_id: &str, state: Option<ScreenState>) {
+        match state {
+            Some(state) if self.machines.contains_key(session_id) => {
+                self.screen_states.insert(session_id.to_string(), state);
+            }
+            _ => {
+                self.screen_states.remove(session_id);
+            }
+        }
+    }
+
+    /// What the session's pane visibly showed at the last reading: a dialog
+    /// (`Blocked`), a running turn, or a resting input box. `None` when the
+    /// pane has not been read or the reading was inconclusive. Lets callers
+    /// that are about to type into a pane (e.g. `raum session send`) see
+    /// that a dialog would swallow the input.
+    #[must_use]
+    pub fn screen_state_for(&self, session_id: &str) -> Option<ScreenState> {
+        self.screen_states.get(session_id).copied()
+    }
+
+    /// See [`AgentStateMachine::on_screen_blocked`].
+    pub fn on_screen_blocked(&mut self, session_id: &str) -> Option<AgentStateChanged> {
+        self.machines.get_mut(session_id)?.on_screen_blocked()
+    }
+
+    /// See [`AgentStateMachine::on_screen_working`].
+    pub fn on_screen_working(&mut self, session_id: &str) -> Option<AgentStateChanged> {
+        self.machines.get_mut(session_id)?.on_screen_working()
+    }
+
+    /// See [`AgentStateMachine::on_screen_unblocked`].
+    pub fn on_screen_unblocked(
+        &mut self,
+        session_id: &str,
+        working: bool,
+    ) -> Option<AgentStateChanged> {
+        self.machines
+            .get_mut(session_id)?
+            .on_screen_unblocked(working)
     }
 
     /// Resolve which registered machine a hook event for `kind` /
@@ -273,6 +334,17 @@ impl AgentRegistry {
         true
     }
 
+    /// The developer pressed Enter in this pane: the next prompt it submits
+    /// may be theirs ([`AgentStateMachine::note_developer_enter`]). Only the
+    /// developer's own keystrokes call this; nothing raum sends does.
+    pub fn note_developer_enter(&mut self, session_id: &str) -> bool {
+        let Some(machine) = self.machines.get_mut(session_id) else {
+            return false;
+        };
+        machine.note_developer_enter();
+        true
+    }
+
     /// Re-arm output-based recovery when a parked permission request expires
     /// unanswered (`PermissionExpired`): the user will answer in the
     /// harness's own TUI, so the resulting output burst must be able to
@@ -358,6 +430,7 @@ impl AgentRegistry {
                 // the registry has no access to it. Leave defaults here.
                 state_entered_at_ms: None,
                 state_acked: false,
+                screen: None,
             });
         }
         for (id, machine) in &self.machines {
@@ -371,6 +444,7 @@ impl AgentRegistry {
                 last_prompt: machine.last_prompt().cloned(),
                 state_entered_at_ms: None,
                 state_acked: false,
+                screen: self.screen_state_for(id),
             });
         }
         out

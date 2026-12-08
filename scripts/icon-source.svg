@@ -1,21 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <!--
+    The tile of the app icon; scripts/icon/build.sh puts the rendered mark on it.
     Native macOS icon geometry: 824x824 artwork centered in the 1024
     canvas (Apple's 100px grid margin), corner radius 185.4 drawn as a
     continuous-curvature squircle (figma-squircle, cornerSmoothing 0.6)
     to match the Big Sur+ system mask.
-    Mark: dark mini logo (square + 3 rays), mirrored so rays fan from the
-    top-left corner, tilted +10 deg, 14% gap to top/left tile edges.
-    The 100-unit design box maps onto the 824px squircle (factor 8.24).
   -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6e6ec"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.3" cy="0.25" r="0.8">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <path id="squircle" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
+  </defs>
   <g transform="translate(100 100)">
-    <path fill="#f5f5f5" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
-    <g transform="scale(8.24) translate(13.4 13.4) scale(0.32) rotate(10 50 50) translate(100 0) scale(-1 1)"
-       stroke="#141418" stroke-width="13" fill="none" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="2" y="2" width="96" height="96"/>
-      <line x1="98" y1="2" x2="2" y2="50"/>
-      <line x1="98" y1="2" x2="2" y2="98"/>
-      <line x1="98" y1="2" x2="50" y2="98"/>
-    </g>
+    <use href="#squircle" fill="url(#tile)"/>
+    <use href="#squircle" fill="url(#glow)"/>
+    <use href="#squircle" fill="none" stroke="#000000" stroke-opacity="0.06" stroke-width="2"/>
   </g>
 </svg>

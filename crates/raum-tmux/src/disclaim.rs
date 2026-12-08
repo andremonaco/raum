@@ -29,15 +29,12 @@
 //! don't stick and the same prompt returns over and over. Users who prefer the
 //! emulator behaviour — shell-earned grants kept off raum.app's identity — turn
 //! it on and pay that cost knowingly.
-//!
-//! Non-macOS targets have no TCC framework (Linux file access is plain Unix
-//! permissions), so this is a no-op there.
 
 /// Birth the `-L <socket>` tmux server with its TCC responsibility disclaimed.
 ///
-/// On macOS this runs `<binary> -L <socket> start-server ; set-option -s
-/// exit-empty off` through `posix_spawn` with
-/// `responsibility_spawnattrs_setdisclaim`, so the server daemon — and
+/// Runs `<binary> -L <socket> start-server ; set-option -s exit-empty off`
+/// through `posix_spawn` with `responsibility_spawnattrs_setdisclaim`, so
+/// the server daemon — and
 /// therefore every shell and tool that runs under it — is its own TCC
 /// "responsible process" instead of inheriting raum.app's.
 ///
@@ -57,28 +54,24 @@
 /// *whenever the server is born, it's born disclaimed*. A server left alive by
 /// a non-disclaimed birth is not retroactively fixed — it self-heals the next
 /// time the server is created from cold.
-///
-/// Non-macOS targets have no TCC; this is a no-op that returns `Ok(())`.
-#[cfg(target_os = "macos")]
-pub fn birth_server(binary: &std::path::Path, socket: &str) -> std::io::Result<()> {
-    imp::birth_server(binary, socket)
+pub fn birth_server(
+    binary: &std::path::Path,
+    socket: &str,
+    budget: std::time::Duration,
+) -> std::io::Result<()> {
+    imp::birth_server(binary, socket, budget)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn birth_server(_binary: &std::path::Path, _socket: &str) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod imp {
     use std::ffi::CString;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     // SAFETY (whole block): these are libSystem spawn primitives. Every pointer
-    // handed to them (argv entries, `devnull`, `attr`, `fa`, `envp`) is derived
+    // handed to them (argv entries, `devnull`, `server_dir`, `attr`, `fa`, `envp`) is derived
     // from a local that outlives the `posix_spawn` call, which fully consumes
     // its inputs before returning. attr/fa are initialised before use and
     // destroyed after; setter failures we ignore degrade to "not disclaimed" /
@@ -100,9 +93,15 @@ mod imp {
         // environment byte-identical to a normal spawn (tmux seeds new sessions
         // from the server's start-time environment).
         fn _NSGetEnviron() -> *mut *const *const libc::c_char;
+
+        // macOS 10.15+; not in the `libc` crate for Apple targets.
+        fn posix_spawn_file_actions_addchdir_np(
+            file_actions: *mut libc::posix_spawn_file_actions_t,
+            path: *const libc::c_char,
+        ) -> libc::c_int;
     }
 
-    pub fn birth_server(binary: &Path, socket: &str) -> io::Result<()> {
+    pub fn birth_server(binary: &Path, socket: &str, budget: Duration) -> io::Result<()> {
         let nul =
             |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{what} has NUL"));
         let path = CString::new(binary.as_os_str().as_bytes()).map_err(|_| nul("tmux path"))?;
@@ -110,6 +109,7 @@ mod imp {
         let arg_socket = CString::new(socket.as_bytes()).map_err(|_| nul("socket"))?;
         let arg_cmd = CString::new("start-server").expect("literal has no NUL");
         let devnull = CString::new("/dev/null").expect("literal has no NUL");
+        let server_dir = CString::new(crate::manager::SERVER_DIR).expect("literal has no NUL");
         // `start-server ; set-option -s exit-empty off` — the option keeps the
         // freshly born, session-less server from exiting before the caller's
         // `new-session` client can reach it. See the fn doc.
@@ -164,6 +164,10 @@ mod imp {
                 );
             }
 
+            // The server keeps the directory it is born in for good; see
+            // `SERVER_DIR`. Best-effort like the stdio detach above.
+            let _ = posix_spawn_file_actions_addchdir_np(&raw mut fa, server_dir.as_ptr());
+
             let envp = (*_NSGetEnviron()).cast::<*mut libc::c_char>();
 
             // `posix_spawnp` (not `posix_spawn`) so a bare `tmux` resolves via
@@ -186,15 +190,32 @@ mod imp {
             }
 
             // Reap start-server so it never lingers as a zombie. It exits as
-            // soon as the server is up (or immediately, if one already ran).
+            // soon as the server is up (or immediately, if one already ran);
+            // one that does not within the budget is killed and reaped
+            // (`crate::bounded`: no tmux call waits for good).
+            let deadline = Instant::now() + budget;
             let mut status: libc::c_int = 0;
             loop {
-                if libc::waitpid(pid, &raw mut status, 0) != -1 {
-                    break;
-                }
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() != Some(libc::EINTR) {
-                    return Err(e);
+                match libc::waitpid(pid, &raw mut status, libc::WNOHANG) {
+                    0 if Instant::now() >= deadline => {
+                        libc::kill(pid, libc::SIGKILL);
+                        while libc::waitpid(pid, &raw mut status, 0) == -1
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("tmux start-server did not finish within {budget:?}"),
+                        ));
+                    }
+                    0 => std::thread::sleep(Duration::from_millis(2)),
+                    -1 => {
+                        let e = io::Error::last_os_error();
+                        if e.raw_os_error() != Some(libc::EINTR) {
+                            return Err(e);
+                        }
+                    }
+                    _ => break,
                 }
             }
         }

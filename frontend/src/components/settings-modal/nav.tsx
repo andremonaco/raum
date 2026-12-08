@@ -4,18 +4,23 @@ import type { Section } from "./types";
 // Nav sections
 // ---------------------------------------------------------------------------
 
-export const SECTIONS: Section[] = [
+const GROUP_LABELS = ["Interface", "Workflow", "Activity", "App"] as const;
+type GroupLabel = (typeof GROUP_LABELS)[number];
+
+export const SECTIONS: (Section & { group: GroupLabel })[] = [
   {
     id: "appearance",
+    group: "Interface",
     label: "Appearance",
+    description: "Theme for the app chrome, terminals and the file editor.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -27,15 +32,17 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "projects",
+    group: "Interface",
     label: "Projects",
+    description: "How project tabs behave in the top bar.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -48,15 +55,17 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "terminals",
+    group: "Interface",
     label: "Terminals",
+    description: "Lifecycle of terminals and harness panes.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -69,15 +78,17 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "notifications",
+    group: "Interface",
     label: "Notifications",
+    description: "When raum gets your attention, and how.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -88,15 +99,17 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "harnesses",
+    group: "Workflow",
     label: "Harnesses",
+    description: "The agent CLIs raum launches, and the flags they start with.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -108,15 +121,17 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "worktrees",
+    group: "Workflow",
     label: "Worktrees",
+    description: "Where new git worktrees are created.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -130,16 +145,51 @@ export const SECTIONS: Section[] = [
     ),
   },
   {
-    id: "updates",
-    label: "Updates",
+    id: "usage",
+    group: "Activity",
+    label: "Usage",
+    description: "Sidebar display, usage tracking, and harness budgets.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        {/* A gauge: arc with a needle. */}
+        <path d="M4 17a8 8 0 1 1 16 0" />
+        <path d="M12 17l4-5" />
+      </svg>
+    ),
+  },
+  {
+    id: "doppel",
+    group: "Activity",
+    label: "doppel",
+    description: "Your second self. It watches your projects in the background.",
+    icon: () => (
+      <span class="size-4 shrink-0 text-center font-mono leading-4" aria-hidden="true">
+        x²
+      </span>
+    ),
+  },
+  {
+    id: "updates",
+    group: "App",
+    label: "Updates",
+    description: "Installed version and how raum keeps itself current.",
+    icon: () => (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        class="size-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -151,3 +201,8 @@ export const SECTIONS: Section[] = [
     ),
   },
 ];
+
+export const SECTION_GROUPS = GROUP_LABELS.map((label) => ({
+  label,
+  items: SECTIONS.filter((section) => section.group === label),
+}));

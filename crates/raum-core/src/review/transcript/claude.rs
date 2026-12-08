@@ -70,7 +70,7 @@ pub(super) fn discover_claude_session_id_by_prompt(
 /// directory like `.raum`, `.git`, or a dotfile project name silently
 /// miss — that was the symptom that made the snap overlay show
 /// "no original task" on otherwise-tracked Claude Code sessions.
-pub(super) fn encode_cwd_for_claude(cwd: &Path) -> Option<String> {
+pub(crate) fn encode_cwd_for_claude(cwd: &Path) -> Option<String> {
     let s = cwd.to_str()?;
     if s.is_empty() {
         return None;
@@ -115,6 +115,20 @@ fn newest_jsonl_in(dir: &Path) -> Option<PathBuf> {
 /// content array contains a `tool_result` so only typed prompts come
 /// through.
 pub(super) fn parse_claude_user_prompts(jsonl_path: &Path) -> Vec<String> {
+    read_claude_prompts(jsonl_path, false)
+}
+
+/// Like [`parse_claude_user_prompts`], but only what a person typed into the
+/// main thread. Claude Code also records, as `type: "user"`, text it injects
+/// itself: skill bodies and caveats (`isMeta`), sub-agent turns
+/// (`isSidechain`), compaction summaries, notifications from background
+/// tasks or other sessions, and interruption markers. A reader that wants to
+/// know what the developer was working on must not mistake those for asks.
+pub(super) fn parse_claude_typed_prompts(jsonl_path: &Path) -> Vec<String> {
+    read_claude_prompts(jsonl_path, true)
+}
+
+fn read_claude_prompts(jsonl_path: &Path, typed_only: bool) -> Vec<String> {
     let raw = match std::fs::read_to_string(jsonl_path) {
         Ok(r) => r,
         Err(e) => {
@@ -135,21 +149,69 @@ pub(super) fn parse_claude_user_prompts(jsonl_path: &Path) -> Vec<String> {
         if entry.get("type").and_then(|v| v.as_str()) != Some("user") {
             continue;
         }
+        if typed_only && !typed_by_a_person(&entry) {
+            continue;
+        }
         let Some(content) = entry.get("message").and_then(|m| m.get("content")) else {
             continue;
         };
-        if let Some(text) = extract_user_prompt_text(content) {
+        let Some(text) = extract_user_prompt_text(content) else {
+            continue;
+        };
+        if typed_only {
+            if let Some(text) = typed_text(&text) {
+                out.push(text);
+            }
+        } else {
             out.push(text);
         }
     }
     out
 }
 
+/// Whether a `type: "user"` entry is a person typing, by the flags Claude
+/// Code sets on what it injects. Newer versions also record where an entry
+/// came from (`origin.kind`); anything but `human` there is not a prompt.
+fn typed_by_a_person(entry: &Value) -> bool {
+    let flag = |key: &str| entry.get(key).and_then(Value::as_bool) == Some(true);
+    if flag("isMeta")
+        || flag("isSidechain")
+        || flag("isCompactSummary")
+        || flag("isVisibleInTranscriptOnly")
+    {
+        return false;
+    }
+    entry
+        .pointer("/origin/kind")
+        .and_then(Value::as_str)
+        .is_none_or(|kind| kind == "human")
+}
+
+/// The typed part of a prompt's text: `<system-reminder>` blocks removed,
+/// and `None` for what only looks typed — an interruption marker, or a
+/// message relayed from a background task or another session (older
+/// versions do not flag those).
+fn typed_text(text: &str) -> Option<String> {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("<system-reminder>") {
+        match out[start..].find("</system-reminder>") {
+            Some(end) => out.replace_range(start..start + end + "</system-reminder>".len(), ""),
+            None => out.truncate(start),
+        }
+    }
+    let out = out.trim();
+    let relayed = ["<task-notification>", "<teammate-message"]
+        .iter()
+        .any(|tag| out.contains(tag));
+    (!out.is_empty() && !relayed && !out.starts_with("[Request interrupted"))
+        .then(|| out.to_string())
+}
+
 /// Extract the typed-by-the-user portion of a Claude Code message
 /// `content` field. Returns `None` for tool-result observations and other
 /// non-prompt entries (including slash-command stubs whose body is
 /// nothing but `<command-*>`/`<local-command-*>` machinery).
-fn extract_user_prompt_text(content: &Value) -> Option<String> {
+pub(super) fn extract_user_prompt_text(content: &Value) -> Option<String> {
     match content {
         Value::String(s) => clean_claude_user_text(s),
         Value::Array(blocks) => {

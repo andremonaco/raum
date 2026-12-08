@@ -25,9 +25,9 @@ block in `tauri.conf.json` before building from source.
 
 ## Everything else stays local
 
-- **Terminal output** is streamed from tmux over a Unix FIFO on your local
-  machine, coalesced into the webview process via Tauri IPC (Channel), and
-  rendered by xterm.js. It never leaves the host.
+- **Terminal output** is streamed from tmux over a control-mode client on your
+  local machine and drawn by a native terminal view in the app. It never
+  leaves the host.
 - **Hook events** travel over a Unix domain socket at
   `~/.config/raum/state/events.sock`. No TCP, no UDP.
 - **OpenCode harness** events reach raum through a loopback-only HTTP
@@ -39,11 +39,88 @@ block in `tauri.conf.json` before building from source.
 - **Project / worktree / layout config** lives under `~/.config/raum/`
   (XDG-aware), created with `0700` permissions.
 - **Logs** rotate daily into `~/.config/raum/logs/` with 3-day retention.
+- **Harness usage** in the sidebar and pane headers reads local harness
+  files. These include Claude Code transcripts under `~/.claude/projects`,
+  Codex rollouts under `~/.codex/sessions`, OpenCode's usage database
+  `~/.local/share/opencode/opencode.db` (opened read-only) and model catalog
+  `~/.cache/opencode/models.json`, and the plan fields of `~/.claude.json`.
+  The account reader skips e-mail and names. For exact
+  plan limits raum runs the harness binaries themselves, like it runs `git`
+  and `gh`: a tiny headless `claude -p` (a real, ~700-token model call made
+  by Claude Code with your login) and `codex app-server`'s rate-limit read.
+  raum opens no connection itself and never fetches prices. Turn them off
+  with `usage.claude_probe` / `usage.codex_rate_limits`, or everything with
+  `usage.enabled = false`; the opt-in status-line tap
+  (`usage.claude_statusline`) only copies JSON locally. See
+  [usage.md](usage.md).
 
 Agent harnesses (Claude Code, Codex, OpenCode) talk to their own upstream
 services over their own network paths. Those requests are originated by the
 harness binary, not by raum. Consult each harness' privacy policy for the
 specifics.
+
+## doppel (preview; off until you switch it on, via your harness and gh)
+
+doppel does nothing until you switch it on (onboarding, Settings → doppel,
+or `[doppel] enabled = true`). Then raum runs one of your installed harnesses
+non-interactively (`claude -p`, `codex exec` or `opencode run`) as a
+subprocess — after a session finishes a turn, on a heartbeat, and when you
+write to it. raum still opens no socket of its own: the request is made by the
+harness binary, with the credentials that harness already has, to the provider
+that harness already talks to.
+
+**What the harness is given** as its prompt:
+
+- The project name and root path, worktree paths and branch names.
+- A few lines of `git status` and `git log` (changed file names and commit
+  subjects — no diffs, no file contents).
+- For each running session: its harness, state and last prompt.
+- The prompts you submitted and the closing message of each finished agent
+  turn since the previous look (each capped at 1 200 characters).
+- What the watches reported: titles, severities, package names and URLs of
+  open Dependabot alerts and pull requests, titles and authors of pull
+  requests waiting on you, names of failing workflows and deployment
+  environments, titles and labels of open issues, `cargo audit` / `npm audit`
+  findings.
+- doppel's ledger, the titles of what it reported before, your standing
+  instructions and the last few messages of your conversation with it.
+- When it studies a project: the operations commands found in the project's
+  Claude Code session transcripts (commands that call `fly`, `kubectl`, `aws`,
+  `ssh`, `curl` and similar, with their arguments) and the names of the
+  infrastructure files in the repository.
+- For dependency research: one package name and version at a time, with up
+  to 30 lines of your code that import it. The harness then searches the web
+  and fetches pages about that package (registry, changelog, repository).
+- The output of the probes you allowed, when it changes (at most 1 500
+  characters; lines that look like credentials are dropped first).
+
+With Claude Code and Codex the harness may additionally read files in the
+repository through its read-only tools; the stronger agent may also search
+the web, in an investigation you click and, unless you set `[doppel]
+research_web = false` (or tell doppel in the chat not to), in one doppel
+starts on its own. The harness then sends its own search queries, which
+may draw on what it read in the project. A headless doppel run cannot write
+files or run commands. Code is
+only ever changed by a normal, visible harness pane — the one you (or, if you
+set *fix* to `auto`, doppel) start in a worktree.
+
+**What doppel runs on your machine.** Probes: read-only commands of
+operations CLIs you already have (`kubectl get …`, `fly status …`, a `curl` of
+one URL). None runs until you allow it, unless you set *observe* to `auto`;
+each is checked against a fixed read-only allow-list and executed without a
+shell. They use whatever credentials those CLIs already have. To attribute
+usage, raum also reads token counts from the transcripts of sessions started
+from doppel.
+
+**What doppel asks GitHub**, through `gh` exactly like the GitHub integration
+below: the open Dependabot pull requests and alerts of the repository, pull
+requests that involve you, its default branch and recent workflow runs, its
+deployments and their latest status, and its open issues. If you enable
+`auto_merge_dependabot`, it also runs `gh pr merge` on green Dependabot pull
+requests.
+
+The ledger, journal and conversation are kept in a local SQLite database,
+`~/.config/raum/state/doppel/doppel.db`. See [doppel](doppel.md).
 
 ## GitHub integration (opt-in, via gh)
 

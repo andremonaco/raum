@@ -7,8 +7,8 @@
  * dispatches three side effects:
  *
  *   1. An OS notification via the Rust `notifications_send` Tauri command
- *      (which calls `UNUserNotificationCenter.add` on macOS via
- *      `objc2-user-notifications`, and `notify-rust`/zbus on Linux). Fires
+ *      (which calls `UNUserNotificationCenter.add` via
+ *      `objc2-user-notifications`). Fires
  *      only while the raum window is **unfocused** — when raum is on top the
  *      in-app Attention rail (FLEET mission control) already lists every
  *      agent needing a human, so an OS banner on top of it is a redundant
@@ -19,11 +19,11 @@
  *      notifications are off" rule means we always attempt the OS path and
  *      accept that macOS will drop the notification if permission is denied.
  *   2. An optional sound played via the backend `notifications_play_sound`
- *      command, which delegates to the OS event-sound player (afplay /
- *      canberra-gtk-play). Path from `Config.notifications.sound` (§11.5).
+ *      command, which delegates to the OS event-sound player (afplay).
+ *      Path from `Config.notifications.sound` (§11.5).
  *      We don't use the webview's `<audio>` element because WKWebView
  *      registers it with macOS's Now Playing session and pauses Spotify.
- *   3. A dock/taskbar badge counter reflecting the cross-project count
+ *   3. A dock badge counter reflecting the cross-project count
  *      of agents currently in `waiting` (§11.3). The counter is driven
  *      from the store; callers only need to invoke
  *      `startNotificationCenter`.
@@ -35,6 +35,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createEffect, createRoot, createSignal } from "solid-js";
 
 import { kindDisplayLabel } from "./agentKind";
+import { doppelBannerProject, openDoppelInbox } from "./doppel";
 import {
   __resetGithubAttentionForTests,
   projectSlugForPath,
@@ -46,7 +47,7 @@ import type {
   GithubPrTransitionPayload,
   ReviewDecision,
 } from "./githubTypes";
-import { permissionSummary } from "./permissionSummary";
+import { describeRequest, isReplyable, requestSentence } from "./harnessRequest";
 import { agentStore, markAcknowledged, unreadAgentCount } from "../stores/agentStore";
 import type { AgentKind, AgentState, Reliability } from "../stores/agentStore";
 import { activeProjectSlug, projectBySlug } from "../stores/projectStore";
@@ -86,18 +87,21 @@ interface AgentStateChangedPayload {
 }
 
 /**
- * Backend emits this on `notification-event` whenever a harness reports a
- * permission-needed state. Some harnesses provide a reply token, others do
- * not; we always fire the OS notification — the user explicitly opted out
- * of in-app toasts even for permission requests.
+ * Backend emits this on `notification-event` whenever a harness asks its
+ * user for something: a permission, a question, a plan to approve. Some
+ * harnesses provide a reply token, others do not; `harnessRequest` turns
+ * the payload into words.
  */
 interface NotificationEventPayload {
   harness: AgentKind;
   event: string;
+  /** Which channel reported it (`osc9`, `notify`, `opencode-sse`, `screen`, …). */
+  source?: string | null;
   session_id?: string | null;
   request_id?: string | null;
   permission_key: string;
-  payload?: Record<string, unknown> | null;
+  /** The harness's own payload, as it sent it: usually an object, a string from OSC 9. */
+  payload?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +129,7 @@ const [permissionState, setPermissionState] = createSignal<"granted" | "denied" 
 export { permissionState };
 
 /**
- * The bundle id (macOS) or DBus service name (Linux) the OS attributes our
+ * The bundle id the OS attributes our
  * notifications to. Surfaced in the Settings badge so the user knows which
  * app's permission to toggle.
  */
@@ -133,7 +137,7 @@ const [notificationBundleId, setNotificationBundleId] = createSignal("");
 export { notificationBundleId };
 
 /**
- * True when running unbundled (`task dev`). On macOS that means there is
+ * True when running unbundled (`task dev`). That means there is
  * no Info.plist for `UNUserNotificationCenter` to attach to — the auth
  * probe early-returns `"unknown"`. Surfaced so Settings can hint that a
  * `task build` is needed to verify the full path.
@@ -143,8 +147,7 @@ export { notificationDevMode };
 
 /**
  * Optional human-readable note returned by the backend, used for surface-level
- * caveats like the dev-mode "no Info.plist" hint or the Linux missing-daemon
- * message.
+ * caveats like the dev-mode "no Info.plist" hint.
  */
 const [notificationStateNote, setNotificationStateNote] = createSignal<string | null>(null);
 export { notificationStateNote };
@@ -188,7 +191,7 @@ const [windowFocused, setWindowFocused] = createSignal(false);
 export { windowFocused };
 
 /**
- * §11.3 — dock/taskbar badge verbosity. Mirrors `raum_core::config::BadgeMode`
+ * §11.3 — dock badge verbosity. Mirrors `raum_core::config::BadgeMode`
  * (serialised snake_case). Default matches the Rust default so a fresh
  * install gets "all unread" behavior before `config_get` completes.
  */
@@ -206,7 +209,7 @@ export interface PendingPermission {
   requestId: string | null;
   harness: AgentKind;
   receivedAt: number;
-  payload: Record<string, unknown> | null;
+  payload: unknown;
 }
 
 /**
@@ -231,16 +234,51 @@ export function pendingPermissionForSession(sessionId: string): PendingPermissio
   return pendingPermissions().find((p) => p.sessionId === sessionId && p.requestId);
 }
 
+/**
+ * What `sessionId` is waiting on, for the words on its toast and rail row:
+ * the request a reply would answer ({@link pendingPermissionForSession}),
+ * else the latest thing it reported without a reply token (a question, a
+ * prompt read off the screen). Reactive.
+ */
+export function pendingRequestForSession(sessionId: string): PendingPermission | undefined {
+  if (!sessionId) return undefined;
+  return (
+    pendingPermissionForSession(sessionId) ??
+    pendingPermissions()
+      .filter((p) => p.sessionId === sessionId)
+      .at(-1)
+  );
+}
+
+/**
+ * Key prefix of a prompt raum read off the pane itself rather than being
+ * told about by the harness (backend `commands::agent::screen`). Such an
+ * entry stands in only while nothing better describes the session's prompt.
+ */
+const SCREEN_KEY_PREFIX = "screen:";
+
 function addPendingPermission(entry: PendingPermission): boolean {
   if (!entry.permissionKey) return false;
-  if (pendingPermissions().some((p) => p.permissionKey === entry.permissionKey)) return false;
-  setPendingPermissions((prev) => [...prev, entry]);
+  const current = pendingPermissions();
+  if (current.some((p) => p.permissionKey === entry.permissionKey)) return false;
+  const sameSession = (p: PendingPermission) =>
+    entry.sessionId !== null && p.sessionId === entry.sessionId;
+  if (entry.permissionKey.startsWith(SCREEN_KEY_PREFIX)) {
+    // The harness already reported this prompt; the screen adds nothing.
+    if (current.some(sameSession)) return false;
+  }
+  setPendingPermissions((prev) => [
+    // A harness-reported request supersedes the screen's stand-in for it.
+    ...prev.filter((p) => !(sameSession(p) && p.permissionKey.startsWith(SCREEN_KEY_PREFIX))),
+    entry,
+  ]);
   return true;
 }
 
 /**
- * Drop an open request — answered here, answered in the harness's own TUI,
- * or expired by the socket sweeper. Idempotent.
+ * Drop an open request — answered here (`replyPermission`), answered
+ * elsewhere (`permission-resolved`), or collected unanswered by the backend
+ * (`permission-expired`: TUI answer, abort, new prompt, deadline). Idempotent.
  */
 export function clearPendingPermission(permissionKey: string): void {
   setPendingPermissions((prev) => prev.filter((p) => p.permissionKey !== permissionKey));
@@ -311,8 +349,7 @@ interface NotificationAuthorization {
 
 /**
  * Probe the actual OS authorization state via the Rust backend, which
- * uses `UNUserNotificationCenter.getNotificationSettings` on macOS and
- * the session notification service on Linux. Updates the reactive signals
+ * uses `UNUserNotificationCenter.getNotificationSettings`. Updates the reactive signals
  * and returns the raw payload for callers that need the bundle/dev fields.
  *
  * Note: `permissionState` is informational for the Settings UI badge.
@@ -341,9 +378,7 @@ export async function refreshNotificationAuthorization(): Promise<NotificationAu
 
 /**
  * Open the OS notification settings panel — the canonical place for the user
- * to toggle authorization. On macOS this lands on the Notifications pane in
- * System Settings; on Linux it tries the active desktop environment's control
- * panel. After the user returns, callers should re-invoke
+ * to toggle authorization: the Notifications pane in System Settings. After the user returns, callers should re-invoke
  * [`refreshNotificationAuthorization`] to pick up the new state.
  */
 export async function openNotificationSystemSettings(): Promise<void> {
@@ -411,9 +446,7 @@ async function emitOsNotification(
 
 /**
  * Ask the backend to dismiss every delivered notification owned by
- * `sessionId` whose embedded kind matches one of `kinds`. macOS-only
- * dismissal; Linux is a no-op on the backend (notify-rust has no clean
- * dismiss API). Best-effort — failures are logged and swallowed.
+ * `sessionId` whose embedded kind matches one of `kinds`. Best-effort — failures are logged and swallowed.
  */
 async function clearOsNotifications(sessionId: string, kinds: NotificationKind[]): Promise<void> {
   if (!sessionId || kinds.length === 0) return;
@@ -827,6 +860,18 @@ function handlePermissionExpired(payload: PermissionExpiredPayload): void {
   if (payload.session_id) void clearOsNotifications(payload.session_id, ["needs_input"]);
 }
 
+/**
+ * A request was answered somewhere this module didn't see: the OS banner's
+ * Allow/Deny action, the harness's own UI (OpenCode's `permission.replied`),
+ * or a reply for a request the backend no longer has parked. Only the entry
+ * goes — the banner is either already consumed by the action or dismissed by
+ * the `waiting → !waiting` edge, and a sibling request's banner must stay.
+ */
+function handlePermissionResolved(payload: PermissionExpiredPayload): void {
+  if (!payload.permission_key) return;
+  clearPendingPermission(payload.permission_key);
+}
+
 interface NotificationClickedPayload {
   sessionId?: string | null;
 }
@@ -878,6 +923,13 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     },
   );
 
+  const unlistenPermissionResolved = await listen<PermissionExpiredPayload>(
+    "permission-resolved",
+    (ev) => {
+      handlePermissionResolved(ev.payload);
+    },
+  );
+
   const unlistenPrTransition = await listen<GithubPrTransitionPayload>(
     "github-pr-transition",
     (ev) => {
@@ -900,10 +952,13 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     void invoke("notifications_focus_main").catch(() => {
       /* best-effort */
     });
-    focusSession(sessionId);
+    // doppel's banners name a project, not a session: they open the chat, which speaks for every project.
+    const doppelSlug = doppelBannerProject(sessionId);
+    if (doppelSlug) openDoppelInbox();
+    else focusSession(sessionId);
   });
 
-  // §11.3 — mode-aware dock/taskbar badge driver. Reads `badgeMode` +
+  // §11.3 — mode-aware dock badge driver. Reads `badgeMode` +
   // `pendingPermissionCount` + `unreadAgentCount` so the badge stays in
   // sync with whichever verbosity level the user has picked.
   //
@@ -948,6 +1003,7 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     unlistenRemoved();
     unlistenPermission();
     unlistenPermissionExpired();
+    unlistenPermissionResolved();
     unlistenPrTransition();
     unlistenDeploymentTransition();
     unlistenClick();
@@ -958,10 +1014,11 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
 }
 
 /**
- * Surface a permission-request notification. Always fires the OS banner
- * (subject to `notifyBannerEnabled`). Clicking the banner brings the pane
- * forward via the `notifications:clicked` listener; the user answers
- * inside the harness afterwards.
+ * Surface what a harness asks for: a permission, a question, a plan. Fires
+ * the OS banner (subject to `notifyBannerEnabled` and the focus gate) worded
+ * by `harnessRequest`. Clicking the banner brings the pane forward via the
+ * `notifications:clicked` listener; only a permission with a reply token
+ * also gets Allow / Deny.
  */
 async function dispatchPermissionNotification(payload: NotificationEventPayload): Promise<void> {
   if (!payload.permission_key) return;
@@ -982,13 +1039,14 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
   const sessionId = payload.session_id ?? "";
   if (sessionId && shouldDedupNotify(sessionId, Date.now())) return;
 
-  // Title carries project identity + which harness is asking; body is the
-  // one-line subject ("rm -rf node_modules"), same string the rail shows.
-  const { tool, head } = permissionSummary(payload.harness, payload.payload);
-  const title = [projectLabel(sessionId), kindDisplayLabel(payload.harness)]
+  // Title carries project identity, like every agent banner; body says who
+  // asks for what ("Claude wants to run a command") over the subject
+  // ("rm -rf node_modules"), the same words the toast and rail show.
+  const request = describeRequest(payload.payload);
+  const title = projectLabel(sessionId);
+  const body = [requestSentence(payload.harness, request), request.detail]
     .filter(Boolean)
-    .join(" · ");
-  const summary = head || tool;
+    .join("\n");
 
   void playWaitingSound();
 
@@ -1003,12 +1061,14 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
   // keeps the badge accurate either way. See `windowFocused`.
   if (windowFocused()) return;
 
+  // The request id is what puts Allow / Deny on the banner. A question or a
+  // plan is answered in the harness, so its banner only opens the pane.
   await emitOsNotification(
     title,
-    summary,
+    body,
     sessionId || null,
     "needs_input",
-    payload.request_id ?? null,
+    isReplyable(request) ? (payload.request_id ?? null) : null,
   );
 }
 
@@ -1019,7 +1079,7 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
 let lastBadgeCount = -1;
 
 /**
- * Push a waiting-count to the dock / taskbar badge. Deduped against the
+ * Push a waiting-count to the dock badge. Deduped against the
  * previous value so we don't spam the Tauri IPC bus on every re-render.
  * Callers typically wrap this in a `createEffect` that reads
  * `waitingCount()` from the terminal store.
@@ -1091,6 +1151,11 @@ export function __handleSessionRemovedForTests(sessionId: string): void {
 /** @internal — drive the socket sweeper's expiry handler from tests. */
 export function __handlePermissionExpiredForTests(payload: PermissionExpiredPayload): void {
   handlePermissionExpired(payload);
+}
+
+/** @internal — drive the backend's "answered elsewhere" handler from tests. */
+export function __handlePermissionResolvedForTests(payload: PermissionExpiredPayload): void {
+  handlePermissionResolved(payload);
 }
 
 /** @internal — mark a pending permission as cleared for tests. */

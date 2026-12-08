@@ -1,3 +1,5 @@
+// Keep first: must run before overlayscrollbars feature-detects ScrollTimeline.
+import "../../lib/disableScrollTimeline";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-solid";
 import type { JSX, ParentComponent } from "solid-js";
 
@@ -23,10 +25,10 @@ const AXIS_OPTIONS: Record<
 
 /**
  * Drop-in replacement for `<div class="overflow-y-auto">` that renders a
- * cross-platform custom scrollbar (WKWebView / WebKitGTK / Chromium).
+ * custom scrollbar.
  *
- * The native `::-webkit-scrollbar` pseudo-element is a no-op on WebKit
- * builds that ship with Tauri on macOS and Linux, so styling is handled
+ * The native `::-webkit-scrollbar` pseudo-element is a no-op in the
+ * WKWebView that Tauri uses on macOS, so styling is handled
  * here by OverlayScrollbars (real DOM scrollbar, preserves native scroll
  * physics). Theme is the project-accent "glow thread" defined in styles.css.
  */

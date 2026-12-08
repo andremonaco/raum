@@ -1,0 +1,23 @@
+{
+  "reply": null,
+  "ops": [
+    {
+      "op": "add",
+      "id": null,
+      "title": "Make the pay tests pass: charge() is still todo!",
+      "why": "tests/pay.rs fails because charge() panics; the session that saw it stopped there.",
+      "kind": "loose_end",
+      "evidence": [
+        "src/pay.rs:2",
+        "charge_returns_a_receipt panics at src/pay.rs:2"
+      ],
+      "prompt": "Implement charge() in src/pay.rs against the provider client and make tests/pay.rs pass.",
+      "worktree": null,
+      "session": null,
+      "note": null,
+      "mode": null,
+      "watch": null,
+      "sources": null
+    }
+  ]
+}

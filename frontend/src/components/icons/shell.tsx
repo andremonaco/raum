@@ -1,7 +1,8 @@
 import { splitProps, type ComponentProps } from "solid-js";
 
-export const ShellIcon = (props: ComponentProps<"svg">) => {
-  const [, rest] = splitProps(props, ["class"]);
+/** Already monochrome; `mono` is accepted so every harness icon shares one prop shape. */
+export const ShellIcon = (props: ComponentProps<"svg"> & { mono?: boolean }) => {
+  const [, rest] = splitProps(props, ["class", "mono"]);
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"

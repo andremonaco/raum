@@ -6,12 +6,10 @@
  *    `tm-themes` or a user-supplied `.json` file. Everything is optional;
  *    the normalizer is responsible for filling in fallbacks.
  *  - {@link RaumTheme} — the normalized internal object: a guaranteed chrome
- *    palette + xterm palette + the original `tokenColors` array (kept around
+ *    palette + terminal palette + the original `tokenColors` array (kept around
  *    so the generic CodeMirror fallback can produce a `HighlightStyle` from
  *    any theme, even ones we don't have a `@uiw/...` package for).
  */
-
-import type { ITheme } from "@xterm/xterm";
 
 // ---------------------------------------------------------------------------
 // Raw VSCode theme JSON
@@ -132,8 +130,33 @@ export interface ChromePalette {
   shadowLg: string;
 }
 
-/** Xterm `ITheme` re-exported for consumers that don't want to depend on @xterm/xterm directly. */
-export type XtermPalette = ITheme;
+/** The colors the native terminals are drawn with (`currentTerminalAppearance`
+ *  in `lib/nativeGrid.ts`), resolved from a theme's `terminal.*` colors. */
+export interface TerminalPalette {
+  background?: string;
+  foreground?: string;
+  cursor?: string;
+  /** The character under a block cursor. */
+  cursorAccent?: string;
+  selectionBackground?: string;
+  selectionForeground?: string;
+  black?: string;
+  red?: string;
+  green?: string;
+  yellow?: string;
+  blue?: string;
+  magenta?: string;
+  cyan?: string;
+  white?: string;
+  brightBlack?: string;
+  brightRed?: string;
+  brightGreen?: string;
+  brightYellow?: string;
+  brightBlue?: string;
+  brightMagenta?: string;
+  brightCyan?: string;
+  brightWhite?: string;
+}
 
 export interface RaumTheme {
   /** Stable id used in the config and the picker. */
@@ -146,8 +169,8 @@ export interface RaumTheme {
   sourceVersion: string;
   /** Resolved CSS-var values for the workbench chrome. */
   chrome: ChromePalette;
-  /** Resolved xterm.js theme. */
-  xterm: XtermPalette;
+  /** Resolved terminal palette. */
+  terminal: TerminalPalette;
   /**
    * Raw VSCode JSON colors map — kept around for advanced consumers
    * (e.g. CodeMirror generic fallback that needs unmapped tokens).

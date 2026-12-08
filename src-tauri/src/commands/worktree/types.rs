@@ -42,8 +42,14 @@ pub struct WorktreePathPreview {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeManifestPreview {
+    pub mode: raum_core::config::HydrationMode,
+    /// Copied because the manifest lists them.
     pub copy: Vec<String>,
+    /// Cloned copy-on-write because the automatic plan found them.
+    pub clone: Vec<String>,
     pub symlink: Vec<String>,
+    /// Gitignored paths the automatic plan leaves out, with the reason.
+    pub left_out: Vec<raum_hydration::LeftOut>,
     pub from_raum_toml: bool,
 }
 
@@ -63,7 +69,7 @@ pub struct WorktreeCreateOptions {
     /// written and the sidebar falls back to the upstream tracking branch.
     #[serde(default)]
     pub base_branch: Option<String>,
-    /// Disable hydration (copy/symlink) for this invocation.
+    /// Disable hydration for this invocation.
     #[serde(default)]
     pub skip_hydration: bool,
     /// Per-creation override for the worktree path preset. When `Some`, the

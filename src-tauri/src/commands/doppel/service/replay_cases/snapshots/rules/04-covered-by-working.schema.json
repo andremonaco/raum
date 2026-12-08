@@ -1,0 +1,164 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "dispositions",
+    "ops"
+  ],
+  "properties": {
+    "dispositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "j40",
+        "j41",
+        "j42"
+      ],
+      "properties": {
+        "j40": {
+          "type": "string",
+          "enum": [
+            "new_card",
+            "on_card",
+            "covered",
+            "done",
+            "no_work"
+          ]
+        },
+        "j41": {
+          "type": "string",
+          "enum": [
+            "new_card",
+            "on_card",
+            "covered",
+            "followed",
+            "done",
+            "no_work"
+          ]
+        },
+        "j42": {
+          "type": "string",
+          "enum": [
+            "new_card",
+            "on_card",
+            "covered",
+            "done",
+            "no_work"
+          ]
+        }
+      }
+    },
+    "ops": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "id",
+          "title",
+          "why",
+          "kind",
+          "evidence",
+          "prompt",
+          "worktree",
+          "session",
+          "note",
+          "mode",
+          "inputs"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "add",
+              "claim",
+              "resolve",
+              "reopen",
+              "retire",
+              "escalate",
+              "verify"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inputs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "j40",
+                "j41",
+                "j42"
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

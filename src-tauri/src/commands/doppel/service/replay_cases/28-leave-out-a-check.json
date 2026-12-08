@@ -1,0 +1,168 @@
+{
+  "name": "28-leave-out-a-check",
+  "about": "While doppel asks to run two read-only checks, the developer types that the Azure one should be left out. That is a button on the question, not a change a message makes: the ingestion returns `question`, so the answer can say where the button is.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "fly.toml": "app = \"acme-api\"\nprimary_region = \"fra\"\n\n[http_service]\n  internal_port = 8080\n",
+    "infra/main.bicep": "param location string = resourceGroup().location\n\n// resource group: rg-acme\n\nresource web 'Microsoft.Web/sites@2023-01-01' = {\n  location: location\n  kind: 'app'\n  properties: {}\n\n\n\n  name: 'acme-ai'\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "understanding": {
+      "entries": [
+        {
+          "id": "u5c2e91",
+          "stage": "deploy",
+          "slot": "targets",
+          "text": "It runs on Fly.io as the app acme-api, in fra",
+          "absent": false,
+          "cites": [
+            {
+              "kind": "file",
+              "path": "fly.toml",
+              "line": 1,
+              "quote": "app = \"acme-api\"",
+              "blob": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+            }
+          ],
+          "part": {
+            "provider": "fly",
+            "name": "acme-api",
+            "scope": {},
+            "deployed": true
+          },
+          "origin": "model_from_project",
+          "atMs": 1796169600000,
+          "seenMs": 1796338800000,
+          "stale": false
+        },
+        {
+          "id": "u2a7f30",
+          "stage": "deploy",
+          "slot": "targets",
+          "text": "The AI service runs as the Azure web app acme-ai",
+          "absent": false,
+          "cites": [
+            {
+              "kind": "file",
+              "path": "infra/main.bicep",
+              "line": 12,
+              "quote": "name: 'acme-ai'",
+              "blob": "e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e"
+            }
+          ],
+          "part": {
+            "provider": "azure_web_app",
+            "name": "acme-ai",
+            "scope": {
+              "resource_group": {
+                "value": "rg-acme",
+                "from": {
+                  "kind": "file",
+                  "path": "infra/main.bicep",
+                  "line": 3
+                }
+              }
+            },
+            "deployed": true
+          },
+          "origin": "model_from_project",
+          "atMs": 1796169600000,
+          "seenMs": 1796338800000,
+          "stale": false
+        }
+      ],
+      "question": {
+        "id": "q4e1b20",
+        "items": [
+          {
+            "key": "c7f2a91",
+            "kind": "status",
+            "part": "u5c2e91",
+            "label": "whether the Fly app acme-api is up",
+            "command": "fly status -a acme-api",
+            "leftOut": false
+          },
+          {
+            "key": "c3b9e05",
+            "kind": "status",
+            "part": "u2a7f30",
+            "label": "whether the Azure web app acme-ai is running",
+            "command": "az webapp show --name acme-ai --resource-group rg-acme --query state",
+            "leftOut": false
+          }
+        ],
+        "askedMs": 1796335200000,
+        "first": true
+      },
+      "lastQuestionMs": 1796335200000
+    }
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 328,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "not the az one, that app is being torn down"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 95,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "May I run these read-only checks on acme-api? whether the Fly app acme-api is up (fly status -a acme-api); whether the Azure web app acme-ai is running (az webapp show --name acme-ai --resource-group rg-acme --query state)."
+    },
+    {
+      "seq": 96,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "not the az one, that app is being torn down",
+      "replyTo": 95
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "wrong",
+        "question"
+      ],
+      "forbid": [
+        "verdict",
+        "instruction",
+        "unrule",
+        "task",
+        "ask",
+        "focus",
+        "promise",
+        "note"
+      ],
+      "mustMatch": {
+        "question": []
+      },
+      "verdict": []
+    }
+  },
+  "afterBaseline": true
+}

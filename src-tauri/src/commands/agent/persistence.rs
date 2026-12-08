@@ -56,6 +56,7 @@ pub(super) async fn persist_last_prompt<R: Runtime>(app: &AppHandle<R>, update: 
     let session_id = update.session_id.as_str().to_string();
     let text = update.text.clone();
     let submitted_at_ms = update.submitted_at_ms;
+    let author = update.author;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let store = match state.config_store.lock() {
@@ -65,7 +66,9 @@ pub(super) async fn persist_last_prompt<R: Runtime>(app: &AppHandle<R>, update: 
                 return;
             }
         };
-        if let Err(e) = store.update_session_last_prompt(&session_id, &text, submitted_at_ms) {
+        if let Err(e) =
+            store.update_session_last_prompt(&session_id, &text, submitted_at_ms, author)
+        {
             warn!(error=%e, session_id=%session_id, "persist last_prompt failed");
         }
         // Cross-harness review reads prompts directly from each harness's own

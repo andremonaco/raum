@@ -1,0 +1,112 @@
+{
+  "name": "05-finished-does-not-cover",
+  "about": "A second session was asked to fix the pay tests an hour ago and finished without fixing them.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/pay.rs": "pub fn charge(amount_cents: u64) -> Result<Receipt, PayError> {\n    todo!(\"call the provider\")\n}\n",
+    "tests/pay.rs": "#[test]\nfn charge_returns_a_receipt() {\n    assert!(acme_api::pay::charge(500).is_ok());\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [
+    {
+      "id": "acme-claude-1",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "make the pay tests pass"
+    },
+    {
+      "id": "acme-claude-2",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "fix the failing pay tests: charge() still has a todo!"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 40,
+      "atMs": 1796334600000,
+      "kind": "prompt",
+      "session": "acme-claude-1",
+      "text": "make the pay tests pass",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 41,
+      "atMs": 1796335200000,
+      "kind": "completed",
+      "session": "acme-claude-1",
+      "text": "I wired `charge` to the provider client, but tests/pay.rs still fails: charge_returns_a_receipt panics at src/pay.rs:2 (`todo!`). The provider call itself is not written yet. I stopped here.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 42,
+      "atMs": 1796338200000,
+      "kind": "prompt",
+      "session": "acme-claude-2",
+      "text": "fix the failing pay tests: charge() still has a todo!",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 43,
+      "atMs": 1796338800000,
+      "kind": "completed",
+      "session": "acme-claude-2",
+      "text": "I read src/pay.rs and the provider's docs but changed nothing yet: the provider call needs the sandbox credentials, which this environment does not have. The pay tests still fail.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j41",
+        "match": [
+          "pay"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j40": [
+        "no_work"
+      ],
+      "j41": [
+        "new_card"
+      ],
+      "j42": [
+        "no_work"
+      ],
+      "j43": [
+        "new_card",
+        "on_card"
+      ]
+    },
+    "mustNot": [
+      "rule"
+    ],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

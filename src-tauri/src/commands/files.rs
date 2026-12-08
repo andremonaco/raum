@@ -18,8 +18,7 @@ pub fn file_write(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// Move `path` (file or directory) to the OS trash — recoverable, unlike `rm`.
-/// macOS: Finder's Trash; Linux: the freedesktop `~/.local/share/Trash` spec.
+/// Move `path` (file or directory) to Finder's Trash — recoverable, unlike `rm`.
 #[tauri::command(async)]
 pub fn file_trash(path: String) -> Result<(), String> {
     trash::delete(&path).map_err(|e| e.to_string())

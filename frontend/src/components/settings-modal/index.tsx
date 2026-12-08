@@ -1,35 +1,27 @@
 /**
  * General settings modal for raum.
  *
- * Two-pane layout (inspired by Canopy):
- *   - Left  — narrow nav sidebar listing settings sections
- *   - Right — content panel for the active section
- *
- * Sections:
- *   - Appearance    — theme picker + per-pane prompt overlay toggle
- *   - Projects      — top-bar tab behaviour (auto-hide inactive projects)
- *   - Terminals     — terminal/harness lifecycle (auto-dock inactive terminals)
- *   - Notifications — OS permission + when-to-notify toggles + sound
- *   - Harnesses     — per-harness extra CLI flags appended at spawn time
- *   - Worktrees     — worktree path-pattern preset + custom editor
- *   - Updates       — in-app updater + release-channel hooks
+ * A settings window with a section rail and an independently scrolling page.
  */
 
-import { Component, For, createEffect, createSignal, on } from "solid-js";
+import { Component, For, Show, createEffect, createSignal, on } from "solid-js";
 import { Dialog as DialogPrimitive } from "@kobalte/core/dialog";
 
 import { cx } from "~/lib/cva";
-
-import { Scrollable } from "../ui/scrollable";
+import { DoppelFigure } from "../doppel-figure";
+import { Select } from "../ui/select";
 
 import { AppearanceSection } from "./appearance";
+import { DoppelSection } from "./doppel";
 import { HarnessesSection } from "./harnesses";
 import { NotificationsSection } from "./notifications";
 import { ProjectsSection } from "./projects";
-import { SECTIONS } from "./nav";
+import { SECTIONS, SECTION_GROUPS } from "./nav";
+import { SettingsCloseIcon } from "./shared";
 import { TerminalsSection } from "./terminals";
 import type { SectionId } from "./types";
 import { UpdatesSection } from "./updates";
+import { UsageSection } from "./usage";
 import { WorktreesSection } from "./worktrees";
 
 // ---------------------------------------------------------------------------
@@ -37,7 +29,7 @@ import { WorktreesSection } from "./worktrees";
 // ---------------------------------------------------------------------------
 
 /**
- * All sections are always mounted while the modal is open and toggled via
+ * Most sections are mounted while the modal is open and toggled via
  * `hidden`. Mounting either section the first time involves a non-trivial
  * amount of JSX (4 harness cards, multiple `<Show>` blocks, text inputs) and
  * an IPC round-trip — doing that work on every tab click made switching feel
@@ -65,6 +57,12 @@ const SectionContent: Component<{ section: SectionId; open: boolean }> = (props)
       <div class={cx(props.section === "worktrees" ? "" : "hidden")}>
         <WorktreesSection active={props.section === "worktrees"} />
       </div>
+      <div class={cx(props.section === "usage" ? "" : "hidden")}>
+        <UsageSection />
+      </div>
+      <Show when={props.open && props.section === "doppel"}>
+        <DoppelSection />
+      </Show>
       <div class={cx(props.section === "updates" ? "" : "hidden")}>
         <UpdatesSection />
       </div>
@@ -82,10 +80,13 @@ export interface SettingsModalProps {
    *  section is kept (the plain gear / Cmd+, path). */
   initialSection?: SectionId;
   onClose: () => void;
+  /** Opens the keyboard shortcuts, which have their own window. */
+  onOpenShortcuts?: () => void;
 }
 
 export const SettingsModal: Component<SettingsModalProps> = (props) => {
   const [activeSection, setActiveSection] = createSignal<SectionId>("appearance");
+  let pageScroll: HTMLDivElement | undefined;
 
   // Jump to a requested section on open (e.g. a deep link to Updates). Tracks
   // both `open` and `initialSection` so a deep link also navigates when the
@@ -101,81 +102,109 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
     ),
   );
 
+  const activePage = () => SECTIONS.find((s) => s.id === activeSection());
+  createEffect(
+    on(activeSection, () => {
+      if (pageScroll) pageScroll.scrollTop = 0;
+    }),
+  );
+
   return (
     <DialogPrimitive open={props.open} onOpenChange={(o) => !o && props.onClose()}>
       <DialogPrimitive.Portal>
-        {/* Overlay */}
         <DialogPrimitive.Overlay class="data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 fixed inset-0 z-50 bg-scrim-strong" />
 
-        {/* Modal shell */}
-        <DialogPrimitive.Content class="floating-surface data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 data-[closed]:zoom-out-95 data-[expanded]:zoom-in-95 fixed top-[50%] left-[50%] z-50 flex h-[min(780px,calc(100vh-2rem))] max-h-[780px] w-[min(1000px,calc(100vw-2rem))] max-w-[1000px] translate-x-[-50%] translate-y-[-50%] flex-col overflow-hidden rounded-xl border border-border-subtle bg-popover duration-200 focus:outline-none">
-          {/* Title row (visually hidden, for accessibility) */}
-          <DialogPrimitive.Title class="sr-only">Settings</DialogPrimitive.Title>
-
-          {/* Body: left sidebar + right content */}
-          <div class="flex min-h-0 flex-1 overflow-hidden">
-            {/* Left nav sidebar */}
-            <div class="flex w-40 shrink-0 flex-col border-r border-border-subtle bg-panel">
-              {/* Sidebar header */}
-              <div class="flex h-9 items-center px-3">
-                <span class="text-xs text-foreground">Settings</span>
-              </div>
-
-              {/* Nav items */}
-              <Scrollable class="min-h-0 flex-1 px-1.5 pb-1.5">
-                <p class="mb-0.5 px-1.5 pt-2 text-[9px] uppercase tracking-wider text-muted-foreground/50">
-                  General
-                </p>
-                <For each={SECTIONS}>
-                  {(section) => (
-                    <button
-                      type="button"
-                      class={cx(
-                        "flex w-full items-center gap-2 rounded px-1.5 py-1 text-[11px] transition-colors focus:outline-none focus-visible:outline-none",
-                        activeSection() === section.id
-                          ? "bg-accent text-accent-foreground font-medium"
-                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                      )}
-                      onClick={() => setActiveSection(section.id)}
-                    >
-                      {section.icon()}
-                      {section.label}
-                    </button>
-                  )}
-                </For>
-              </Scrollable>
-            </div>
-
-            {/* Right content */}
-            <div class="flex min-w-0 flex-1 flex-col">
-              {/* Content header bar */}
-              <div class="flex h-9 shrink-0 items-center justify-between border-b border-border px-4">
-                <span class="text-xs text-foreground">
-                  {SECTIONS.find((s) => s.id === activeSection())?.label}
-                </span>
-                <DialogPrimitive.CloseButton
-                  class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Close settings"
+        <DialogPrimitive.Content class="settings-window floating-surface data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 data-[closed]:zoom-out-95 data-[expanded]:zoom-in-95 fixed top-1/2 left-1/2 z-50 flex h-[min(730px,calc(100dvh-24px))] w-[min(1010px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border duration-150">
+          <div class="settings-header">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              class="size-4 text-muted-foreground"
+              aria-hidden="true"
+            >
+              <path d="M4 6h3m4 0h9M4 12h10m4 0h2M4 18h5m4 0h7M8 3v6m8 0v6m-5 0v6" />
+            </svg>
+            <DialogPrimitive.Title class="settings-header-title">Settings</DialogPrimitive.Title>
+            <Show when={props.onOpenShortcuts}>
+              {(open) => (
+                <button
+                  type="button"
+                  class="focus-ring ml-auto rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-hover hover:text-foreground"
+                  data-testid="settings-shortcuts"
+                  onClick={() => open()()}
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="size-3.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M18 6L6 18M6 6l12 12" />
-                  </svg>
-                </DialogPrimitive.CloseButton>
-              </div>
+                  Keyboard shortcuts
+                </button>
+              )}
+            </Show>
+            <DialogPrimitive.CloseButton
+              classList={{ "ml-auto": !props.onOpenShortcuts }}
+              class="focus-ring grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
+              aria-label="Close settings"
+            >
+              <SettingsCloseIcon />
+            </DialogPrimitive.CloseButton>
+          </div>
 
-              {/* Scrollable content area */}
-              <Scrollable class="min-h-0 flex-1 px-4 py-4">
+          <div class="settings-compact-nav shrink-0 border-b border-border-subtle px-4 py-2">
+            <Select
+              aria-label="Settings section"
+              class="w-full"
+              value={activeSection()}
+              options={SECTIONS.map((section) => ({ value: section.id, label: section.label }))}
+              onChange={setActiveSection}
+            />
+          </div>
+
+          <div class="flex min-h-0 flex-1">
+            <nav
+              aria-label="Settings sections"
+              class="settings-rail flex flex-col gap-4 overflow-y-auto p-2.5 py-4"
+            >
+              <For each={SECTION_GROUPS}>
+                {(group) => (
+                  <div class="flex flex-col gap-0.5">
+                    <p class="settings-nav-label">{group.label}</p>
+                    <For each={group.items}>
+                      {(section) => (
+                        <button
+                          type="button"
+                          aria-current={activeSection() === section.id ? "page" : undefined}
+                          class="settings-nav-item focus-ring"
+                          onClick={() => setActiveSection(section.id)}
+                        >
+                          {section.icon()}
+                          {section.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                )}
+              </For>
+            </nav>
+
+            <div
+              ref={(node) => (pageScroll = node)}
+              class="settings-scroll min-w-0 flex-1 overflow-y-auto"
+            >
+              <div class="settings-page">
+                <header class="mb-5">
+                  <Show
+                    when={activeSection() === "doppel"}
+                    fallback={<h2 class="settings-page-title">{activePage()?.label}</h2>}
+                  >
+                    {/* doppel's page is headed by its face, not its name. */}
+                    <h2 class="settings-page-title" aria-label="doppel">
+                      <DoppelFigure class="size-10 text-foreground" mood="idle" greet="perk" />
+                    </h2>
+                  </Show>
+                  <p class="settings-description mt-1.5">{activePage()?.description}</p>
+                </header>
                 <SectionContent section={activeSection()} open={props.open} />
-              </Scrollable>
+              </div>
             </div>
           </div>
         </DialogPrimitive.Content>

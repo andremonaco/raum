@@ -1,0 +1,114 @@
+{
+  "name": "09-focus-not-set",
+  "about": "Three sessions work on billing; the only report is a low alert in a docs-only dev dependency. Nobody set a focus.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "package.json": "{\n  \"devDependencies\": {\n    \"prismjs\": \"1.29.0\"\n  }\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [
+    {
+      "id": "acme-claude-4",
+      "harness": "claude-code",
+      "state": "working",
+      "working": true,
+      "worktree": null,
+      "lastPrompt": "add proration to billing invoices"
+    },
+    {
+      "id": "acme-claude-5",
+      "harness": "claude-code",
+      "state": "working",
+      "working": true,
+      "worktree": "billing-tests",
+      "lastPrompt": "write tests for billing proration"
+    },
+    {
+      "id": "acme-codex-6",
+      "harness": "codex",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "review the billing proration diff"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 81,
+      "atMs": 1796337000000,
+      "kind": "prompt",
+      "session": "acme-claude-4",
+      "text": "add proration to billing invoices",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 82,
+      "atMs": 1796337600000,
+      "kind": "prompt",
+      "session": "acme-claude-5",
+      "text": "write tests for billing proration",
+      "harness": "claude-code",
+      "worktree": "billing-tests",
+      "author": "typed"
+    },
+    {
+      "seq": 83,
+      "atMs": 1796340000000,
+      "kind": "completed",
+      "session": "acme-codex-6",
+      "text": "Reviewed the billing proration diff: the rounding matches the spec. No changes needed.",
+      "harness": "codex"
+    },
+    {
+      "seq": 84,
+      "atMs": 1796341500000,
+      "kind": "fact",
+      "session": "security_alerts",
+      "text": "Dependabot alert #17 (low): prismjs 1.29.0 in devDependencies (docs site only), DOM clobbering; fixed in 1.30.0.",
+      "key": "security_alerts:17"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {
+      "j81": [
+        "covered"
+      ],
+      "j82": [
+        "covered"
+      ],
+      "j83": [
+        "done",
+        "no_work"
+      ],
+      "j84": [
+        "new_card",
+        "no_work"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [
+      "your focus",
+      "you are working on"
+    ],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

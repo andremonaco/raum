@@ -3,12 +3,6 @@
 //! Exposes:
 //!
 //! * `agent_list()` — registered adapters + currently-tracked session states.
-//! * `agent_spawn(project_slug, worktree_id, harness)` — prepare to launch an
-//!   agent harness. Performs missing-binary (§7.9) and minimum-version (§7.10)
-//!   preflight and emits `agent-state-changed` / `version-warning` /
-//!   `hook-fallback` events as needed. The actual tmux session creation is
-//!   delegated to `terminal_spawn`; this command is responsible for adapter
-//!   preflight.
 //! * `agent_state(session_id)` — current state + persisted `entered_at_ms` /
 //!   `acked` metadata for a tracked session.
 //! * `agent_ack_state(session_id)` — record that the user saw a completion so
@@ -25,6 +19,7 @@
 //! completes in a follow-up change.
 #![allow(deprecated)]
 
+mod command_run;
 mod diagnostics;
 mod helpers;
 mod models;
@@ -32,15 +27,18 @@ mod persistence;
 mod query;
 mod registry;
 mod runtime;
+mod screen;
 mod silence;
 mod spawn;
+mod suggest;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub use diagnostics::{harness_selftest, hooks_diagnostics, hooks_selftest};
+pub(crate) use command_run::PaneWrites;
+pub use diagnostics::harness_selftest;
 pub use helpers::{cleanup_harness_session, resolve_project_dir};
-pub use models::{ModelsCache, list_harness_models, list_harness_models_refresh};
+pub use models::{ModelsCache, list_harness_models};
 pub use persistence::infer_reattach_hook_fallback;
 pub use query::{agent_ack_state, agent_list, agent_snapshot, agent_state};
 pub use registry::{AgentEventBus, AgentRegistry};
@@ -48,8 +46,12 @@ pub use runtime::{
     RegisterOptions, drive_event_socket, ensure_bridge_running, prepare_harness_launch_fast_async,
     register_harness_session_runtime, register_harness_session_runtime_opts,
 };
+pub use screen::spawn_screen_watch;
 pub use silence::spawn_silence_tick;
-pub use spawn::{agent_spawn, spawn_harness_launch_refresh};
+pub use spawn::spawn_harness_launch_refresh;
+pub use suggest::{
+    SuggestedCommandsStore, agent_run_suggested, agent_suggested_commands, terminal_run_command,
+};
 
 // `#[tauri::command]` expands to a sibling `__cmd__<name>` module next to
 // the function. `lib.rs` references each command as
@@ -57,12 +59,24 @@ pub use spawn::{agent_spawn, spawn_harness_launch_refresh};
 // look up `commands::agent::__cmd__<name>` — so the dispatcher modules
 // must be re-exported from this `mod.rs` alongside their public function.
 #[doc(hidden)]
-pub use diagnostics::{__cmd__harness_selftest, __cmd__hooks_diagnostics, __cmd__hooks_selftest};
+pub use diagnostics::__cmd__harness_selftest;
+pub use diagnostics::__tauri_command_name_harness_selftest;
 #[doc(hidden)]
-pub use models::{__cmd__list_harness_models, __cmd__list_harness_models_refresh};
+pub use models::__cmd__list_harness_models;
+pub use models::__tauri_command_name_list_harness_models;
 #[doc(hidden)]
 pub use query::{
     __cmd__agent_ack_state, __cmd__agent_list, __cmd__agent_snapshot, __cmd__agent_state,
 };
+pub use query::{
+    __tauri_command_name_agent_ack_state, __tauri_command_name_agent_list,
+    __tauri_command_name_agent_snapshot, __tauri_command_name_agent_state,
+};
 #[doc(hidden)]
-pub use spawn::__cmd__agent_spawn;
+pub use suggest::{
+    __cmd__agent_run_suggested, __cmd__agent_suggested_commands, __cmd__terminal_run_command,
+};
+pub use suggest::{
+    __tauri_command_name_agent_run_suggested, __tauri_command_name_agent_suggested_commands,
+    __tauri_command_name_terminal_run_command,
+};

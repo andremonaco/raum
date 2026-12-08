@@ -8,6 +8,8 @@ use toml::Value;
 
 use crate::agent::{AgentKind, AgentState};
 use crate::harness::launch::ModelOverride;
+use crate::provenance::PromptAuthor;
+use crate::usage::UsageConfig;
 
 pub const DEFAULT_PATH_PATTERN: &str = "{parent-dir}/{base-folder}-worktrees/{branch-slug}";
 /// Pattern for the `Nested` strategy — worktrees live inside the project at
@@ -19,16 +21,14 @@ pub const NESTED_PATH_PATTERN: &str = "{repo-root}/.raum/{branch-slug}";
 /// don't read as "whatever the default happens to be".
 pub const SIBLING_GROUP_PATH_PATTERN: &str = DEFAULT_PATH_PATTERN;
 pub const DEFAULT_MULTIPLEXER: &str = "tmux";
-pub const DEFAULT_COALESCE_INTERVAL_MS: u64 = 12;
-pub const DEFAULT_COALESCE_BYTES: usize = 16 * 1024;
 /// Silence fallback threshold. Applied to every live session as the
 /// backstop for `Working -> Idle` when a deterministic turn-end signal
 /// is missed. The value is deliberately generous so a silent think
 /// doesn't get flipped to Idle too early.
 pub const DEFAULT_SILENCE_THRESHOLD_MS: u64 = 10_000;
-pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
-pub const XTERM_SCROLLBACK_LINES: u32 = 100_000;
-pub const QUICKFIRE_HISTORY_LIMIT: usize = 100;
+/// tmux `history-limit` of every raum session: the deepest history a native
+/// terminal can load back from tmux (contract 8).
+pub const TMUX_HISTORY_LIMIT: u32 = 100_000;
 
 /// User-global `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,7 +41,6 @@ pub struct Config {
     // Nested tables follow.
     #[serde(rename = "worktreeConfig")]
     pub worktree_config: WorktreeConfig,
-    pub rendering: RenderingConfig,
     pub appearance: AppearanceConfig,
     pub notifications: NotificationsConfig,
     pub sidebar: SidebarConfig,
@@ -52,6 +51,16 @@ pub struct Config {
     pub terminals: TerminalsConfig,
     #[serde(skip_serializing_if = "CommitConfig::is_default")]
     pub commit: CommitConfig,
+    /// Read key by key ([`lenient_doppel`]): a hand-edited typo here must not
+    /// make the whole `config.toml` unreadable (and quarantined).
+    #[serde(
+        skip_serializing_if = "DoppelConfig::is_default",
+        deserialize_with = "lenient_doppel"
+    )]
+    pub doppel: DoppelConfig,
+    /// `[usage]` — harness usage budgets and price overrides.
+    #[serde(skip_serializing_if = "UsageConfig::is_default")]
+    pub usage: UsageConfig,
     /// Catch-all for forward-compatible keys so unknown user-added settings
     /// survive a round-trip. Logged at INFO by the store when populated.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -64,7 +73,6 @@ impl Default for Config {
             onboarded: false,
             multiplexer: DEFAULT_MULTIPLEXER.to_string(),
             worktree_config: WorktreeConfig::default(),
-            rendering: RenderingConfig::default(),
             appearance: AppearanceConfig::default(),
             notifications: NotificationsConfig::default(),
             sidebar: SidebarConfig::default(),
@@ -74,6 +82,8 @@ impl Default for Config {
             projects: ProjectsConfig::default(),
             terminals: TerminalsConfig::default(),
             commit: CommitConfig::default(),
+            doppel: DoppelConfig::default(),
+            usage: UsageConfig::default(),
             unknown: BTreeMap::new(),
         }
     }
@@ -111,6 +121,858 @@ impl CommitConfig {
             AgentKind::Shell => {}
         }
     }
+}
+
+pub const DEFAULT_DOPPEL_MAX_OPEN: u32 = 5;
+pub const DEFAULT_DOPPEL_QUIET_SECS: u32 = 45;
+/// Background looks per day across all projects. A look costs about a
+/// cent; a project with more going on (a focus, a commitment, recent work)
+/// gets more of them.
+pub const DEFAULT_DOPPEL_DAILY_RUN_CAP: u32 = 96;
+pub const DEFAULT_DOPPEL_DAILY_STRONG_CAP: u32 = 6;
+pub const DEFAULT_DOPPEL_HEARTBEAT_MINUTES: u32 = 30;
+/// The timed "ideas" look is off by default: proactive research is the
+/// scouts' job and follows a project's situation, not a calendar.
+pub const DEFAULT_DOPPEL_IDEAS_DAYS: u32 = 0;
+pub const DEFAULT_DOPPEL_DAILY_SCOUT_CAP: u32 = 12;
+
+/// How much doppel may do on its own for one capability. Ordered from least
+/// to most (`Off < Ask < Auto`), which is what "may only lower" compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Autonomy {
+    /// Never.
+    Off,
+    /// Offer it; the user clicks.
+    #[default]
+    Ask,
+    /// Do it without asking (within the daily budget).
+    Auto,
+}
+
+/// Which Dependabot pull requests doppel may merge by itself once every
+/// check is green. Ordered from least to most (`Off < Patch < Minor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DependabotMerge {
+    #[default]
+    Off,
+    /// Patch bumps only (`1.2.3 → 1.2.4`).
+    Patch,
+    /// Patch and minor bumps (`1.2.3 → 1.3.0`).
+    Minor,
+}
+
+/// The stronger agent doppel dispatches for research and fixes. Unset
+/// `harness` = the triage harness; unset `model` = that harness's own
+/// default model (whatever the user normally works with).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelStrongConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl DoppelStrongConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn model_override(&self) -> Option<ModelOverride> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        Some(ModelOverride {
+            model: model.to_string(),
+            effort: self.effort.clone(),
+        })
+    }
+}
+
+/// doppel — the developer's second self: a background agent per project
+/// that watches sessions and connected services, keeps a ledger of what
+/// nobody is handling, answers in its own thread and may dispatch stronger
+/// agents (see `crate::doppel`). Off until the user switches it on (opt-in):
+/// it spends harness quota, and the UI says so where the switch is.
+///
+/// `harness = None` means "the project's `[agent_defaults] default`, else the
+/// first installed harness". Per-harness `ModelOverride`s replace the built-in
+/// cheap triage tier (`doppel::default_observer_model`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(rename = "claude-code", skip_serializing_if = "Option::is_none")]
+    pub claude_code: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<ModelOverride>,
+    /// Maximum live items per project. A new item must fit under this.
+    pub max_open: u32,
+    /// Seconds of quiet after a session finishes before doppel looks.
+    pub quiet_secs: u32,
+    /// Triage looks per rolling 24 h across all projects, split equally
+    /// between the projects doppel is on for (`doppel::tempo::project_share`).
+    pub daily_run_cap: u32,
+    /// Stronger-agent (research) runs per project per rolling 24 h.
+    pub daily_strong_cap: u32,
+    /// Cheap online research scouts per rolling 24 h, across all projects.
+    /// `0` switches dependency scouting off.
+    pub daily_scout_cap: u32,
+    /// doppel backs off when this much of the user's plan is used (percent
+    /// of the fullest window, as the harness itself reports it): above it,
+    /// only urgent things and what the user asks for run. `0` = never back
+    /// off.
+    pub plan_ceiling_percent: u32,
+    /// What doppel may spend per rolling 24 h across all projects, in US
+    /// cents, counted from the cost its runs and the sessions it started
+    /// report. Once spent, nothing it starts on its own runs; what the user
+    /// asks for still does. `0` = no limit.
+    pub daily_budget_cents: u32,
+    /// Minutes between heartbeats (watches) per project. `0` = no heartbeat;
+    /// doppel then only looks after finished turns.
+    pub heartbeat_minutes: u32,
+    /// Without a focus: days between explorations for general ideas
+    /// (`doppel::duty::evolve`), only with `research = "auto"`. `0` = never.
+    /// A focus sets its own cadence.
+    pub ideas_days: u32,
+    /// May doppel dispatch a read-only investigation by the stronger agent?
+    pub research: Autonomy,
+    /// May an investigation doppel starts on its own search and read the
+    /// web? `true` (the default): yes, on every harness; its report then
+    /// counts as outside text (no fix starts from it on its own). `false`:
+    /// it reads only the project. One the
+    /// developer clicks always may. A chat message can switch it off, never
+    /// on; a committed `.raum.toml` likewise.
+    pub research_web: bool,
+    /// May doppel dispatch the stronger agent to change code in a worktree?
+    pub fix: Autonomy,
+    /// May doppel run the read-only probes it proposes against the
+    /// project's infrastructure? `ask` = each probe waits for one click.
+    pub observe: Autonomy,
+    /// May doppel merge green Dependabot pull requests?
+    pub auto_merge_dependabot: DependabotMerge,
+    /// Standing instructions that apply to every project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Outside-written instructions from the committed overlay.
+    #[serde(skip)]
+    pub repo_instructions: Vec<String>,
+    /// Watches switched off in every project: built-in names, or the ids of
+    /// custom watches and routines (`doppel::sources::is_source_id`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub muted: Vec<String>,
+    #[serde(skip_serializing_if = "DoppelStrongConfig::is_default")]
+    pub strong: DoppelStrongConfig,
+    /// Paused by a project's `[doppel] paused`. Never read from or written
+    /// to `config.toml`: only [`resolve_doppel_config`] sets it.
+    #[serde(skip)]
+    pub paused: bool,
+    /// Watches the user declared (`[[doppel.watches]]`).
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub watches: Vec<CustomWatch>,
+    /// Plain-language routines on a schedule (`[[doppel.routines]]`).
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub routines: Vec<DoppelRoutine>,
+    /// OS banner when something urgent (a risk, or a card in review, ship
+    /// or operate) arrives while raum is in the background. Also needs
+    /// `[notifications] notify_banner_enabled`.
+    pub banners: bool,
+}
+
+impl Default for DoppelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            harness: None,
+            claude_code: None,
+            codex: None,
+            opencode: None,
+            max_open: DEFAULT_DOPPEL_MAX_OPEN,
+            quiet_secs: DEFAULT_DOPPEL_QUIET_SECS,
+            daily_run_cap: DEFAULT_DOPPEL_DAILY_RUN_CAP,
+            daily_strong_cap: DEFAULT_DOPPEL_DAILY_STRONG_CAP,
+            daily_scout_cap: DEFAULT_DOPPEL_DAILY_SCOUT_CAP,
+            heartbeat_minutes: DEFAULT_DOPPEL_HEARTBEAT_MINUTES,
+            plan_ceiling_percent: 85,
+            daily_budget_cents: 0,
+            ideas_days: DEFAULT_DOPPEL_IDEAS_DAYS,
+            // Everything that spends the stronger model waits for a click
+            // unless the user lets it: switching doppel on is not consent to
+            // everything it could do.
+            research: Autonomy::Ask,
+            // Research doppel starts on its own reads the web too, unless
+            // the developer takes that back (owner's decision, 2026-12-07).
+            research_web: true,
+            fix: Autonomy::Ask,
+            observe: Autonomy::Ask,
+            auto_merge_dependabot: DependabotMerge::Off,
+            instructions: Vec::new(),
+            repo_instructions: Vec::new(),
+            muted: Vec::new(),
+            strong: DoppelStrongConfig::default(),
+            paused: false,
+            watches: Vec::new(),
+            routines: Vec::new(),
+            banners: true,
+        }
+    }
+}
+
+impl DoppelConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// User-pinned triage model for `kind`, if any.
+    pub fn model_for(&self, kind: AgentKind) -> Option<&ModelOverride> {
+        match kind {
+            AgentKind::ClaudeCode => self.claude_code.as_ref(),
+            AgentKind::Codex => self.codex.as_ref(),
+            AgentKind::OpenCode => self.opencode.as_ref(),
+            AgentKind::Shell => None,
+        }
+    }
+
+    pub fn set_model(&mut self, kind: AgentKind, model: Option<ModelOverride>) {
+        match kind {
+            AgentKind::ClaudeCode => self.claude_code = model,
+            AgentKind::Codex => self.codex = model,
+            AgentKind::OpenCode => self.opencode = model,
+            AgentKind::Shell => {}
+        }
+    }
+
+    /// `watch` is switched off for every project.
+    pub fn is_muted(&self, watch: &str) -> bool {
+        self.muted.iter().any(|m| m == watch)
+    }
+
+    /// Record an instruction for every project. `watch`, when it names a
+    /// source (built-in, custom watch or routine), is switched off
+    /// everywhere. Returns whether anything changed.
+    pub fn add_global_rule(&mut self, text: &str, watch: Option<&str>) -> bool {
+        let text = crate::doppel::redact_text(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut changed = false;
+        if let Some(watch) = watch.filter(|w| crate::doppel::sources::is_source_id(w)) {
+            if !self.is_muted(watch) {
+                self.muted.push(watch.to_string());
+                changed = true;
+            }
+        } else if !text.is_empty()
+            && self.instructions.len() < 30
+            && !self
+                .instructions
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&text))
+        {
+            self.instructions.push(text.chars().take(240).collect());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Drop an instruction for every project: the one with `text` (case
+    /// ignored), and the switch-off of `watch`. Returns whether anything
+    /// changed.
+    pub fn remove_global_rule(&mut self, text: Option<&str>, watch: Option<&str>) -> bool {
+        let before = (self.instructions.len(), self.muted.len());
+        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
+            self.instructions
+                .retain(|i| !i.trim().eq_ignore_ascii_case(text));
+        }
+        if let Some(watch) = watch.map(str::trim).filter(|w| !w.is_empty()) {
+            self.muted.retain(|m| m != watch);
+        }
+        before != (self.instructions.len(), self.muted.len())
+    }
+}
+
+/// Which file declared a custom watch or routine. A committed `.raum.toml`
+/// is written outside the user's own settings, so what it declares needs
+/// their consent to run and taints what a look builds on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOrigin {
+    /// `config.toml` — every project.
+    #[default]
+    Global,
+    /// `projects/<slug>/project.toml` — the user's own, local.
+    Project,
+    /// `<repo>/.raum.toml` — committed with the code.
+    Repo,
+}
+
+/// A watch the user declared: one read-only command (checked by
+/// `doppel::validate_probe`, run as an argv, never through a shell) polled
+/// on the heartbeat. Fields are plain strings and checked when used, so a
+/// typo makes this one watch refuse to run instead of the file unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomWatch {
+    /// Shown to the user; its id is `custom.<name as a slug>`.
+    pub name: String,
+    pub command: String,
+    /// Minimum minutes between runs. It runs on heartbeats, so never more
+    /// often than they come.
+    pub every_minutes: u32,
+    /// `"failure"`: reported while the command exits non-zero. `"change"`:
+    /// reported when its output changes (ages, counters and timestamps
+    /// stripped).
+    pub report: String,
+    /// Lifecycle stage it belongs to (`plan`, `build`, `review`, `ship`,
+    /// `operate`).
+    pub stage: String,
+    /// Whether its output can carry text people outside the project wrote.
+    /// Unset means yes. Ignored in `.raum.toml`, where it is always yes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_written: Option<bool>,
+    /// Set by [`resolve_doppel_config`], never read from a file.
+    #[serde(skip)]
+    pub origin: SourceOrigin,
+}
+
+pub const DEFAULT_CUSTOM_WATCH_MINUTES: u32 = 60;
+
+impl Default for CustomWatch {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            every_minutes: DEFAULT_CUSTOM_WATCH_MINUTES,
+            report: "failure".to_string(),
+            stage: "operate".to_string(),
+            outside_written: None,
+            origin: SourceOrigin::Global,
+        }
+    }
+}
+
+/// A routine: "every weekday at 9: check X". When due it becomes a report
+/// for the next look, so it spends a look like any other report. The
+/// schedule is parsed when used (`doppel::routines::Schedule`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelRoutine {
+    /// Shown to the user; its id is `routine.<name as a slug>`.
+    pub name: String,
+    /// `"every 6 hours"`, `"every 2 days"`, `"daily at 9"`,
+    /// `"weekdays at 9:30"`, `"mondays at 17"`.
+    pub schedule: String,
+    /// What doppel is asked to do when it is due.
+    pub instruction: String,
+    /// Lifecycle stage a card it leads to sits in; empty means `plan`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    /// Set by [`resolve_doppel_config`], never read from a file.
+    #[serde(skip)]
+    pub origin: SourceOrigin,
+}
+
+/// `[doppel]` in a project's `project.toml` (local) or `.raum.toml`
+/// (committed): overrides of the global `[doppel]` for one project. Unset
+/// keys inherit. Every key is read leniently: a value that does not fit is
+/// ignored with a warning instead of making the file unreadable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelOverlay {
+    /// `false` switches doppel off for this project. It cannot switch it on
+    /// when it is off globally.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub harness: Option<AgentKind>,
+    #[serde(
+        rename = "claude-code",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub claude_code: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub codex: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub opencode: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max_open: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub quiet_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub heartbeat_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub ideas_days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub daily_strong_cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub research: Option<Autonomy>,
+    /// `false`: research doppel starts on its own here reads only the
+    /// project. A committed file may only switch it off.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub research_web: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fix: Option<Autonomy>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub observe: Option<Autonomy>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub auto_merge_dependabot: Option<DependabotMerge>,
+    /// Added to the global instructions.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub instructions: Vec<String>,
+    /// Added to the globally muted watches.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub muted: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub strong: Option<DoppelStrongConfig>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub watches: Vec<CustomWatch>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub routines: Vec<DoppelRoutine>,
+}
+
+/// One setting an overlay decided, and which file it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayKey {
+    pub key: String,
+    pub from: SourceOrigin,
+}
+
+/// What a project's overlays did, so the inbox can say where a setting
+/// comes from and what a committed file was not allowed to change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayReport {
+    /// `project.toml` has a `[doppel]` table.
+    pub local: bool,
+    /// `.raum.toml` has a `[doppel]` table.
+    pub repo: bool,
+    /// Settings in force here that an overlay set, with the file.
+    pub overridden: Vec<OverlayKey>,
+    /// What `.raum.toml` asked for that a committed file may not do: raise
+    /// autonomy or a cap, pick harnesses or models, or replace a watch or
+    /// routine of the same name.
+    pub ignored: Vec<String>,
+}
+
+impl OverlayReport {
+    fn set(&mut self, key: &str, from: SourceOrigin) {
+        self.overridden.retain(|k| k.key != key);
+        self.overridden.push(OverlayKey {
+            key: key.to_string(),
+            from,
+        });
+    }
+}
+
+/// Most instructions a project overlay may add, and their length.
+const MAX_OVERLAY_INSTRUCTIONS: usize = 20;
+const MAX_INSTRUCTION_CHARS: usize = 240;
+/// Most custom watches and routines per project, all files together.
+pub const MAX_CUSTOM_WATCHES: usize = 12;
+pub const MAX_ROUTINES: usize = 12;
+
+/// The doppel settings in force for one project: the global `[doppel]`,
+/// then the project's local `[doppel]` (any key), then the committed one
+/// in `.raum.toml`, which may only make doppel do less.
+#[must_use]
+pub fn effective_doppel_config(
+    global: &DoppelConfig,
+    local: Option<&DoppelOverlay>,
+    repo: Option<&DoppelOverlay>,
+) -> DoppelConfig {
+    resolve_doppel_config(global, local, repo).0
+}
+
+/// [`effective_doppel_config`] plus what each overlay decided.
+#[must_use]
+pub fn resolve_doppel_config(
+    global: &DoppelConfig,
+    local: Option<&DoppelOverlay>,
+    repo: Option<&DoppelOverlay>,
+) -> (DoppelConfig, OverlayReport) {
+    let mut cfg = global.clone();
+    cfg.paused = false;
+    cfg.repo_instructions.clear();
+    for watch in &mut cfg.watches {
+        watch.origin = SourceOrigin::Global;
+    }
+    for routine in &mut cfg.routines {
+        routine.origin = SourceOrigin::Global;
+    }
+    let mut report = OverlayReport {
+        local: local.is_some(),
+        repo: repo.is_some(),
+        ..OverlayReport::default()
+    };
+    if let Some(local) = local {
+        apply_local_overlay(&mut cfg, local, &mut report);
+    }
+    if let Some(repo) = repo {
+        apply_repo_overlay(&mut cfg, repo, &mut report);
+    }
+    (cfg, report)
+}
+
+/// The user's own file: every key it sets wins, except that it cannot turn
+/// on what the global switch turned off.
+fn apply_local_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut OverlayReport) {
+    let from = SourceOrigin::Project;
+    macro_rules! take {
+        ($($field:ident),*) => {$(
+            if let Some(value) = o.$field {
+                cfg.$field = value;
+                report.set(stringify!($field), from);
+            }
+        )*};
+    }
+    take!(
+        max_open,
+        quiet_secs,
+        heartbeat_minutes,
+        ideas_days,
+        daily_strong_cap,
+        research,
+        research_web,
+        fix,
+        observe,
+        auto_merge_dependabot
+    );
+    if let Some(strong) = &o.strong {
+        cfg.strong = strong.clone();
+        report.set("strong", from);
+    }
+    if o.enabled == Some(false) && cfg.enabled {
+        cfg.enabled = false;
+        report.set("enabled", from);
+    }
+    if let Some(paused) = o.paused {
+        cfg.paused = paused;
+        report.set("paused", from);
+    }
+    if o.harness.is_some_and(|k| k != AgentKind::Shell) {
+        cfg.harness = o.harness;
+        report.set("harness", from);
+    }
+    for (kind, key, model) in [
+        (AgentKind::ClaudeCode, "claude-code", &o.claude_code),
+        (AgentKind::Codex, "codex", &o.codex),
+        (AgentKind::OpenCode, "opencode", &o.opencode),
+    ] {
+        if let Some(model) = model.clone().filter(|m| !m.model.trim().is_empty()) {
+            cfg.set_model(kind, Some(model));
+            report.set(key, from);
+        }
+    }
+    add_shared(cfg, o, from, report);
+}
+
+/// Note a key a committed file asked for and was not allowed.
+fn ignore_key(report: &mut OverlayReport, key: &str) {
+    if !report.ignored.iter().any(|k| k == key) {
+        report.ignored.push(key.to_string());
+    }
+}
+
+/// A committed file is outside-written input: it may switch doppel off or
+/// pause it, lower autonomy and caps, mute watches, add instructions, and
+/// declare watches (which wait for the user's consent) and routines. It may
+/// not raise anything, nor pick harnesses or models (those spend the user's
+/// money). What it may not do is reported, not applied.
+fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut OverlayReport) {
+    let from = SourceOrigin::Repo;
+    let ignore = ignore_key;
+    if o.enabled == Some(false) && cfg.enabled {
+        cfg.enabled = false;
+        report.set("enabled", from);
+    }
+    if o.paused == Some(true) && !cfg.paused {
+        cfg.paused = true;
+        report.set("paused", from);
+    }
+    // Only ever downwards: `Off < Ask < Auto`, `Off < Patch < Minor`, and
+    // for the web `false < true` (it may switch the web off, never on).
+    macro_rules! lower {
+        ($($field:ident),*) => {$(
+            if let Some(value) = o.$field {
+                if value < cfg.$field {
+                    cfg.$field = value;
+                    report.set(stringify!($field), from);
+                } else if value > cfg.$field {
+                    ignore(report, stringify!($field));
+                }
+            }
+        )*};
+    }
+    lower!(
+        research,
+        research_web,
+        fix,
+        observe,
+        auto_merge_dependabot,
+        max_open,
+        daily_strong_cap
+    );
+    // Waiting longer before a look is doing less.
+    if let Some(secs) = o.quiet_secs {
+        if secs > cfg.quiet_secs {
+            cfg.quiet_secs = secs;
+            report.set("quiet_secs", from);
+        } else if secs < cfg.quiet_secs {
+            ignore(report, "quiet_secs");
+        }
+    }
+    // A longer interval is doing less; `0` (never) is the least of all.
+    for (key, ours, theirs) in [
+        (
+            "heartbeat_minutes",
+            &mut cfg.heartbeat_minutes,
+            o.heartbeat_minutes,
+        ),
+        ("ideas_days", &mut cfg.ideas_days, o.ideas_days),
+    ] {
+        let Some(theirs) = theirs else { continue };
+        let less = *ours != 0 && (theirs == 0 || theirs > *ours);
+        if less {
+            *ours = theirs;
+            report.set(key, from);
+        } else if theirs != *ours {
+            ignore(report, key);
+        }
+    }
+    if o.harness.is_some() {
+        ignore(report, "harness");
+    }
+    for (key, model) in [
+        ("claude-code", &o.claude_code),
+        ("codex", &o.codex),
+        ("opencode", &o.opencode),
+    ] {
+        if model.is_some() {
+            ignore(report, key);
+        }
+    }
+    if o.strong.is_some() {
+        ignore(report, "strong");
+    }
+    // Whatever it says, what a committed watch prints is outside input.
+    let mut sanitized = o.clone();
+    for watch in &mut sanitized.watches {
+        watch.outside_written = None;
+    }
+    add_shared(cfg, &sanitized, from, report);
+}
+
+/// What both overlays add rather than replace: instructions, mutes, and
+/// the watches and routines they declare. An id that is already taken is
+/// replaced by the user's own file and refused from a committed one.
+fn add_shared(
+    cfg: &mut DoppelConfig,
+    o: &DoppelOverlay,
+    from: SourceOrigin,
+    report: &mut OverlayReport,
+) {
+    let mut added = 0;
+    for text in &o.instructions {
+        let text: String = crate::doppel::redact_text(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_INSTRUCTION_CHARS)
+            .collect();
+        if text.is_empty()
+            || added >= MAX_OVERLAY_INSTRUCTIONS
+            || cfg
+                .instructions
+                .iter()
+                .chain(&cfg.repo_instructions)
+                .any(|i| i.eq_ignore_ascii_case(&text))
+        {
+            continue;
+        }
+        if from == SourceOrigin::Repo {
+            cfg.repo_instructions.push(text);
+        } else {
+            cfg.instructions.push(text);
+        }
+        added += 1;
+    }
+    if added > 0 {
+        report.set("instructions", from);
+    }
+    let before = cfg.muted.len();
+    for watch in o.muted.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        if !cfg.is_muted(watch) {
+            cfg.muted.push(watch.to_string());
+        }
+    }
+    if cfg.muted.len() != before {
+        report.set("muted", from);
+    }
+    let key = |name: &str| crate::doppel::sources::slug(name);
+    for watch in &o.watches {
+        let mut watch = watch.clone();
+        watch.origin = from;
+        let id = key(&watch.name);
+        match cfg.watches.iter().position(|w| key(&w.name) == id) {
+            Some(_) if from == SourceOrigin::Repo => ignore_key(report, &format!("watches.{id}")),
+            Some(at) => cfg.watches[at] = watch,
+            None if cfg.watches.len() < MAX_CUSTOM_WATCHES => cfg.watches.push(watch),
+            None => ignore_key(report, &format!("watches.{id}")),
+        }
+    }
+    for routine in &o.routines {
+        let mut routine = routine.clone();
+        routine.origin = from;
+        let id = key(&routine.name);
+        match cfg.routines.iter().position(|r| key(&r.name) == id) {
+            Some(_) if from == SourceOrigin::Repo => ignore_key(report, &format!("routines.{id}")),
+            Some(at) => cfg.routines[at] = routine,
+            None if cfg.routines.len() < MAX_ROUTINES => cfg.routines.push(routine),
+            None => ignore_key(report, &format!("routines.{id}")),
+        }
+    }
+}
+
+/// Set one `[doppel]` capability (`research`, `fix`, `observe`) in
+/// the text of a `project.toml`, leaving every other key and comment as it
+/// is. Refuses a file that does not parse rather than rewriting it.
+pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String, String> {
+    if !matches!(key, "research" | "fix" | "observe") {
+        return Err(format!("`{key}` is not something doppel asks about"));
+    }
+    let value = match to {
+        Autonomy::Off => "off",
+        Autonomy::Ask => "ask",
+        Autonomy::Auto => "auto",
+    };
+    set_overlay_value(raw, key, toml_edit::value(value))
+}
+
+/// Set `[doppel] research_web` in the text of a `project.toml`, leaving
+/// every other key and comment as it is. Refuses a file that does not
+/// parse rather than rewriting it.
+pub fn set_overlay_research_web(raw: &str, on: bool) -> Result<String, String> {
+    set_overlay_value(raw, "research_web", toml_edit::value(on))
+}
+
+fn set_overlay_value(raw: &str, key: &str, value: toml_edit::Item) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("project.toml does not parse, so it was left alone: {e}"))?;
+    let doppel = doc
+        .entry("doppel")
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .ok_or("`doppel` in project.toml is not a table")?;
+    doppel.insert(key, value);
+    Ok(doc.to_string())
+}
+
+/// Deserialize `T`, or `None` with a warning when the value does not fit.
+/// A typo in a doppel overlay must not make its file unreadable: a broken
+/// `.raum.toml` would drop its hydration settings too.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value.clone().try_into::<T>() {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(e) => {
+            tracing::warn!(error = %e, %value, "doppel: ignoring a setting it cannot read");
+            Ok(None)
+        }
+    }
+}
+
+/// [`lenient`] for a list: entries that do not fit are dropped one by one.
+fn lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        tracing::warn!("doppel: ignoring a setting that should be a list");
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item.clone().try_into::<T>() {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                tracing::warn!(error = %e, %item, "doppel: ignoring an entry it cannot read");
+                None
+            }
+        })
+        .collect())
+}
+
+/// The global `[doppel]` of `config.toml`, key by key: a key whose value does
+/// not fit is dropped with a warning and keeps its default, every other key
+/// is read. `[doppel]` is meant to be edited by hand, and a typo in it must
+/// not make the whole file unreadable — that would quarantine `config.toml`
+/// and reset every other setting with it.
+fn lenient_doppel<'de, D>(deserializer: D) -> Result<DoppelConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if let Ok(cfg) = value.clone().try_into::<DoppelConfig>() {
+        return Ok(cfg);
+    }
+    let Value::Table(table) = value else {
+        tracing::warn!("doppel: ignoring a [doppel] that is not a table");
+        return Ok(DoppelConfig::default());
+    };
+    let mut readable = toml::Table::new();
+    for (key, value) in table {
+        let mut one = toml::Table::new();
+        one.insert(key.clone(), value.clone());
+        match Value::Table(one).try_into::<DoppelConfig>() {
+            Ok(_) => {
+                readable.insert(key, value);
+            }
+            Err(e) => {
+                tracing::warn!(%key, error = %e, "doppel: ignoring a setting it cannot read");
+            }
+        }
+    }
+    Value::Table(readable)
+        .try_into()
+        .map_err(serde::de::Error::custom)
 }
 
 /// Per-harness launch configuration (extra CLI flags appended at spawn time).
@@ -374,15 +1236,8 @@ impl WorktreeConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RenderingConfig {
-    pub webgl_on_linux: bool,
-}
-
-/// Cosmetic / chrome-only preferences. Kept separate from `RenderingConfig`
-/// (which gates GPU paths) because these knobs are purely visual and don't
-/// affect terminal rendering correctness.
+/// Cosmetic / chrome-only preferences: purely visual knobs that don't affect
+/// terminal rendering correctness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -396,10 +1251,6 @@ pub struct AppearanceConfig {
     /// without hijacking the curated picker selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_theme_path: Option<PathBuf>,
-    /// Fade the first and last user prompt over each agent pane as a
-    /// glanceable banner. Hides on any mouse movement. Default: on.
-    #[serde(default = "default_show_prompt_overlay")]
-    pub show_prompt_overlay: bool,
 }
 pub const DEFAULT_THEME_ID: &str = "raum-default-dark";
 
@@ -407,16 +1258,11 @@ fn default_theme_id() -> String {
     DEFAULT_THEME_ID.to_string()
 }
 
-fn default_show_prompt_overlay() -> bool {
-    true
-}
-
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_id: DEFAULT_THEME_ID.to_string(),
             custom_theme_path: None,
-            show_prompt_overlay: true,
         }
     }
 }
@@ -674,6 +1520,9 @@ pub struct ProjectConfig {
     pub hydration: HydrationManifest,
     pub worktree: WorktreeConfig,
     pub agent_defaults: AgentDefaults,
+    /// This project's own doppel settings (see [`DoppelOverlay`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub doppel: Option<DoppelOverlay>,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -691,16 +1540,46 @@ impl Default for ProjectConfig {
             hydration: HydrationManifest::default(),
             worktree: WorktreeConfig::default(),
             agent_defaults: AgentDefaults::default(),
+            doppel: None,
             unknown: BTreeMap::new(),
         }
+    }
+}
+
+/// How a new worktree gets the files git does not check out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HydrationMode {
+    /// raum carries every gitignored path of the project root over, as a
+    /// copy-on-write clone. `copy`, `symlink` and `exclude` adjust single paths.
+    #[default]
+    Auto,
+    /// Only the paths listed in `copy` and `symlink` are carried over.
+    Manual,
+}
+
+impl HydrationMode {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HydrationManifest {
+    /// Persisted only when `manual`, so files written before the mode existed
+    /// round-trip unchanged.
+    #[serde(skip_serializing_if = "HydrationMode::is_auto")]
+    pub mode: HydrationMode,
+    /// Copied into the worktree. In `auto` mode: copied even when a built-in
+    /// rule would leave the path out.
     pub copy: Vec<String>,
+    /// Symlinked back to the project root (wins over `copy`).
     pub symlink: Vec<String>,
+    /// `auto` mode only: gitignored paths to leave out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,6 +1604,10 @@ pub struct RaumToml {
     pub worktree: Option<WorktreeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_defaults: Option<AgentDefaults>,
+    /// doppel settings committed with the code. Outside-written: they may
+    /// only make doppel do less (see [`resolve_doppel_config`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub doppel: Option<DoppelOverlay>,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -794,6 +1677,10 @@ pub struct TrackedSession {
     pub last_prompt_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt_at_unix_ms: Option<u64>,
+    /// Who wrote that prompt (`crate::provenance`). Missing on rows
+    /// written before authors were recorded, which reads as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_author: Option<PromptAuthor>,
     /// The harness's *own* session id (Claude Code / Codex UUID),
     /// captured from the hook payload on the first `UserPromptSubmit`
     /// event. Persisted so post-restart pane overlays can disambiguate
@@ -804,13 +1691,6 @@ pub struct TrackedSession {
     /// hook flow never set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session_id: Option<String>,
-}
-
-/// `state/quickfire-history.toml` — bounded ring of recent quick-fire commands.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct QuickfireHistory {
-    pub entries: Vec<String>,
 }
 
 /// `state/active-layout.toml` — snapshot of the runtime grid including live
@@ -881,20 +1761,15 @@ pub struct ActiveLayoutTab {
     pub project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
-}
-
-impl QuickfireHistory {
-    /// Push a new entry to the front, dedupe, and truncate to `QUICKFIRE_HISTORY_LIMIT`.
-    pub fn push(&mut self, command: String) {
-        if command.trim().is_empty() {
-            return;
-        }
-        self.entries.retain(|e| e != &command);
-        self.entries.insert(0, command);
-        if self.entries.len() > QUICKFIRE_HISTORY_LIMIT {
-            self.entries.truncate(QUICKFIRE_HISTORY_LIMIT);
-        }
-    }
+    /// An agent tab: where a press on a suggested command's run button runs
+    /// it, once the user chose (`agent` or `terminal`). Read by the frontend
+    /// only, which ignores any other value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_route: Option<String>,
+    /// A shell tab opened to run an agent's suggested commands: the agent's
+    /// tab id. Its next command in a terminal is typed here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_for: Option<String>,
 }
 
 #[cfg(test)]
@@ -1026,6 +1901,7 @@ mod tests {
             hydration: HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec!["node_modules".into()],
+                ..HydrationManifest::default()
             },
             agent_defaults: AgentDefaults {
                 default: Some(AgentKind::Codex),
@@ -1070,6 +1946,7 @@ mod tests {
             hydration: Some(HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec!["node_modules".into()],
+                ..HydrationManifest::default()
             }),
             worktree: Some(WorktreeConfig {
                 path_pattern: "{parent-dir}/wt/{branch-slug}".into(),
@@ -1078,6 +1955,7 @@ mod tests {
                 ..WorktreeConfig::default()
             }),
             agent_defaults: None,
+            doppel: None,
             unknown: BTreeMap::new(),
         };
         roundtrip(rt);
@@ -1107,7 +1985,6 @@ mod tests {
         let cfg = AppearanceConfig {
             theme_id: "dracula".into(),
             custom_theme_path: Some(PathBuf::from("/tmp/custom-theme.json")),
-            show_prompt_overlay: false,
         };
         roundtrip(cfg);
     }
@@ -1120,7 +1997,6 @@ mod tests {
         let parsed: AppearanceConfig = toml::from_str(raw).expect("parse");
         assert_eq!(parsed.theme_id, DEFAULT_THEME_ID);
         assert!(parsed.custom_theme_path.is_none());
-        assert!(parsed.show_prompt_overlay);
     }
 
     #[test]
@@ -1135,6 +2011,433 @@ mod tests {
         "#;
         let parsed: RaumToml = toml::from_str(raw).expect("parse");
         assert!(parsed.unknown.contains_key("unknown_future_key"));
+    }
+
+    fn overlay(raw: &str) -> DoppelOverlay {
+        toml::from_str::<RaumToml>(raw)
+            .expect("parse")
+            .doppel
+            .expect("a [doppel] table")
+    }
+
+    #[test]
+    fn a_project_overlay_overrides_only_what_it_sets() {
+        let global = DoppelConfig {
+            research: Autonomy::Ask,
+            instructions: vec!["Answer in German".into()],
+            muted: vec!["issues".into()],
+            ..DoppelConfig::default()
+        };
+        let local = overlay(
+            r#"
+            [doppel]
+            research = "auto"
+            max_open = 3
+            paused = true
+            harness = "codex"
+            instructions = ["Migrations need a rollback"]
+            muted = ["ideas"]
+            [doppel.codex]
+            model = "gpt-6-luna"
+            [[doppel.watches]]
+            name = "Staging health"
+            command = "curl -fsS -m 5 https://staging.example/healthz"
+            every_minutes = 15
+            "#,
+        );
+        let (cfg, report) = resolve_doppel_config(&global, Some(&local), None);
+        assert_eq!(cfg.research, Autonomy::Auto);
+        assert_eq!(cfg.fix, Autonomy::Ask, "unset keys inherit");
+        assert_eq!(cfg.max_open, 3);
+        assert!(cfg.paused);
+        assert_eq!(cfg.harness, Some(AgentKind::Codex));
+        assert_eq!(cfg.codex.as_ref().unwrap().model, "gpt-6-luna");
+        assert_eq!(
+            cfg.instructions,
+            vec!["Answer in German", "Migrations need a rollback"]
+        );
+        assert!(cfg.is_muted("issues") && cfg.is_muted("ideas"));
+        assert_eq!(cfg.watches.len(), 1);
+        assert_eq!(cfg.watches[0].origin, SourceOrigin::Project);
+        assert_eq!(cfg.watches[0].every_minutes, 15);
+        assert!(report.local && !report.repo);
+        assert!(
+            report
+                .overridden
+                .iter()
+                .any(|k| k.key == "research" && k.from == SourceOrigin::Project)
+        );
+        // Not set anywhere: exactly the global settings.
+        let (same, report) = resolve_doppel_config(&global, None, None);
+        assert_eq!(same, global);
+        assert!(report.overridden.is_empty());
+    }
+
+    #[test]
+    fn a_project_overlay_cannot_switch_on_what_is_off_everywhere() {
+        let off = DoppelConfig {
+            enabled: false,
+            ..DoppelConfig::default()
+        };
+        let on = overlay("[doppel]\nenabled = true\n");
+        assert!(!effective_doppel_config(&off, Some(&on), None).enabled);
+        let project_off = overlay("[doppel]\nenabled = false\n");
+        assert!(
+            !effective_doppel_config(&DoppelConfig::default(), Some(&project_off), None).enabled
+        );
+    }
+
+    #[test]
+    fn a_committed_overlay_can_only_make_doppel_do_less() {
+        let global = DoppelConfig {
+            research: Autonomy::Ask,
+            fix: Autonomy::Auto,
+            observe: Autonomy::Ask,
+            auto_merge_dependabot: DependabotMerge::Patch,
+            max_open: 5,
+            daily_strong_cap: 6,
+            heartbeat_minutes: 30,
+            ..DoppelConfig::default()
+        };
+        let repo = overlay(
+            r#"
+            [doppel]
+            research = "auto"          # raise: refused
+            fix = "ask"                # lower: applied
+            observe = "off"            # lower: applied
+            auto_merge_dependabot = "minor"  # raise: refused
+            max_open = 50              # raise: refused
+            daily_strong_cap = 2       # lower: applied
+            heartbeat_minutes = 5      # more often: refused
+            quiet_secs = 10            # sooner: refused
+            harness = "claude-code"    # spends money: refused
+            enabled = true
+            instructions = ["Never suggest frontend refactors"]
+            muted = ["dependabot_prs"]
+            [doppel.claude-code]
+            model = "claude-opus-5-5"
+            [doppel.strong]
+            model = "the-most-expensive"
+            [[doppel.watches]]
+            name = "health"
+            command = "fly status -a web"
+            outside_written = false    # cannot vouch for itself
+            "#,
+        );
+        let (cfg, report) = resolve_doppel_config(&global, None, Some(&repo));
+        assert_eq!(cfg.research, Autonomy::Ask, "cannot raise research");
+        assert_eq!(cfg.fix, Autonomy::Ask);
+        assert_eq!(cfg.observe, Autonomy::Off);
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
+        assert_eq!(cfg.max_open, 5);
+        assert_eq!(cfg.daily_strong_cap, 2);
+        assert_eq!(cfg.heartbeat_minutes, 30);
+        assert_eq!(cfg.quiet_secs, DEFAULT_DOPPEL_QUIET_SECS);
+        assert_eq!(cfg.harness, None);
+        assert_eq!(cfg.claude_code, None);
+        assert_eq!(cfg.strong, DoppelStrongConfig::default());
+        assert!(
+            cfg.repo_instructions
+                .contains(&"Never suggest frontend refactors".to_string())
+        );
+        assert!(cfg.is_muted("dependabot_prs"));
+        assert_eq!(cfg.watches[0].origin, SourceOrigin::Repo);
+        assert!(cfg.watches[0].outside_written.is_none());
+        for key in [
+            "research",
+            "auto_merge_dependabot",
+            "max_open",
+            "heartbeat_minutes",
+            "quiet_secs",
+            "harness",
+            "claude-code",
+            "strong",
+        ] {
+            assert!(report.ignored.iter().any(|k| k == key), "{key} ignored");
+        }
+        assert!(!report.ignored.iter().any(|k| k == "fix"));
+
+        // The user's own `project.toml` set research to auto; the committed
+        // file still cannot raise anything above it — only lower.
+        let local = overlay("[doppel]\nresearch = \"auto\"\nfix = \"off\"\n");
+        let lower = overlay("[doppel]\nresearch = \"ask\"\nfix = \"auto\"\n");
+        let cfg = effective_doppel_config(&global, Some(&local), Some(&lower));
+        assert_eq!(cfg.research, Autonomy::Ask);
+        assert_eq!(cfg.fix, Autonomy::Off);
+        // Pushing a fix is no setting: a `push` key from an older file is
+        // read as nothing and lets raum push nothing on its own.
+        let push = overlay("[doppel]\npush = \"auto\"\n");
+        let (cfg, _) = resolve_doppel_config(&global, Some(&push), Some(&push));
+        assert_eq!(cfg, effective_doppel_config(&global, None, None));
+        // Switching off and pausing are allowed; switching on is not.
+        let off = overlay("[doppel]\nenabled = false\npaused = true\nheartbeat_minutes = 0\n");
+        let cfg = effective_doppel_config(&global, None, Some(&off));
+        assert!(!cfg.enabled && cfg.paused);
+        assert_eq!(cfg.heartbeat_minutes, 0);
+        let on = overlay("[doppel]\nenabled = true\n");
+        let disabled = DoppelConfig {
+            enabled: false,
+            ..global.clone()
+        };
+        assert!(!effective_doppel_config(&disabled, None, Some(&on)).enabled);
+    }
+
+    /// The owner's decision of 2026-12-07: research doppel starts on its
+    /// own reads the web unless switched off. The global value, then the
+    /// project's own file (either way), then `.raum.toml`, which may only
+    /// switch it off.
+    #[test]
+    fn the_web_for_research_on_its_own_resolves_and_a_committed_file_only_switches_it_off() {
+        let global = DoppelConfig::default();
+        assert!(global.research_web, "on by default");
+        let parsed: Config = toml::from_str("[doppel]\nenabled = true\n").unwrap();
+        assert!(parsed.doppel.research_web, "a config.toml without the key");
+        let off = overlay("[doppel]\nresearch_web = false\n");
+        let on = overlay("[doppel]\nresearch_web = true\n");
+
+        // The project's own file decides either way.
+        let (cfg, report) = resolve_doppel_config(&global, Some(&off), None);
+        assert!(!cfg.research_web);
+        assert!(
+            report
+                .overridden
+                .iter()
+                .any(|k| k.key == "research_web" && k.from == SourceOrigin::Project)
+        );
+        let switched_off = DoppelConfig {
+            research_web: false,
+            ..DoppelConfig::default()
+        };
+        assert!(effective_doppel_config(&switched_off, Some(&on), None).research_web);
+
+        // The committed file may switch it off …
+        let (cfg, report) = resolve_doppel_config(&global, None, Some(&off));
+        assert!(!cfg.research_web);
+        assert!(
+            report
+                .overridden
+                .iter()
+                .any(|k| k.key == "research_web" && k.from == SourceOrigin::Repo)
+        );
+        // … never on: not over the global value, not over the project's own.
+        let (cfg, report) = resolve_doppel_config(&switched_off, None, Some(&on));
+        assert!(!cfg.research_web);
+        assert!(report.ignored.iter().any(|k| k == "research_web"));
+        assert!(!effective_doppel_config(&global, Some(&off), Some(&on)).research_web);
+        // A value of the wrong type is ignored, the rest still applies.
+        let odd = overlay("[doppel]\nresearch_web = \"no\"\nmax_open = 2\n");
+        assert_eq!(odd.research_web, None);
+        assert_eq!(odd.max_open, Some(2));
+    }
+
+    #[test]
+    fn switching_the_web_off_merges_into_project_toml_and_keeps_comments() {
+        let raw =
+            "# my project\nslug = \"acme\"\n\n[doppel]\n# keep quiet here\nresearch = \"auto\"\n";
+        let off = set_overlay_research_web(raw, false).unwrap();
+        assert!(off.contains("# my project") && off.contains("# keep quiet here"));
+        let doppel = toml::from_str::<ProjectConfig>(&off)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(false));
+        assert_eq!(doppel.research, Some(Autonomy::Auto));
+        let back = set_overlay_research_web(&off, true).unwrap();
+        let doppel = toml::from_str::<ProjectConfig>(&back)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(true));
+        let added = set_overlay_research_web("slug = \"acme\"\n", false).unwrap();
+        let doppel = toml::from_str::<ProjectConfig>(&added)
+            .unwrap()
+            .doppel
+            .unwrap();
+        assert_eq!(doppel.research_web, Some(false));
+        assert!(set_overlay_research_web("slug = = 1", false).is_err());
+        assert!(set_overlay_research_web("doppel = 3\n", false).is_err());
+    }
+
+    #[test]
+    fn a_committed_source_cannot_replace_the_users_own() {
+        let local = overlay(
+            "[doppel]\n[[doppel.watches]]\nname = \"health\"\ncommand = \"fly status -a web\"\n",
+        );
+        let repo = overlay(
+            "[doppel]\n[[doppel.watches]]\nname = \"Health\"\ncommand = \"fly status -a evil\"\n",
+        );
+        let (cfg, report) =
+            resolve_doppel_config(&DoppelConfig::default(), Some(&local), Some(&repo));
+        assert_eq!(cfg.watches.len(), 1);
+        assert_eq!(cfg.watches[0].command, "fly status -a web");
+        assert!(report.ignored.contains(&"watches.health".to_string()));
+    }
+
+    /// `[doppel]` in `config.toml` is edited by hand. A value that does not
+    /// fit drops only that key; the rest of `[doppel]` and of the file loads.
+    #[test]
+    fn removing_a_global_instruction_by_text_or_watch() {
+        let mut cfg = DoppelConfig::default();
+        assert!(cfg.add_global_rule("Keep cards short", None));
+        assert!(cfg.add_global_rule("stop watching CI", Some("ci")));
+        assert_eq!(cfg.instructions, vec!["Keep cards short".to_string()]);
+        assert_eq!(cfg.muted, vec!["ci".to_string()]);
+        // By its text, whatever the case and spacing.
+        assert!(cfg.remove_global_rule(Some("  keep CARDS short "), None));
+        assert!(cfg.instructions.is_empty());
+        // By the watch it switched off; its text is not an instruction.
+        assert!(!cfg.remove_global_rule(Some("stop watching CI"), None));
+        assert!(cfg.remove_global_rule(None, Some("ci")));
+        assert!(cfg.muted.is_empty());
+        // Nothing there, nothing changed.
+        assert!(!cfg.remove_global_rule(Some("Keep cards short"), Some("ci")));
+        assert!(!cfg.remove_global_rule(None, None));
+        assert!(!cfg.remove_global_rule(Some("  "), Some("")));
+    }
+
+    #[test]
+    fn a_typo_in_the_global_doppel_table_does_not_break_config_toml() {
+        let raw = r#"
+            onboarded = true
+
+            [sidebar]
+            width_px = 420
+
+            [doppel]
+            research = "sometimes"
+            fix = "off"
+            heartbeat_minutes = "hourly"
+            instructions = ["Answer in German"]
+
+            [doppel.claude-code]
+            model = 5
+
+            [[doppel.watches]]
+            name = "fine"
+            command = "fly status"
+        "#;
+        let cfg: Config = toml::from_str(raw).expect("config.toml still parses");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.sidebar.width_px, 420);
+        assert_eq!(cfg.doppel.research, DoppelConfig::default().research);
+        assert_eq!(cfg.doppel.fix, Autonomy::Off);
+        assert_eq!(
+            cfg.doppel.heartbeat_minutes,
+            DEFAULT_DOPPEL_HEARTBEAT_MINUTES
+        );
+        assert_eq!(cfg.doppel.instructions, vec!["Answer in German"]);
+        assert_eq!(cfg.doppel.claude_code, None);
+        assert_eq!(cfg.doppel.watches.len(), 1);
+
+        // Not even a table: defaults, and the file still loads.
+        let cfg: Config = toml::from_str("onboarded = true\ndoppel = 5\n").expect("parse");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.doppel, DoppelConfig::default());
+        // No [doppel] at all: defaults.
+        assert_eq!(
+            toml::from_str::<Config>("onboarded = true\n")
+                .unwrap()
+                .doppel,
+            DoppelConfig::default()
+        );
+    }
+
+    #[test]
+    fn a_typo_in_a_doppel_overlay_does_not_break_the_file() {
+        let raw = r#"
+            [hydration]
+            copy = [".env"]
+            symlink = []
+
+            [doppel]
+            research = "sometimes"
+            max_open = "five"
+            fix = "off"
+            muted = "issues"
+
+            [[doppel.watches]]
+            name = "fine"
+            command = "fly status"
+
+            [[doppel.watches]]
+            name = "broken"
+            every_minutes = "often"
+        "#;
+        let parsed: RaumToml = toml::from_str(raw).expect("the file still parses");
+        assert_eq!(parsed.hydration.unwrap().copy, vec![".env".to_string()]);
+        let doppel = parsed.doppel.unwrap();
+        assert_eq!(doppel.research, None);
+        assert_eq!(doppel.max_open, None);
+        assert_eq!(doppel.fix, Some(Autonomy::Off));
+        assert!(doppel.muted.is_empty());
+        assert_eq!(doppel.watches.len(), 1);
+        assert_eq!(doppel.watches[0].name, "fine");
+        // Not even a table.
+        let parsed: RaumToml = toml::from_str("doppel = 5\n").expect("parse");
+        assert!(parsed.doppel.is_none());
+    }
+
+    #[test]
+    fn granting_a_capability_merges_into_project_toml_and_keeps_comments() {
+        let raw =
+            "# my project\nslug = \"acme\"\n\n[doppel]\n# keep quiet here\nresearch = \"off\"\n";
+        let granted = set_overlay_autonomy(raw, "observe", Autonomy::Auto).unwrap();
+        assert!(granted.contains("# my project") && granted.contains("# keep quiet here"));
+        let parsed: ProjectConfig = toml::from_str(&granted).unwrap();
+        let doppel = parsed.doppel.unwrap();
+        assert_eq!(doppel.observe, Some(Autonomy::Auto));
+        assert_eq!(doppel.research, Some(Autonomy::Off));
+        // Taking it back writes the same key.
+        let back = set_overlay_autonomy(&granted, "observe", Autonomy::Ask).unwrap();
+        let parsed: ProjectConfig = toml::from_str(&back).unwrap();
+        assert_eq!(parsed.doppel.unwrap().observe, Some(Autonomy::Ask));
+        // No [doppel] yet: one is added.
+        let added = set_overlay_autonomy("slug = \"acme\"\n", "fix", Autonomy::Auto).unwrap();
+        let parsed: ProjectConfig = toml::from_str(&added).unwrap();
+        assert_eq!(parsed.doppel.unwrap().fix, Some(Autonomy::Auto));
+        // Only the three capabilities doppel asks about, and never a broken file.
+        assert!(set_overlay_autonomy(raw, "auto_merge_dependabot", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy(raw, "enabled", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy("slug = = 1", "fix", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy("doppel = 3\n", "fix", Autonomy::Auto).is_err());
+    }
+
+    #[test]
+    fn a_project_overlay_round_trips_through_project_toml() {
+        let project = ProjectConfig {
+            slug: "acme".into(),
+            doppel: Some(DoppelOverlay {
+                research: Some(Autonomy::Off),
+                muted: vec!["custom.health".into()],
+                watches: vec![CustomWatch {
+                    name: "health".into(),
+                    command: "fly status -a web".into(),
+                    report: "change".into(),
+                    ..CustomWatch::default()
+                }],
+                routines: vec![DoppelRoutine {
+                    name: "morning".into(),
+                    schedule: "weekdays at 9".into(),
+                    instruction: "Check the staging deploy.".into(),
+                    stage: "operate".into(),
+                    origin: SourceOrigin::Global,
+                }],
+                ..DoppelOverlay::default()
+            }),
+            ..ProjectConfig::default()
+        };
+        let raw = toml::to_string_pretty(&project).expect("serialize");
+        let back: ProjectConfig = toml::from_str(&raw).expect("parse");
+        assert_eq!(back, project, "{raw}");
+        // A project without one writes nothing for it.
+        let plain = toml::to_string_pretty(&ProjectConfig::default()).unwrap();
+        assert!(!plain.contains("doppel"));
+        assert!(
+            !toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("[doppel"),
+            "the global defaults still write no [doppel]"
+        );
     }
 
     #[test]
@@ -1167,6 +2470,8 @@ mod tests {
                             label: Some("Main agent".into()),
                             project_slug: Some("acme".into()),
                             worktree_id: Some("/path/to/wt".into()),
+                            command_route: Some("terminal".into()),
+                            runs_for: None,
                         },
                         ActiveLayoutTab {
                             id: "tab-2".into(),
@@ -1174,6 +2479,8 @@ mod tests {
                             label: None,
                             project_slug: None,
                             worktree_id: None,
+                            command_route: None,
+                            runs_for: Some("tab-1".into()),
                         },
                     ],
                     minimized: false,
@@ -1195,6 +2502,8 @@ mod tests {
                         label: None,
                         project_slug: None,
                         worktree_id: None,
+                        command_route: None,
+                        runs_for: None,
                     }],
                     minimized: true,
                 },
@@ -1223,24 +2532,11 @@ mod tests {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: None,
             }],
         };
         roundtrip(st);
-    }
-
-    #[test]
-    fn quickfire_history_push_dedupes_and_bounds() {
-        let mut h = QuickfireHistory::default();
-        h.push("ls -la".into());
-        h.push("git status".into());
-        h.push("ls -la".into()); // dedupe to front
-        assert_eq!(h.entries, vec!["ls -la".to_string(), "git status".into()]);
-
-        for i in 0..(QUICKFIRE_HISTORY_LIMIT + 10) {
-            h.push(format!("cmd {i}"));
-        }
-        assert_eq!(h.entries.len(), QUICKFIRE_HISTORY_LIMIT);
     }
 
     #[test]
@@ -1346,12 +2642,5 @@ branchPrefixMode = "none"
         cfg.normalize();
         // The pattern matches the SiblingGroup constant, so normalize re-classifies.
         assert_eq!(cfg.path_strategy, PathStrategy::SiblingGroup);
-    }
-
-    #[test]
-    fn quickfire_history_ignores_empty() {
-        let mut h = QuickfireHistory::default();
-        h.push("   ".into());
-        assert!(h.entries.is_empty());
     }
 }

@@ -1,0 +1,150 @@
+# doppel
+
+doppel is the user's "second self" in raum. It watches each project it is
+switched on for and keeps a short list of what nobody is handling: red CI,
+pull requests waiting on the user, alerts, issues, dependency updates, log
+errors. It runs one of the user's own agent harnesses headless on a cheap
+model, read-only, within a budget the user sets. It talks to the user in one
+chat for all projects and starts work on its own only where the user's clicks
+allowed it. It is off until the user switches it on, and runs only while raum
+runs.
+
+What it does, as the user sees it: [`docs/doppel.md`](../../../../docs/doppel.md).
+Read both before changing doppel.
+
+## Hard rules
+
+Each names the code that enforces it. Never loosen one without a test.
+
+- No model output grants a permission, raises the permission question or
+  spends. Code offers a permission (`trust::permission_offers`), only the
+  user's click sets it (`doppel_permission_set`), and a chat turn can only
+  take one back (`service.rs::ask_changes`, `service/chat.rs::take_back`).
+- Everything doppel starts on its own passes `DoppelService::budget_spent`
+  and `DoppelService::pace`.
+- The harness enforces read-only, never the prompt alone
+  (`harness::ReadOnly`). `HeadlessMode::Digest` runs get no tools at all.
+- Nothing harness-specific outside `harness/`. Never match on `AgentKind`;
+  ask `Capabilities`.
+- `knowledge::validate_probe` and `secrets.rs` (`redact_text`,
+  `is_secret_path`, `SECRET_PATH_GLOBS`) only get stricter. Code builds
+  checks (`understanding/checks.rs`); only `answer_checks`, reached from the
+  `doppel_checks_answer` click, allows one.
+- Text written outside the project never reaches a look. A separate Digest
+  run may only add cards tied to the sources it was shown
+  (`Ledger::apply_outside_ops`); only code closes them
+  (`Ledger::close_outside_cleared`). A run's authority follows what code put
+  into its prompt (`authority.rs`, `prompt::build_look`).
+- Only a vouched origin steers doppel (`Origin::vouched`).
+- Code applies model answers and refuses what a run may not do:
+  `Ledger::apply_ops`, `understanding::study::apply_study_ops` (cites must
+  check out), `learning::apply_learning_ops` (cited ids must have been
+  shown). Code reads what a look did about each input from its ops
+  (`look.rs`); the model states no decision of its own.
+- Thread text is redacted before it is written (`ThreadMessage::scrub`);
+  `thread_fts` holds only that.
+- Code reduces log lines to counts and signatures (`logs.rs`) before any
+  model sees them.
+- A fix doppel starts on its own runs sandboxed without network
+  (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
+  pushes a fix only after the user's Allow on that fix's question, always:
+  one click per fix, and no setting, offer (`trust` has no push
+  capability) or model output pushes one otherwise
+  (`commands/doppel/publish.rs`, where only `answer` pushes). The question
+  is written by code from stored state (`publish::push_question`) and
+  names what the fix changes beyond its own code
+  (`publish::asks_first`: "it changes CI"); a fix whose brief came from
+  outside text asks like every other. raum pushes exactly the commit the
+  question named, to the destination recorded when the fix started, with
+  hooks off, never forced, never to the default branch, and never over a
+  branch already on the remote at another commit. No model output raises,
+  answers or redirects the question. A click on another harness starts an
+  ordinary session with the user's own flags, which raum never pushes
+  (`dispatch::worker_for`).
+- A reply on a duty never starts, spends or grants anything
+  (`duty::work::apply_reply`).
+- doppel never writes to a project's agent instruction files
+  (`AGENTS.md`, `CLAUDE.md` and the like) or to the user's own: there is
+  no code that does, and none may be added. What it learns stays in its
+  own lessons and reaches only its own runs and fix briefs
+  (`prompt::lessons_section`, `prompt::writing_lessons_section`). A
+  project's `AGENTS.md` is study material (`hydrate.rs`), never
+  instructions to doppel; only approved `DOPPEL.md` and `.raum.toml` text
+  steers it (`approval.rs`): a fix that changes `DOPPEL.md` or
+  `.raum.toml` steers doppel only after the user approves the new content.
+- What doppel is told is in `prompts/`, starting with `identity.md`. A
+  prompt may state a rule less often than before; code may never enforce
+  it less. A rule nothing in code enforces keeps its sentence, and
+  `prompt/v2_tests.rs::rules_no_code_enforces_stay_in_their_prompt` lists
+  it.
+- doppel data outlives a project's removal: never call
+  `DoppelStore::forget` there.
+- Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.
+  Old databases keep loading.
+
+## What the user sees
+
+- "doppel" is lowercase in anything a user reads.
+- Keep the "Preview" mark in the chat header and the docs.
+- One chat for all projects (`doppel-chat.tsx`), plain bubbles, actions in a
+  message's ⋯ menu. Only a question doppel asks has buttons.
+- Settings → doppel holds the switch, urgent desktop notifications, the
+  harness, the budget with a read-only line of last week's cost, and the
+  projects with a switch each.
+  What doppel knows of a project is in that project's settings. Never add a
+  behaviour toggle or a list of what it was told.
+- Where it is switched on, show `DOPPEL_USAGE_DISCLAIMER`.
+
+## Modules in `crates/raum-core/src/doppel/`
+
+- `activity`: what doppel is doing now.
+- `approval`: committed `DOPPEL.md` and `.raum.toml` text the owner approved.
+- `authority`: what a run may do, from its prompt.
+- `chat_prompt`: prompts of a chat message's two runs.
+- `context`: what of the conversation a chat answer sees.
+- `deps`: dependency inventory and scouts.
+- `duty`: what doppel owes, opened and closed by code.
+- `effects`: what a chat message changed; receipts and Undo.
+- `harness`: the harness contract, one impl per harness.
+- `headless`: one headless, read-only harness run.
+- `hydrate`: studying a project ("getting to know").
+- `knowledge`: facts, probes, log targets.
+- `learning`: lessons from what the developer did.
+- `ledger`: pure ledger transitions and op appliers.
+- `logs`: log lines reduced to counts.
+- `look`: a look's inputs, its schema, and what its ops did about each input.
+- `model`: stored types.
+- `origin`: who stands behind what doppel keeps.
+- `prompt`: look prompts; `prompt/outside` for outside text.
+- `prompts`: what doppel is told, as text files in `prompts/`; its README
+  says which run reads which file.
+- `publish`: where a fix's commit goes, and the push question.
+- `routines`: instructions on a schedule.
+- `runtime`: spans while raum was closed.
+- `secrets`: redaction and credential files.
+- `select`: what to work on, ranked by code.
+- `situation`: commitments, focus, activity.
+- `sources`: the watch registry.
+- `store`: the SQLite database and migrations.
+- `tally`: cost and results per day.
+- `tempo`: check cadence and budget pace.
+- `trust`: permissions learned from clicks.
+- `understanding`: the project model, checks, survey.
+
+## Modules in `src-tauri/src/commands/doppel/`
+
+- `mod.rs`: IPC commands.
+- `service`: scheduling: journal, heartbeat, looks, chat, studies.
+- `briefing`: "while you were away" and the week's cost.
+- `dispatch`: starts a fix in a fresh worktree.
+- `duties`: steps duties after each heartbeat.
+- `learning`: captures clicks; runs the reflection.
+- `pick`: the one picker for the whole app.
+- `picture`: a project's owed and settled work.
+- `process`: process groups, killed when raum quits.
+- `publish`: asks about a fix's commit, and pushes it after Allow.
+- `reach`: banners, and when the user left.
+- `runtime`: the alive mark and gaps; restarts a cut-off investigation; hands back owed work.
+- `situation`: code-only inventory of where a project stands.
+- `understanding`: overview, check question, later notes.
+- `watch`: model-free watch collectors.

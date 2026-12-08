@@ -172,16 +172,14 @@ describe("terminalSurfaceProjection", () => {
     });
   });
 
-  it("routes preview rects to siblings during a drag but pins the source", () => {
+  it("routes every cell to its preview rect while a drag preview shows", () => {
     const source = cell("source", "alpha");
     const sibling = cell("sibling", "alpha");
     const committedSourceRect = rect("source");
     const committedSiblingRect = rect("sibling");
-    // Preview tree projects sibling into a different slot (e.g. it grew to
-    // absorb space the dragged source vacated) and projects the source into
-    // its hover-target slot. Source preview must be ignored — the surface
-    // stays at the committed rect so the CSS ghost transform tracks the
-    // cursor from the original location.
+    // The preview tree projects the sibling into a different slot (it grew to
+    // absorb the space the dragged pane vacated) and the dragged pane into its
+    // landing slot: both surfaces follow, as the native grid's panes do.
     const previewSiblingRect: Rect = { id: "sibling", x: 0, y: 0, w: 9000, h: 9000 };
     const previewSourceRect: Rect = { id: "source", x: 9000, y: 0, w: 1000, h: 1000 };
 
@@ -201,14 +199,29 @@ describe("terminalSurfaceProjection", () => {
         ["sibling", previewSiblingRect],
         ["source", previewSourceRect],
       ]),
-      dragSourceId: "source",
     });
 
     const sourceSurface = surfaces.find((s) => s.cellId === "source");
     const siblingSurface = surfaces.find((s) => s.cellId === "sibling");
 
-    expect(sourceSurface?.rect).toEqual(committedSourceRect);
+    expect(sourceSurface?.rect).toEqual(previewSourceRect);
     expect(siblingSurface?.rect).toEqual(previewSiblingRect);
+    // Without a preview each surface sits at its committed rect.
+    const settled = projectTerminalSurfaces({
+      cells: [source, sibling],
+      activeRectMap: new Map([
+        ["source", committedSourceRect],
+        ["sibling", committedSiblingRect],
+      ]),
+      minimizedPaneIds: new Set(),
+      crossProjectMode: null,
+      projectedSessionIds: [],
+      projectedRectMap: new Map(),
+      terminalById: {},
+      maximizedPaneId: null,
+      previewRectMap: null,
+    });
+    expect(settled.find((s) => s.cellId === "source")?.rect).toEqual(committedSourceRect);
   });
 
   it("lets cross-project projected rects win over drag preview rects", () => {
@@ -226,7 +239,6 @@ describe("terminalSurfaceProjection", () => {
       terminalById: { "session-owner": terminal("session-owner") },
       maximizedPaneId: null,
       previewRectMap: new Map([["owner", preview]]),
-      dragSourceId: null,
     });
 
     expect(surfaces[0].rect).toEqual(projected);
@@ -345,9 +357,29 @@ describe("terminalSurfaceProjection", () => {
         false,
       );
       expect(sameSurfaceDescriptor(base(), { ...base(), initialPrompt: "review" })).toBe(false);
+      expect(sameSurfaceDescriptor(base(), { ...base(), promptAuthor: "doppel" })).toBe(false);
       expect(sameSurfaceDescriptor(base(), { ...base(), modelOverride: { model: "opus" } })).toBe(
         false,
       );
+    });
+
+    it("carries who wrote a tab's initial prompt next to it", () => {
+      const launched = cell("alpha", "alpha", {
+        tabs: [{ id: "tab-alpha", initialPrompt: "Fix it.", promptAuthor: "doppel" }],
+      });
+      const [surface] = projectTerminalSurfaces({
+        cells: [launched],
+        activeRectMap: new Map([["alpha", rect("alpha")]]),
+        minimizedPaneIds: new Set(),
+        crossProjectMode: null,
+        projectedSessionIds: [],
+        projectedRectMap: new Map(),
+        terminalById: {},
+        maximizedPaneId: null,
+      });
+      expect(surface.initialPrompt).toBe("Fix it.");
+      expect(surface.promptAuthor).toBe("doppel");
+      expect(base().promptAuthor).toBeUndefined();
     });
 
     it("notices visibility and maximize changes", () => {

@@ -4,71 +4,14 @@
 //!   * `config_mark_onboarded()` — flip `Config.onboarded` to `true` so the
 //!     wizard never remounts on subsequent launches.
 //!   * `harnesses_check()` — probe harness binaries for the wizard's step 3.
-//!
-//! Plus `os_info` so the wizard can pick the right install/upgrade commands
-//! (Homebrew on macOS vs apt/dnf/pacman/zypper/apk on Linux).
-
-#![allow(dead_code)]
 
 use raum_core::agent::AgentKind;
 use raum_core::config::{ActiveLayoutState, Config, NESTED_PATH_PATTERN};
 use raum_core::harness::launch::ModelOverride;
 use raum_core::prereqs::{self, HarnessReport, PrereqReport};
 use raum_hydration::validate_path_pattern;
-use serde::Serialize;
 
 use crate::state::AppHandleState;
-
-/// Coarse-grained OS info for the onboarding wizard. `family` is always
-/// populated from `cfg!`; `linux_id` is parsed from `/etc/os-release` and
-/// matches the values upstream produces (`ubuntu`, `debian`, `fedora`,
-/// `arch`, `opensuse-tumbleweed`, …). Treat unknown ids as "other Linux".
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OsInfo {
-    pub family: &'static str,
-    pub linux_id: Option<String>,
-    pub linux_id_like: Vec<String>,
-}
-
-#[tauri::command]
-pub fn os_info() -> OsInfo {
-    let family = if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "other"
-    };
-    let (linux_id, linux_id_like) = if family == "linux" {
-        parse_os_release()
-    } else {
-        (None, Vec::new())
-    };
-    OsInfo {
-        family,
-        linux_id,
-        linux_id_like,
-    }
-}
-
-fn parse_os_release() -> (Option<String>, Vec<String>) {
-    let raw = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let mut id = None;
-    let mut id_like = Vec::new();
-    for line in raw.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let v = v.trim().trim_matches('"').to_string();
-        match k.trim() {
-            "ID" => id = Some(v),
-            "ID_LIKE" => id_like = v.split_whitespace().map(str::to_string).collect(),
-            _ => {}
-        }
-    }
-    (id, id_like)
-}
 
 #[tauri::command(async)]
 pub fn config_get(state: tauri::State<'_, AppHandleState>) -> Result<Config, String> {
@@ -258,23 +201,6 @@ pub fn config_set_appearance_theme(
     }
     cfg.appearance.theme_id = next_theme;
     cfg.appearance.custom_theme_path = next_custom;
-    store.write_config(&cfg).map_err(|e| e.to_string())
-}
-
-/// Persist the per-pane prompt-overlay toggle. The overlay fades the
-/// first and last user prompt over each agent pane as a glanceable
-/// banner; some users find it noisy and want it off.
-#[tauri::command(async)]
-pub fn config_set_appearance_show_prompt_overlay(
-    state: tauri::State<'_, AppHandleState>,
-    enabled: bool,
-) -> Result<(), String> {
-    let store = state.config_store.lock().map_err(|e| e.to_string())?;
-    let mut cfg: Config = store.read_config().map_err(|e| e.to_string())?;
-    if cfg.appearance.show_prompt_overlay == enabled {
-        return Ok(());
-    }
-    cfg.appearance.show_prompt_overlay = enabled;
     store.write_config(&cfg).map_err(|e| e.to_string())
 }
 

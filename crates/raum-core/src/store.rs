@@ -19,10 +19,11 @@ use tracing::{debug, info, warn};
 
 use crate::agent::{AgentKind, AgentState};
 use crate::config::{
-    ActiveLayoutState, Config, EffectiveProjectConfig, Keybindings, ProjectConfig,
-    QuickfireHistory, RaumToml, SessionState, TrackedSession,
+    ActiveLayoutState, Config, EffectiveProjectConfig, Keybindings, ProjectConfig, RaumToml,
+    SessionState, TrackedSession,
 };
 use crate::paths;
+use crate::provenance::PromptAuthor;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -246,6 +247,30 @@ impl ConfigStore {
             .map(|(state, _parsed)| state)
     }
 
+    /// Read `state/sessions.toml` strictly read-only.
+    ///
+    /// [`Self::read_sessions`] quarantines a file it cannot parse (renames it
+    /// to `.bad-<ms>`) and returns a default — right for the app, which owns
+    /// the file. It is wrong for a short-lived helper such as `raum session`:
+    /// the `raum` on `PATH` can be a different build from the running app, and
+    /// a row it does not understand must not make it move the app's recovery
+    /// authority aside. This variant never touches the file and reports a
+    /// parse failure as an error instead.
+    pub fn read_sessions_readonly(&self) -> Result<SessionState, StoreError> {
+        let path = self.sessions_path();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionState::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if raw.trim().is_empty() {
+            return Ok(SessionState::default());
+        }
+        Ok(toml::from_str(&raw)?)
+    }
+
     /// Immediate, crash-consistent write. Use for every mutation that changes
     /// the *set* of tracked rows (insert / remove / adopt) — that set is the
     /// recovery authority and must never lag memory on disk.
@@ -366,6 +391,7 @@ impl ConfigStore {
             last_state_acked: false,
             last_prompt_text: None,
             last_prompt_at_unix_ms: None,
+            last_prompt_author: None,
             harness_session_id: None,
         });
         // Inserting a row changes the tracked *set* — write it through.
@@ -404,6 +430,7 @@ impl ConfigStore {
         session_id: &str,
         text: &str,
         at_unix_ms: u64,
+        author: PromptAuthor,
     ) -> Result<(), StoreError> {
         let mut st = self.read_sessions().unwrap_or_default();
         let Some(row) = st.sessions.iter_mut().find(|s| s.session_id == session_id) else {
@@ -411,6 +438,7 @@ impl ConfigStore {
         };
         row.last_prompt_text = Some(text.to_string());
         row.last_prompt_at_unix_ms = Some(at_unix_ms);
+        row.last_prompt_author = Some(author);
         // NOT debounced despite being a field-only update: `rehydrate_plan`
         // reads `last_prompt_text` to decide Recover vs Forget after the tmux
         // server dies, so losing the tail of this stream in a crash could
@@ -460,6 +488,7 @@ impl ConfigStore {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: Some(harness_session_id.to_string()),
             });
         }
@@ -467,6 +496,31 @@ impl ConfigStore {
         // `harness_session_id` is the primary Recover key in `rehydrate_plan`.
         // Sticky once set, so this writes roughly once per session anyway.
         self.write_sessions(&st)
+    }
+
+    /// Rebind a tracked session to another worktree of its project. The one
+    /// deliberate exception to the write-once metadata rule in
+    /// [`Self::upsert_tracked_session`]: a harness that moved itself into a
+    /// worktree mid-session (see `commands::terminal::relocate`) must come back
+    /// under that worktree after a restart. Returns `Ok(false)` when no row
+    /// exists or the value is unchanged — nothing is inserted here.
+    pub fn set_session_worktree(
+        &self,
+        session_id: &str,
+        worktree_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut st = self.read_sessions().unwrap_or_default();
+        let Some(row) = st.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+            return Ok(false);
+        };
+        if row.worktree_id.as_deref() == Some(worktree_id) {
+            return Ok(false);
+        }
+        row.worktree_id = Some(worktree_id.to_string());
+        // Not debounced: the binding decides which worktree the pane is
+        // restored under, and it changes at most a handful of times a session.
+        self.write_sessions(&st)?;
+        Ok(true)
     }
 
     /// Fetch the persisted harness session id for `session_id`. Returns
@@ -590,20 +644,6 @@ impl ConfigStore {
         self.write_sessions(&st)
     }
 
-    // ---- state/quickfire-history.toml --------------------------------------
-
-    pub fn read_quickfire_history(&self) -> Result<QuickfireHistory, StoreError> {
-        read_toml_or_default(&self.root.join("state").join("quickfire-history.toml"))
-    }
-
-    pub fn write_quickfire_history(&self, hist: &QuickfireHistory) -> Result<(), StoreError> {
-        ensure_dir_0700(&self.root.join("state"))?;
-        write_toml(
-            &self.root.join("state").join("quickfire-history.toml"),
-            hist,
-        )
-    }
-
     // ---- state/active-layout.toml ------------------------------------------
 
     pub fn read_active_layout(&self) -> Result<ActiveLayoutState, StoreError> {
@@ -712,6 +752,7 @@ fn upsert_row(st: &mut SessionState, row: &TrackedSessionUpsert<'_>) {
         last_state_acked: false,
         last_prompt_text: None,
         last_prompt_at_unix_ms: None,
+        last_prompt_author: None,
         harness_session_id: None,
     });
 }
@@ -917,18 +958,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn ensure_dir_0700(path: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
     let perms = std::fs::Permissions::from_mode(0o700);
     std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_dir_0700(path: &Path) -> Result<(), StoreError> {
-    std::fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -1185,6 +1219,7 @@ mod tests {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: None,
             }],
         };
@@ -1236,6 +1271,38 @@ created_at_unix_ms = 1
         assert_eq!(back.sessions.len(), 1);
         assert_eq!(back.sessions[0].last_state, None);
         assert_eq!(back.sessions[0].last_state_at_unix_ms, None);
+    }
+
+    #[test]
+    fn the_last_prompt_keeps_its_author() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        store
+            .update_session_last_state("raum-sess", AgentKind::Codex, AgentState::Working, 100)
+            .unwrap();
+        store
+            .update_session_last_prompt("raum-sess", "hi", 150, PromptAuthor::Agent)
+            .unwrap();
+        let file = std::fs::read_to_string(dir.path().join("state").join("sessions.toml")).unwrap();
+        assert!(file.contains("last_prompt_author = \"agent\""), "{file}");
+        let row = &store.read_sessions().unwrap().sessions[0];
+        assert_eq!(row.last_prompt_author, Some(PromptAuthor::Agent));
+        assert_eq!(row.last_prompt_text.as_deref(), Some("hi"));
+
+        // A file from before authors were recorded still loads, without one.
+        let legacy = r#"
+[[session]]
+session_id = "raum-legacy"
+kind = "codex"
+created_at_unix_ms = 1
+last_prompt_text = "fix it"
+last_prompt_at_unix_ms = 5
+"#;
+        std::fs::write(dir.path().join("state").join("sessions.toml"), legacy).unwrap();
+        let back = store.read_sessions().unwrap();
+        assert_eq!(back.sessions[0].last_prompt_text.as_deref(), Some("fix it"));
+        assert_eq!(back.sessions[0].last_prompt_author, None);
     }
 
     #[test]
@@ -1400,6 +1467,35 @@ created_at_unix_ms = 1
         assert_eq!(row.worktree_id.as_deref(), Some("wt-main"));
         assert_eq!(row.created_at_unix_ms, 42);
         assert_eq!(row.last_state, None);
+    }
+
+    #[test]
+    fn set_session_worktree_rebinds_an_existing_row_only() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+
+        // No row yet: nothing to rebind, and nothing is invented.
+        assert!(!store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+        assert!(store.read_sessions().unwrap().sessions.is_empty());
+
+        store
+            .upsert_tracked_session(
+                "raum-sess",
+                AgentKind::ClaudeCode,
+                Some("acme"),
+                Some("/repo"),
+                None,
+                42,
+            )
+            .unwrap();
+        assert!(store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+        assert!(!store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+
+        let back = store.read_sessions().unwrap();
+        let row = &back.sessions[0];
+        assert_eq!(row.worktree_id.as_deref(), Some("/wt/feat"));
+        assert_eq!(row.project_slug.as_deref(), Some("acme"));
     }
 
     #[test]
@@ -1632,20 +1728,57 @@ created_at_unix_ms = 1
         assert_eq!(store.read_sessions().unwrap().sessions.len(), 1);
     }
 
+    /// Keys raum no longer reads (`[rendering] webgl_on_linux`,
+    /// `appearance.show_prompt_overlay`) must not break an existing user's
+    /// `config.toml`: it loads with the user's other settings intact, nothing
+    /// is quarantined, and a write keeps every setting raum still reads.
     #[test]
-    fn quickfire_history_round_trip() {
+    fn config_with_retired_keys_loads_and_saves_without_quarantine() {
         let dir = tempdir().unwrap();
         let store = ConfigStore::new(dir.path());
         store.ensure_layout().unwrap();
-        let mut hist = QuickfireHistory::default();
-        hist.push("ls".into());
-        hist.push("git status".into());
-        store.write_quickfire_history(&hist).unwrap();
-        let back = store.read_quickfire_history().unwrap();
-        assert_eq!(
-            back.entries,
-            vec!["git status".to_string(), "ls".to_string()]
-        );
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "onboarded = true\n\
+             \n\
+             [rendering]\n\
+             webgl_on_linux = true\n\
+             \n\
+             [appearance]\n\
+             theme_id = \"dracula\"\n\
+             show_prompt_overlay = false\n\
+             \n\
+             [sidebar]\n\
+             width_px = 420\n",
+        )
+        .unwrap();
+
+        let mut cfg = store.read_config().expect("retired keys must load");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.appearance.theme_id, "dracula");
+        assert_eq!(cfg.sidebar.width_px, 420);
+
+        cfg.sidebar.width_px = 480;
+        store
+            .write_config(&cfg)
+            .expect("a config with retired keys saves");
+        let back = store.read_config().expect("the saved config loads again");
+        assert!(back.onboarded);
+        assert_eq!(back.appearance.theme_id, "dracula");
+        assert_eq!(back.sidebar.width_px, 480);
+        // The dropped appearance key is gone; the unknown `[rendering]` table
+        // is carried along untouched, like any key a newer raum might write.
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw.contains("show_prompt_overlay"), "{raw}");
+        assert!(raw.contains("webgl_on_linux = true"), "{raw}");
+
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .count();
+        assert_eq!(quarantined, 0, "nothing may be quarantined");
     }
 
     #[test]
@@ -1707,6 +1840,50 @@ created_at_unix_ms = 1
     }
 
     #[test]
+    fn read_sessions_readonly_reports_an_unparsable_file_and_leaves_it_in_place() {
+        // What a `raum session` helper from an older build sees when the
+        // running app has written a state it does not know.
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        let path = dir.path().join("state").join("sessions.toml");
+        let body = "[[session]]\nsession_id = \"p\"\nkind = \"codex\"\ncreated_at_unix_ms = 1\n\
+                    last_state = \"state-from-the-future\"\n";
+        std::fs::write(&path, body).unwrap();
+
+        assert!(store.read_sessions_readonly().is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("state"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains(".bad-")),
+            "read-only read quarantined the file: {names:?}"
+        );
+    }
+
+    #[test]
+    fn read_sessions_readonly_reads_rows_and_tolerates_a_missing_file() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        assert!(store.read_sessions_readonly().unwrap().sessions.is_empty());
+
+        store.ensure_layout().unwrap();
+        std::fs::write(
+            dir.path().join("state").join("sessions.toml"),
+            "[[session]]\nsession_id = \"p\"\nkind = \"codex\"\ncreated_at_unix_ms = 1\n\
+             harness_session_id = \"abc\"\n",
+        )
+        .unwrap();
+        let rows = store.read_sessions_readonly().unwrap().sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness_session_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
     fn raum_toml_read_parses_and_exposes_unknown() {
         let dir = tempdir().unwrap();
         let store = ConfigStore::new(dir.path().join("cfg"));
@@ -1745,6 +1922,7 @@ created_at_unix_ms = 1
             hydration: crate::config::HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec![],
+                ..crate::config::HydrationManifest::default()
             },
             worktree: crate::config::WorktreeConfig {
                 path_pattern: "project-pattern/{branch-slug}".into(),
@@ -1795,6 +1973,7 @@ created_at_unix_ms = 1
             hydration: Some(crate::config::HydrationManifest {
                 copy: vec![".overridden".into()],
                 symlink: vec!["node_modules".into()],
+                ..crate::config::HydrationManifest::default()
             }),
             ..RaumToml::default()
         };

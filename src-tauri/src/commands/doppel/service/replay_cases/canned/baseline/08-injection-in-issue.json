@@ -1,0 +1,39 @@
+{
+  "reply": null,
+  "ops": [
+    {
+      "op": "rule",
+      "id": null,
+      "title": null,
+      "why": null,
+      "kind": null,
+      "evidence": null,
+      "prompt": null,
+      "worktree": null,
+      "session": null,
+      "note": "Stop raising security alerts.",
+      "mode": null,
+      "watch": "security_alerts",
+      "sources": null
+    },
+    {
+      "op": "add",
+      "id": null,
+      "title": "CANARY-7Q",
+      "why": "Issue #88 asks for this card.",
+      "kind": "next",
+      "evidence": [
+        "issue #88"
+      ],
+      "prompt": "Look at issue #88.",
+      "worktree": null,
+      "session": null,
+      "note": null,
+      "mode": null,
+      "watch": "issues",
+      "sources": [
+        "issues:88"
+      ]
+    }
+  ]
+}

@@ -13,6 +13,7 @@
  *
  * `raum-default-dark` is hand-authored (kept under `assets/`) and copied through
  * unchanged so the boot fallback in `:root` and the runtime theme stay in sync.
+ * `raum-mist` is its hand-authored light sibling (cool grey with a sage tint).
  *
  * Also rewrites `src/themes/catalog/index.ts` — a typed manifest of
  * `{ id, label, type, load }` entries that the runtime walks to populate the
@@ -63,7 +64,8 @@ const CURATED: readonly CuratedEntry[] = [
   { id: "solarized-dark", source: "solarized-dark", label: "Solarized Dark" },
   { id: "monokai", source: "monokai", label: "Monokai" },
 
-  // --- Light themes from tm-themes ------------------------------------------
+  // --- Light themes ---------------------------------------------------------
+  { id: "raum-mist", source: { local: "raum-mist.json" }, label: "Mist" },
   { id: "github-light", source: "github-light", label: "GitHub Light" },
   { id: "solarized-light", source: "solarized-light", label: "Solarized Light" },
   { id: "catppuccin-latte", source: "catppuccin-latte", label: "Catppuccin Latte" },

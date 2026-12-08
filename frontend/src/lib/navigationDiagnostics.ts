@@ -1,6 +1,6 @@
 /**
  * Correlated navigation diagnostics: one record per user intent, from the
- * event handler through selection commit, focus readiness and target paint.
+ * event handler through selection commit to the focus being handed over.
  *
  * Framework-independent on purpose (no Solid, no DOM) so the recorder can be
  * driven from stores, components and the window lifecycle alike, and tested
@@ -16,12 +16,7 @@ export type NavigationKind = "project" | "worktree" | "tab" | "pane-focus" | "wi
 
 export type NavigationSource = "mouse" | "keyboard" | "dock" | "notification" | "native";
 
-export type NavigationMilestone =
-  | "handler"
-  | "selection-committed"
-  | "focus-ready"
-  | "target-rendered"
-  | "all-visible-rendered";
+export type NavigationMilestone = "handler" | "selection-committed" | "focus-ready";
 
 export type NavigationResult = "complete" | "superseded" | "recovery" | "timeout";
 
@@ -47,23 +42,8 @@ export interface NavigationRecord {
   result?: NavigationResult;
 }
 
-export type ScopedCounterName =
-  | "addon-dispose"
-  | "addon-install"
-  | "surface-projection"
-  | "fit"
-  | "resize-dispatch"
-  | "snapshot-serialize"
-  | "output-write";
-
-export interface ScopedCounter {
-  count: number;
-  totalMs: number;
-}
-
 export interface NavigationDiagnosticsPayload {
   records: NavigationRecord[];
-  counters: Partial<Record<ScopedCounterName, ScopedCounter>>;
 }
 
 export interface NavigationToken {
@@ -96,10 +76,6 @@ const NO_OP_TOKEN: NavigationToken = { id: 0 };
 
 interface Entry {
   record: NavigationRecord;
-  /** Surface keys still awaited for `all-visible-rendered`; null when unset. */
-  pending: Set<string> | null;
-  /** The focused target; `target-rendered` waits for it, not for any sibling. */
-  focusedKey: string | null;
 }
 
 function round(ms: number): number {
@@ -119,7 +95,6 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
   const inFlight = new Map<number, Entry>();
   let completed: NavigationRecord[] = [];
   let unflushed: NavigationRecord[] = [];
-  const counters = new Map<ScopedCounterName, ScopedCounter>();
   let nextId = 1;
   let lastFlushMs: number | null = null;
   let flushArmed = false;
@@ -155,10 +130,9 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
   }
 
   function flush(): void {
-    if (!sink || (unflushed.length === 0 && counters.size === 0)) return;
-    sink({ records: unflushed, counters: Object.fromEntries(counters) });
+    if (!sink || unflushed.length === 0) return;
+    sink({ records: unflushed });
     unflushed = [];
-    counters.clear();
   }
 
   /** Lazy housekeeping: expire stale intents, then flush at most once a second. */
@@ -201,7 +175,7 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
     if (eventTimeStampMs !== undefined) {
       record.eventDelayMs = round(Math.max(0, at - eventTimeStampMs));
     }
-    inFlight.set(record.id, { record, pending: null, focusedKey: null });
+    inFlight.set(record.id, { record });
     // Oldest intent first: a wedged record must not crowd out live ones.
     if (inFlight.size > MAX_IN_FLIGHT) {
       const oldest = inFlight.values().next().value;
@@ -246,47 +220,12 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
       tick(at);
     },
 
-    /** Surfaces that must paint before `all-visible-rendered` is reached. */
-    expectVisibleTargets(token: NavigationToken, surfaceKeys: string[], focusedKey?: string): void {
-      const entry = inFlight.get(token.id);
-      if (!entry) return;
-      entry.pending = new Set(surfaceKeys);
-      entry.focusedKey = focusedKey ?? null;
-      if (entry.pending.size === 0) {
-        entry.record.milestones["all-visible-rendered"] = round(now() - entry.record.startMs);
-      }
-    },
-
-    markTargetRendered(token: NavigationToken, surfaceKey: string): void {
-      const entry = inFlight.get(token.id);
-      if (!entry) return;
-      const at = now();
-      // A sibling painting first says nothing about the pane the user is
-      // waiting on; only the focused target (when known) sets this milestone.
-      if (entry.focusedKey === null || surfaceKey === entry.focusedKey) {
-        entry.record.milestones["target-rendered"] ??= round(at - entry.record.startMs);
-      }
-      if (!entry.pending) return;
-      entry.pending.delete(surfaceKey);
-      if (entry.pending.size === 0) {
-        entry.record.milestones["all-visible-rendered"] = round(at - entry.record.startMs);
-      }
-    },
-
     finishNavigation(token: NavigationToken, result: NavigationResult): void {
       const entry = inFlight.get(token.id);
       if (!entry) return;
       const at = now();
       complete(entry, result);
       tick(at);
-    },
-
-    countScoped(name: ScopedCounterName, ms = 0): void {
-      if (!enabled) return;
-      const c = counters.get(name) ?? { count: 0, totalMs: 0 };
-      c.count += 1;
-      c.totalMs = round(c.totalMs + ms);
-      counters.set(name, c);
     },
 
     /** Drain now regardless of the once-a-second budget (blur, quit, tests). */
@@ -303,7 +242,6 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
       return {
         inFlight: [...inFlight.values()].map((e) => e.record),
         completed: [...completed],
-        counters: Object.fromEntries(counters),
       };
     },
 
@@ -311,19 +249,15 @@ export function createNavigationDiagnostics(options: NavigationDiagnosticsOption
       inFlight.clear();
       completed = [];
       unflushed = [];
-      counters.clear();
       nextId = 1;
       lastFlushMs = null;
     },
   };
 }
 
-export type NavigationDiagnostics = ReturnType<typeof createNavigationDiagnostics>;
-
 /**
  * Release opt-in: the recorder is on in dev builds and otherwise only when
- * `localStorage["raum:navigation-diagnostics"] === "1"` (the same switch shape
- * as `raum:presentation-policy`). The acceptance runs in
+ * `localStorage["raum:navigation-diagnostics"] === "1"`. The acceptance runs in
  * `openspec/changes/instant-view-switching/measurements/baseline.md` need it.
  */
 function releaseOptIn(): boolean {
@@ -346,11 +280,7 @@ const singleton = createNavigationDiagnostics({
 export const beginNavigation = singleton.beginNavigation;
 export const beginActivation = singleton.beginActivation;
 export const markNavigation = singleton.markNavigation;
-export const expectVisibleTargets = singleton.expectVisibleTargets;
-export const markTargetRendered = singleton.markTargetRendered;
 export const finishNavigation = singleton.finishNavigation;
-export const countScoped = singleton.countScoped;
-export const flushNavigationDiagnostics = singleton.flushNow;
 export const setNavigationDiagnosticsEnabled = singleton.setEnabled;
 export const snapshotNavigationDiagnostics = singleton.snapshotForTests;
 export const __resetNavigationDiagnosticsForTests = singleton.__reset;

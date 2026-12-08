@@ -25,7 +25,8 @@ const RESTART_TOAST_ID = "raum-server-restart";
 
 interface ServerRestartStatus {
   needed: boolean;
-  live_sessions: number;
+  /** Null when tmux did not answer in time: the count is unknown, not 0. */
+  live_sessions: number | null;
 }
 
 /** Guards against a second toast within one launch (e.g. a re-focus check). */
@@ -33,8 +34,7 @@ let shown = false;
 
 /**
  * Check once on boot and, if this install is still on a legacy server, show the
- * notice. Silent on every other install — and on Linux, where the backend
- * always answers `needed: false`.
+ * notice. Silent on every other install.
  */
 export async function maybeShowServerRestartNotice(): Promise<void> {
   if (shown) return;
@@ -51,7 +51,12 @@ export async function maybeShowServerRestartNotice(): Promise<void> {
   // Be specific about the cost. "Your sessions will stop" invites a shrug;
   // "12 running sessions" is a number the user can weigh against their day.
   const n = status.live_sessions;
-  const sessions = n === 1 ? "1 running session" : `${n} running sessions`;
+  const sessions =
+    n === null
+      ? "tmux did not answer, so raum couldn't count them"
+      : n === 1
+        ? "1 running session"
+        : `${n} running sessions`;
 
   toast("Restart the terminal server", {
     id: RESTART_TOAST_ID,

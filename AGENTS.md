@@ -2,22 +2,22 @@
 
 ## What is raum?
 
-**raum** is a lightning-fast, recoverable terminal orchestrator for AI agent harnesses (Claude Code, Codex, OpenCode). Every pseudo-terminal runs inside a tmux session (`-L raum` socket) so the app can crash-restart without killing agents. Built with Tauri v2 (Rust backend), Solid.js (frontend), and xterm.js (terminal renderer). Target platforms: macOS and Linux.
+**raum** is a lightning-fast, recoverable terminal orchestrator for AI agent harnesses (Claude Code, Codex, OpenCode). Every pseudo-terminal runs inside a tmux session (`-L raum` socket) so the app can crash-restart without killing agents. Built with Tauri v2 (Rust backend), Solid.js (frontend), and a native Swift terminal grid (Ghostty) that draws the panes and their terminals above the webview. Target platform: macOS 26 or later (arm64 and x86_64) — macOS only.
 
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
 | Desktop shell | Tauri v2 |
-| Backend language | Rust (edition 2024, MSRV 1.85, stable) |
+| Backend language | Rust (edition 2024, MSRV 1.90, stable) |
 | Frontend framework | Solid.js + TypeScript (ES2022) |
 | Frontend build | Vite + bun |
 | Styling | Tailwind CSS + Kobalte UI primitives + CVA |
-| Terminal renderer | xterm.js (100 000-line scrollback) |
+| Terminal grid + renderer | Swift package `native/RaumTerm` → `libRaumTerm.dylib` (AppKit + Ghostty 1.3.1, built from pinned source with Zig 0.15.2 by `task native:ghostty` and wrapped by `libghostty-spm`'s Swift layer as a local package — no prebuilt Ghostty, pins in `native/ghostty/pins.env`; Xcode 26+ with its Metal Toolchain), shipped in `raum.app/Contents/Frameworks` and loaded at runtime. It draws every pane's frame, header and tabs and a Ghostty terminal for every agent and shell tab with a session. Required: if it is missing or fails to load, raum shows a full-window error screen (reinstall) instead of the grid; there is no web terminal. |
 | Code editor | CodeMirror v6 |
 | Grid layout | custom BSP split-tree grid (`frontend/src/components/terminal-grid/`) |
 | Async runtime | Tokio (full features) |
-| File watching | notify (macOS kqueue) |
+| File watching | notify (FSEvents) |
 | Package manager | bun (frontend), Cargo workspace resolver v2 |
 
 ## Repository Layout
@@ -25,23 +25,30 @@
 ```
 crates/
   raum-core/       # shared types, config model, AgentAdapter trait, state machine
-  raum-tmux/       # tmux session lifecycle, PTY output coalescer (4 ms quiet-gap / 16 ms max-hold / 128 KB flush)
+  raum-tmux/       # tmux session lifecycle, control-mode client, output coalescer (4 ms quiet-gap / 16 ms max-hold / 128 KB flush)
   raum-hydration/  # worktree creation, copy/symlink manifests, path-pattern grammar
   raum-hooks/      # harness hook-script writer, Unix domain IPC socket server
 src-tauri/
   src/
     lib.rs         # Tauri setup + command registration
     state.rs       # AppHandleState (ConfigStore, adapters, …)
-    commands/      # Tauri IPC handlers: agent, config, files, hotkeys, layouts,
-                   #   notifications, project, search, terminal, worktree
+    native_term.rs # loads libRaumTerm.dylib and drives the native grid
+    commands/      # Tauri IPC handlers: agent, config, files, github, hotkeys,
+                   #   notifications, project, review, search, terminal,
+                   #   updater, worktree, …
 frontend/
   src/
     app.tsx        # root component, rehydrates runtime layout from TOML on launch
     stores/        # Solid.js reactive stores (agent, project, terminal, worktree, layout)
     components/    # UI tree: TopRow, Sidebar, TerminalGrid, TerminalPane, OnboardingWizard, …
     lib/           # keymapContext, notificationCenter, helpers
+native/
+  RaumTerm/        # Swift package → libRaumTerm.dylib: native terminal grid; build output in its .build/
+  ghostty/         # Ghostty built from source: pins.env, build.sh, zig.sh, notices.py (THIRD-PARTY-NOTICES); output in its .build/
+  PLAN.md          # native grid contracts and build waves
 docs/              # quickstart, config reference, harness integration, release process
-.github/workflows/ # ci.yml (lint + test), release.yml (release-plz + notarization)
+.github/workflows/ # ci.yml (lint + test, macOS), propose-release.yml (release PR),
+                   #   release.yml (tag, build, notarize, publish, Homebrew cask)
 ```
 
 ## Taskfile — primary entry points
@@ -49,22 +56,33 @@ docs/              # quickstart, config reference, harness integration, release 
 Install the `task` CLI, then:
 
 ```bash
-task install        # bun install --frozen-lockfile (run once, or after lock changes)
-task dev            # cargo tauri dev  (hot reload)
-task build          # cargo tauri build  (release bundle .app / .deb / .AppImage)
+task install        # bun install + fetch fonts (run once after a fresh clone)
+task dev            # native:build, then cargo tauri dev  (hot reload)
+task build          # native:stage, then cargo tauri build  (release bundle .app / .dmg;
+                    #   NATIVE_ARCH=x86_64 builds library and app for Intel)
 
-task check:all      # typecheck + cargo check + clippy + oxlint + taplo + typos + machete
+task native:zig     # once: install the pinned Zig (checksum-verified) into native/ghostty/.build
+task native:ghostty # build Ghostty from pinned source (no-op when current; first step of the three below)
+task native:build   # swift build the native terminal library (strictly at Package.resolved)
+task native:test    # swift test it (also part of test:all)
+task native:stage   # build + stage it for bundling (NATIVE_ARCH=arm64|x86_64)
+task native:load    # load a built library in a fresh process (LIB=…, NATIVE_ARCH=…)
+
+task check:all      # typecheck + cargo check + clippy + oxlint + taplo + shellcheck + actionlint + typos + machete
 task fmt            # rustfmt + oxfmt + taplo (write in place)
 task fmt:check      # same, CI read-only
 
 task test           # vitest (frontend unit tests)
 task test:rust      # cargo test (workspace)
-task test:all       # both
+task test:all       # vitest + cargo test + native:test
 
 task clippy         # cargo clippy -D warnings
 task typecheck      # tsc --noEmit (frontend)
 task lint           # oxlint (frontend)
 task lint:toml      # taplo format --check
+task lint:sh        # shellcheck native/ghostty/*.sh, scripts/**/*.sh
+task lint:actions   # actionlint .github/workflows (shellcheck on run: blocks)
+task lint:tools     # fetch the pinned shellcheck + actionlint (scripts/lint-tools.env, checksum-verified)
 
 task typos          # typos spell-check
 task deps:unused    # cargo-machete
@@ -100,33 +118,46 @@ When `target/` gets too large (Tauri is heavy; 10–30 GB is normal over
 months), `rm -rf target/<subdir>` freely — the subdirs are fully
 isolated, so nuking one doesn't disturb the others.
 
+Most of that growth is one leak: on macOS every incremental rebuild leaves
+the previous set of `.rcgu.o` files in `debug/deps` (split-debuginfo
+`unpacked`), gigabytes a day under agents that rebuild tests all day.
+`task target:prune` (`scripts/prune-stale-objects.sh`) deletes every object no
+binary's debug map still names, without causing a rebuild; `task dev` and
+`task test:rust` run it first.
+
 ## Code Quality & Formatting
 
 - **Rust:** `rustfmt` (edition 2024, `max_width = 100`); clippy pedantic with `unsafe` denied globally
 - **TypeScript/JSX:** oxlint + oxfmt (print width 100, 2-space indent) — replaces ESLint/Prettier
+- **Dropdowns:** never a native `<select>` (its menu is drawn by the system); use `Select` from `frontend/src/components/ui/select.tsx`, and give harness options their monochrome icon (`HARNESS_ICONS`, `mono`)
 - **TOML:** taplo
 - **Spelling:** typos-cli (ignores hex/SHA patterns; project-specific allow-list in `_typos.toml`)
-- **Pre-commit:** prek (Rust-native; configured in `prek.toml`) runs fmt, clippy, machete, deny, taplo, typos, oxlint, oxfmt
+- **Shell scripts / workflows:** shellcheck (`native/ghostty/*.sh`, `scripts/**/*.sh`) and actionlint (`.github/workflows/`), pinned with their archive sha256 in `scripts/lint-tools.env` and fetched into the git-ignored `scripts/.build/lint-tools` on first use (`scripts/lint-tools.sh`); nothing is installed globally
+- **Pre-commit:** prek (Rust-native; configured in `prek.toml`) runs fmt, clippy, machete, deny, taplo, shellcheck, actionlint, typos, oxlint, oxfmt
 
 Install hooks once with `task hooks:install` so the chain runs automatically on commit.
 
 ## Architecture: how the pieces connect
 
-1. **Config & Projects** (`raum-core`) — `ConfigStore` debounces TOML writes (500 ms) and performs atomic file swaps. Projects have worktrees defined in the TOML; config is reloaded by the file-watcher.
-2. **Terminals** (`raum-tmux`) — `TmuxManager` owns the tmux socket. Each pane is a named tmux session. Pane I/O streams through a control-mode tmux client (`tmux -C attach`): tmux delivers the raw pane bytes losslessly (no redraw-compression) and xterm.js is the sole terminal emulator. `RAUM_TERMINAL_TRANSPORT=pty` falls back to the legacy PTY-rendered client. `StreamCoalescer` batches output (flushes on a 4 ms quiet gap, capped at 16 ms max-hold, or 128 KB flush) before forwarding to the Tauri event bus.
+1. **Config & Projects** (`raum-core`) — `ConfigStore` writes TOML synchronously with atomic file swaps; only display-only `sessions.toml` updates are coalesced (500 ms). Projects have worktrees defined in the TOML; config is reloaded by the file-watcher.
+2. **Terminals** (`raum-tmux`) — `TmuxManager` owns the tmux socket. Each pane is a named tmux session. Pane I/O streams through a control-mode tmux client (`tmux -C attach`): tmux delivers the raw pane bytes losslessly (no redraw-compression) and Ghostty, in the native grid, parses them. `StreamCoalescer` batches output (flushes on a 4 ms quiet gap, capped at 16 ms max-hold, or 128 KB flush) before handing it to the native grid (`native_term.rs`) for the sessions a snapshot routes to it; the output of a parked pane is dropped (tmux keeps it). No session output reaches the webview.
 3. **Hook injection** (`raum-hooks`) — `HookScriptWriter` injects `<raum-managed>…</raum-managed>` JSON blocks into harness config files (Claude Code `settings.json`, Codex config, etc.) so hooks survive edits outside raum.
-4. **Worktree hydration** (`raum-hydration`) — copies or symlinks files into new git worktrees using a path-pattern DSL; branch slugs derived from a configurable prefix (none / username / custom).
-5. **Tauri IPC** (`src-tauri/commands/`) — thin handlers that delegate to the four crates via `AppHandleState`. Frontend talks exclusively through `invoke()` calls.
-6. **Frontend** (`frontend/`) — Solid.js stores mirror backend state. `TerminalGrid` is a custom BSP split-tree grid (absolute-positioned persistent panes, drag-and-drop splits/dividers). `TerminalPane` wraps xterm.js and streams PTY output via Tauri events.
+4. **Worktree hydration** (`raum-hydration`) — makes new git worktrees runnable: by default every gitignored path of the project root (dependencies, build output, env files) is cloned copy-on-write into the worktree (`plan.rs` builds the list, `hydrate.rs` applies it with one `clonefile` call per path); a project can adjust single paths or switch to manual copy/symlink lists. For what a clone cannot carry over (Python virtualenvs) an agent writes a `postCreate` script that raum activates and runs in the worktree that prompted it and rewrites when the project later needs more (next to the user's own hook, or a script they edited, it waits for approval instead): `raum-core/src/worktree_setup.rs` holds the instructions and reply parsing, `src-tauri/src/commands/worktree_setup.rs` runs the agent headless and read-only through the harness contract (`HeadlessHarness::unattended_command` with setup-specific flags). Worktree paths come from a path-pattern DSL; branch slugs derived from a configurable prefix (none / username / custom).
+5. **Tauri IPC** (`src-tauri/commands/`) — thin handlers that delegate to the four crates via `AppHandleState`. Frontend talks exclusively through `invoke()` calls. Commands an agent's final reply asks its user to run (`raum-core/src/suggested_commands.rs` parses the reply at each turn end; after a restart, from the harness's transcript) get a run button where they show in its terminal, and run either through the harness's own `!` escape or typed at the prompt of a shell pane below it; the first click asks where, later clicks run there (`commands/agent/suggest.rs`, `command_run.rs`, screen-checked typing in `prompt_delivery.rs`; `docs/harness-integration.md`, "Suggested commands").
+6. **Frontend** (`frontend/`) — Solid.js stores mirror backend state. `TerminalGrid` is a custom BSP split-tree grid; the web layout store owns the layout, and `lib/nativeGrid.ts` publishes it to the native grid as snapshots and turns the grid's events (focus, tabs, splits, pane and tab drags, dividers, maximize) back into store calls. The native grid draws every pane's frame, header, tabs, dividers and terminal. The web keeps, per tab, a `TerminalPane` that draws no terminal but owns spawn, reattach and recovery and the pane's web overlays (find box, in-pane menu, exit and recovery overlays), and per pane an overlay frame (review picker). Files dropped from Finder are taken by the native grid and pasted into the pane's session. `app.tsx` asks `native_grid_status` first and shows the error screen instead of the app when the library did not load.
+7. **doppel** (preview; `raum-core::doppel`, `src-tauri/commands/doppel/`) — the user's "second self". It has its own guide: `crates/raum-core/src/doppel/README.md` (rules and module map) and `docs/doppel.md` (behaviour). Read those before touching it; nothing about doppel is kept in this file.
 
 ## CI
 
 `ci.yml` runs on every push to `main` and on PRs:
-- **hooks job** (ubuntu): prek full suite (format, clippy, lint, typos, deps)
-- **rust job** (matrix: macOS ARM64/x86_64, Linux x86_64/ARM64): `cargo build --locked` + `cargo test`
+- **hooks job** (`macos-26`): prek full suite (format, clippy, lint, typos, deps) — on macOS so clippy compiles the macOS-only code
+- **rust job** (`macos-26`, arm64): `cargo build --locked` + `cargo test`
+- **native job** (`macos-26`, Xcode pinned by `XCODE_VERSION`): builds Ghostty from source (`task native:ghostty`, cached under its build key: pins, scripts, licence texts, Xcode version and build), builds and tests `native/RaumTerm`, stages it for arm64 and x86_64 (`task native:stage`) and loads each staged library (`task native:load`, x86_64 under Rosetta). On pull requests it runs only when `native/`, `Taskfile.yml`, `ci.yml` or `src-tauri/src/native_term.rs` changed (the `changes` job); on pushes to `main` always
 - **frontend job** (ubuntu): `tsc --noEmit` + vitest
 
-`release.yml` uses release-plz to open a release PR and, on merge, creates a GitHub Release + builds signed/notarized macOS bundles and Linux deb/AppImage.
+Every action is pinned to a full commit SHA with its version as a trailing comment (`uses: <action>@<sha> # vX.Y.Z`; `dtolnay/rust-toolchain` pins a `stable` branch commit and passes `toolchain: stable`), and downloaded tools (Task, prek) are pinned by version and sha256. Never use a tag or branch ref; `.github/dependabot.yml` bumps the pins monthly in one `chore(ci)` PR.
+
+`propose-release.yml` opens (or refreshes) the `chore(release): vX.Y.Z` PR from the conventional commits since the last tag. Merging it makes `release.yml` tag the release (release-plz), build signed and notarized macOS bundles for arm64 and x86_64 with the native library inside, verify them (including loading the bundled library, the x86_64 one also on an Intel runner) before uploading anything, write `latest.json`, publish the GitHub Release and bump the Homebrew cask. `release.yml` run by hand with `dry_run` builds, signs, notarizes and verifies a branch without tagging or publishing. See `docs/release.md`.
 
 ## Key constants
 
@@ -136,9 +167,14 @@ Install hooks once with `task hooks:install` so the chain runs automatically on 
 | Coalesce max-hold | 16 ms | `raum-tmux` |
 | Flush threshold | 131 072 bytes | `raum-tmux` |
 | Silence threshold (default) | 10 000 ms | `raum-core` |
-| Config write debounce | 500 ms | `raum-core` |
-| xterm scrollback | 10 000-line resident window, grows by 10 000 per top-scroll load from tmux, max 100 000 | frontend (`scrollbackConfig.ts`) |
-| Quickfire history | 100 entries | frontend |
+| Worktree status recompute gap | 2 × last compute, 200 ms – 2 s; at least 5 s while unfocused | `src-tauri` (`commands/worktree/status_service.rs`) |
+| Status git timeout | 30 s | `src-tauri` (`commands/worktree/status.rs`) |
+| Concurrent `gh` processes | 4 | `src-tauri` (`commands/github/gh.rs`) |
+| Pull-request poll | one query per repository; 10 s building / 90 s settled / 5 min no PR | `src-tauri` (`commands/github/pr_service.rs`) |
+| `sessions.toml` display-update coalescing | 500 ms | `raum-core` (`store.rs`) |
+| tmux `history-limit` | 100 000 lines | `raum-core` (`TMUX_HISTORY_LIMIT`) |
+| Native terminal history | newest 10 000 rows seeded from tmux, +10 000 per scroll to the top, up to the `history-limit` | `src-tauri` (`commands/terminal/native_seed.rs`) |
+| Pane parking (native terminal released) | after 30 000 ms hidden | frontend (`terminal-grid/surfaces.tsx`) |
 
 ## Dependencies & Licensing
 

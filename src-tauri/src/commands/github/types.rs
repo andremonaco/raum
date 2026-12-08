@@ -11,7 +11,9 @@
 //! `StatusContext`, discriminated by `__typename`, and the frontend should
 //! never have to care about that. [`normalise_checks`] flattens both into one
 //! [`Check`] list, and [`rollup_of`] reduces that list to the single glyph the
-//! sidebar chip renders.
+//! sidebar chip renders. The batched GraphQL read (`pr_batch`) converts its
+//! answer into the same [`RawPr`] first, so both paths normalise through one
+//! function.
 
 use serde::{Deserialize, Serialize};
 
@@ -281,9 +283,16 @@ pub(super) struct RawPr {
     pub mergeable: String,
     pub merge_state_status: String,
     pub status_check_rollup: Vec<RawCheck>,
-    /// Only the length is used; the per-commit payload is skipped on decode.
-    pub commits: Vec<serde::de::IgnoredAny>,
+    /// gh's `commits` array, counted; the per-commit payload is skipped on
+    /// decode.
+    #[serde(rename = "commits", deserialize_with = "seq_len")]
+    pub commit_count: usize,
     pub updated_at: String,
+}
+
+/// The length of a JSON array (`null` reads as empty), without keeping it.
+fn seq_len<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    Option::<Vec<serde::de::IgnoredAny>>::deserialize(d).map(|items| items.map_or(0, |v| v.len()))
 }
 
 /// A `statusCheckRollup` item. GitHub returns a union of `CheckRun` and
@@ -410,7 +419,7 @@ pub(super) struct RawDeploymentStatus {
 }
 
 /// Accept `null` where a `String` is expected and read it as empty.
-fn null_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+pub(super) fn null_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Option::<String>::deserialize(d).map(Option::unwrap_or_default)
 }
 
@@ -418,6 +427,14 @@ fn null_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
 
 fn some_unless_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
+}
+
+/// A check-run timestamp, or `None` when the run has not reached that point.
+/// `gh` exports a missing time as Go's zero time (`0001-01-01T00:00:00Z`)
+/// rather than null or an empty string; read as a real date it would make a
+/// queued check look started and a running one look finished in year 1.
+fn check_time(s: String) -> Option<String> {
+    (!s.is_empty() && !s.starts_with("0001-01-01T")).then_some(s)
 }
 
 /// Bucket for a `CheckRun`: anything that has not completed is pending,
@@ -478,8 +495,8 @@ pub(super) fn normalise_checks(raw: Vec<RawCheck>) -> Vec<Check> {
                     bucket: check_run_bucket(&r.status, &r.conclusion),
                     url: some_unless_empty(r.details_url),
                     workflow: some_unless_empty(r.workflow_name),
-                    started_at: some_unless_empty(r.started_at),
-                    completed_at: some_unless_empty(r.completed_at),
+                    started_at: check_time(r.started_at),
+                    completed_at: check_time(r.completed_at),
                     description: some_unless_empty(r.description),
                 }
             }
@@ -559,7 +576,7 @@ impl RawPr {
             checks,
             checks_summary,
             rollup,
-            commit_count: self.commits.len(),
+            commit_count: self.commit_count,
             updated_at: self.updated_at,
         }
     }

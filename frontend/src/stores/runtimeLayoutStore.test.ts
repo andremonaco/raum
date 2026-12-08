@@ -18,6 +18,7 @@ import {
   openActiveLayoutSaveGate,
   scheduleActiveSave,
   undoLayout,
+  isPaneMinimized,
   addCellTab,
   clearMaximize,
   compactTree,
@@ -30,11 +31,10 @@ import {
   maximizeAnim,
   maximizedPaneId,
   isTabAlive,
-  isTabPendingReset,
-  markTabPendingReset,
   removePane,
   removeCellTab,
   removeTabsBySessionId,
+  relocateSessionPane,
   runtimeLayoutStore,
   setActiveTabId,
   placedSessionIds,
@@ -46,7 +46,6 @@ import {
   moveCellTab,
   detachCellTab,
   restorePane,
-  setSessionId,
   setSplitRatios,
   setSplitRatiosByBoundary,
   setTabLabel,
@@ -54,10 +53,10 @@ import {
   setTabSessionId,
   splitFocusedOrRoot,
   splitPane,
-  swapPanes,
   tileAll,
   toggleMaximize,
   movePaneToEdge,
+  movePaneToRootEdge,
   type PaneContent,
   type RuntimeCell,
 } from "./runtimeLayoutStore";
@@ -144,20 +143,6 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(runtimeLayoutStore.cells[0].w).toBe(LAYOUT_UNIT);
   });
 
-  it("swapPanes exchanges content without changing layout", () => {
-    splitPane(pane("a"), null, "right");
-    splitPane(pane("b"), "a", "right");
-    const before = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x, w: c.w }));
-    swapPanes("a", "b");
-    const after = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x, w: c.w }));
-    // Same x/w for each slot, just with swapped ids.
-    expect(after.length).toBe(before.length);
-    for (let i = 0; i < before.length; i++) {
-      expect(after[i].x).toBe(before[i].x);
-      expect(after[i].w).toBe(before[i].w);
-    }
-  });
-
   it("movePaneToEdge moves a pane beside another without losing panes", () => {
     splitPane(pane("a"), null, "right");
     splitPane(pane("b"), "a", "right");
@@ -165,17 +150,6 @@ describe("runtimeLayoutStore (BSP)", () => {
     movePaneToEdge("a", "c", "bottom");
     const ids = runtimeLayoutStore.cells.map((c) => c.id).sort();
     expect(ids).toEqual(["a", "b", "c"]);
-  });
-
-  it("setSessionId updates the active tab of the targeted cell only", () => {
-    splitPane(pane("a"), null, "right");
-    splitPane(pane("b"), "a", "right");
-    setSessionId("b", "sess-123");
-    const bCell = runtimeLayoutStore.cells.find((c) => c.id === "b")!;
-    const activeTab = bCell.tabs.find((t) => t.id === bCell.activeTabId);
-    expect(activeTab?.sessionId).toBe("sess-123");
-    const aCell = runtimeLayoutStore.cells.find((c) => c.id === "a")!;
-    expect(aCell.tabs[0].sessionId).toBeUndefined();
   });
 
   it("setTabSessionId updates a specific tab's sessionId", () => {
@@ -303,43 +277,6 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(isTabAlive("missing-pane", firstTabId)).toBe(false);
   });
 
-  it("markTabPendingReset flags the tab; flag survives until tab/pane removal", () => {
-    splitPane(pane("a"), null, "right");
-    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
-    expect(isTabPendingReset("a", firstTabId)).toBe(false);
-    markTabPendingReset("a", firstTabId);
-    expect(isTabPendingReset("a", firstTabId)).toBe(true);
-    // Independent tabs don't share the flag.
-    const secondTabId = addCellTab("a");
-    expect(isTabPendingReset("a", secondTabId)).toBe(false);
-    expect(isTabPendingReset("a", firstTabId)).toBe(true);
-  });
-
-  it("removeCellTab clears the pending-reset flag for the removed tab", () => {
-    splitPane(pane("a"), null, "right");
-    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
-    addCellTab("a");
-    markTabPendingReset("a", firstTabId);
-    removeCellTab("a", firstTabId);
-    // The tab is gone, but the pending-reset registry must not retain stale
-    // entries — otherwise a future tab reusing the same id would inherit a
-    // bogus "pending" status.
-    expect(isTabPendingReset("a", firstTabId)).toBe(false);
-  });
-
-  it("removePane clears pending-reset flags for all tabs in the pane", () => {
-    splitPane(pane("a"), null, "right");
-    splitPane(pane("b"), "a", "right");
-    const aTab = runtimeLayoutStore.cells.find((c) => c.id === "a")!.tabs[0].id;
-    addCellTab("a");
-    const aTab2 = runtimeLayoutStore.cells.find((c) => c.id === "a")!.tabs[1].id;
-    markTabPendingReset("a", aTab);
-    markTabPendingReset("a", aTab2);
-    removePane("a");
-    expect(isTabPendingReset("a", aTab)).toBe(false);
-    expect(isTabPendingReset("a", aTab2)).toBe(false);
-  });
-
   it("removeTabsBySessionId removes stale session tabs from the persisted layout", () => {
     setRuntimeLayout([
       cell("a", {
@@ -387,6 +324,17 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(runtimeLayoutStore.cells[0].activeTabId).toBe(firstTabId);
   });
 
+  it("setActiveTabId ignores a tab the pane no longer has", () => {
+    splitPane(pane("a"), null, "right");
+    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
+    const secondTabId = addCellTab("a");
+    // The native grid reports a select on a tab closed since it drew it.
+    removeCellTab("a", secondTabId);
+    setActiveTabId("a", secondTabId);
+    expect(runtimeLayoutStore.panes.a.activeTabId).toBe(firstTabId);
+    expect(runtimeLayoutStore.cells[0].activeTabId).toBe(firstTabId);
+  });
+
   it("toggleMaximize flips and clearMaximize resets", () => {
     splitPane(pane("a"), null, "right");
     toggleMaximize("a");
@@ -406,9 +354,9 @@ describe("runtimeLayoutStore (BSP)", () => {
     toggleMaximize("a");
     expect(maximizeAnim()).toBe(true);
 
-    // Outlasts the 180 ms spring transition so the surface stays glued to the
-    // chrome through the overshoot tail.
-    vi.advanceTimersByTime(180);
+    // Outlasts the whole choreography: the 320 ms `--pane-zoom` travel and the
+    // siblings' delayed fade-in (100 ms + 220 ms).
+    vi.advanceTimersByTime(320);
     expect(maximizeAnim()).toBe(true);
 
     vi.advanceTimersByTime(60);
@@ -707,6 +655,30 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(runtimeLayoutStore.cells.find((c) => c.id === "a")?.tabs).toHaveLength(1);
   });
 
+  it("restorePane drops maximize so the restored pane is on screen", () => {
+    splitPane(pane("a"), null, "right");
+    splitPane(pane("b"), "a", "right");
+    minimizePane("a");
+    setFocusedPaneId("b");
+    toggleMaximize("b");
+    restorePane("a");
+    expect(maximizedPaneId()).toBeNull();
+    expect(runtimeLayoutStore.cells.map((c) => c.id).sort()).toEqual(["a", "b"]);
+  });
+
+  it("restorePane gives the pane a roomy root slot in a crowded grid", () => {
+    // Four equal columns; splitting the focused one would leave a 12.5% sliver.
+    splitPane(pane("a"), null, "right");
+    for (const id of ["b", "c", "d", "e"]) splitPane(pane(id), null, "right");
+    minimizePane("e");
+    setFocusedPaneId("a");
+    restorePane("e");
+    const cell = runtimeLayoutStore.cells.find((c) => c.id === "e");
+    expect(cell?.w).toBe(0.4 * LAYOUT_UNIT);
+    expect(cell?.h).toBe(LAYOUT_UNIT);
+    expect(runtimeLayoutStore.cells).toHaveLength(5);
+  });
+
   it("restorePane installs the pane as root when the tree is empty", () => {
     splitPane(pane("a"), null, "right");
     minimizePane("a");
@@ -715,6 +687,50 @@ describe("runtimeLayoutStore (BSP)", () => {
     restorePane("a");
     expect(runtimeLayoutStore.cells.map((c) => c.id)).toEqual(["a"]);
     expect(minimizedPaneIds().has("a")).toBe(false);
+  });
+
+  // ── relocateSessionPane (harness moved into another worktree) ───────────
+  it("relocateSessionPane rebinds a single-tab pane to the new worktree", () => {
+    splitPane(
+      pane("a", { kind: "claude-code", projectSlug: "p", worktreeId: "/repo" }),
+      null,
+      "right",
+    );
+    setTabSessionId("a", runtimeLayoutStore.cells[0].tabs[0].id, "raum-a1");
+
+    expect(relocateSessionPane("raum-a1", "/repo-wt/feat")).toBe("a");
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo-wt/feat");
+    expect(runtimeLayoutStore.panes.a.tabs[0].worktreeId).toBe("/repo-wt/feat");
+    expect(runtimeLayoutStore.cells[0].worktreeId).toBe("/repo-wt/feat");
+  });
+
+  it("relocateSessionPane splits a shared tab out and leaves its siblings behind", () => {
+    splitPane(
+      pane("a", { kind: "claude-code", projectSlug: "p", worktreeId: "/repo" }),
+      null,
+      "right",
+    );
+    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
+    setTabSessionId("a", firstTabId, "raum-a1");
+    setTabSessionId("a", addCellTab("a"), "raum-a2");
+
+    const movedTo = relocateSessionPane("raum-a1", "/repo-wt/feat");
+    expect(movedTo).not.toBeNull();
+    expect(movedTo).not.toBe("a");
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo");
+    expect(runtimeLayoutStore.panes.a.tabs.map((t) => t.sessionId)).toEqual(["raum-a2"]);
+    const moved = runtimeLayoutStore.panes[movedTo!];
+    expect(moved.worktreeId).toBe("/repo-wt/feat");
+    expect(moved.projectSlug).toBe("p");
+    // Same tab id → the surface keyed on it stays mounted.
+    expect(moved.tabs.map((t) => t.id)).toEqual([firstTabId]);
+    expect(runtimeLayoutStore.cells.map((c) => c.id).sort()).toEqual(["a", movedTo!].sort());
+  });
+
+  it("relocateSessionPane ignores sessions that are not in the layout", () => {
+    splitPane(pane("a", { kind: "claude-code", worktreeId: "/repo" }), null, "right");
+    expect(relocateSessionPane("raum-unknown", "/repo-wt/feat")).toBeNull();
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo");
   });
 
   // ── minimizeTab (per-tab auto-dock extraction) ──────────────────────────
@@ -955,6 +971,67 @@ describe("layout undo (Contract B)", () => {
     expect(runtimeLayoutStore.cells[0].w).toBe(LAYOUT_UNIT);
   });
 
+  it("splits a chosen sibling and restores the original focus on undo", () => {
+    splitPane(pane("a"), null, "right");
+    splitPane(pane("b"), "a", "right");
+    setFocusedPaneId("a");
+    const previous = runtimeLayoutStore.cells.map(({ id, x, y, w, h }) => ({ id, x, y, w, h }));
+    splitFocusedOrRoot(pane("c"), "top", "b");
+    setFocusedPaneId("c");
+    expect(runtimeLayoutStore.cells.find((cell) => cell.id === "a")).toMatchObject(previous[0]);
+    expect(runtimeLayoutStore.cells.find((cell) => cell.id === "c")).toMatchObject({
+      x: LAYOUT_UNIT / 2,
+      y: 0,
+      h: LAYOUT_UNIT / 2,
+    });
+    undoLayout();
+    expect(focusedPaneId()).toBe("a");
+    expect(runtimeLayoutStore.cells).toMatchObject(previous);
+  });
+
+  it("undo docks a pane that holds a session instead of hiding it", () => {
+    // `b` is created after the snapshot undo restores. Its session must stay
+    // reachable: out of the grid, but in the dock — never in neither.
+    splitFocusedOrRoot(pane("a"));
+    setFocusedPaneId("a");
+    splitFocusedOrRoot(
+      pane("b", { tabs: [{ id: "tab-b", sessionId: "session-b" }], activeTabId: "tab-b" }),
+    );
+
+    undoLayout();
+    expect(runtimeLayoutStore.cells.map((c) => c.id)).toEqual(["a"]);
+    expect(isPaneMinimized("b")).toBe(true);
+    expect(placedSessionIds().has("session-b")).toBe(true);
+  });
+
+  it("a spawn that resolves after undo docks its pane instead of hiding the session", () => {
+    // Split off a new pane, undo before its spawn returns, then the spawn lands.
+    splitFocusedOrRoot(pane("a"));
+    setFocusedPaneId("a");
+    splitFocusedOrRoot(pane("b"));
+    undoLayout();
+    expect(isPaneMinimized("b")).toBe(false);
+
+    setTabSessionId("b", "tab-b", "session-b");
+    expect(isPaneMinimized("b")).toBe(true);
+    expect(placedSessionIds().has("session-b")).toBe(true);
+  });
+
+  it("setting a session on a pane in the grid does not dock it", () => {
+    splitFocusedOrRoot(pane("a"));
+    setTabSessionId("a", "tab-a", "session-a");
+    expect(isPaneMinimized("a")).toBe(false);
+  });
+
+  it("undo leaves a pane without a session out of the dock", () => {
+    splitFocusedOrRoot(pane("a"));
+    setFocusedPaneId("a");
+    splitFocusedOrRoot(pane("b"));
+
+    undoLayout();
+    expect(isPaneMinimized("b")).toBe(false);
+  });
+
   it("undoLayout reverses a removePane back to the prior layout", () => {
     splitPane(pane("a"), null, "right");
     splitPane(pane("b"), "a", "right");
@@ -971,14 +1048,14 @@ describe("layout undo (Contract B)", () => {
     expect(ids).toContain("b");
   });
 
-  it("undoLayout reverses a swap", () => {
+  it("undoLayout reverses a movePaneToRootEdge", () => {
     splitPane(pane("a"), null, "right");
     splitPane(pane("b"), "a", "right");
-    const beforeSwap = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x }));
-    swapPanes("a", "b");
+    const before = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x, y: c.y }));
+    movePaneToRootEdge("b", "top");
     undoLayout();
-    const afterUndo = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x }));
-    expect(afterUndo).toEqual(beforeSwap);
+    const afterUndo = runtimeLayoutStore.cells.map((c) => ({ id: c.id, x: c.x, y: c.y }));
+    expect(afterUndo).toEqual(before);
   });
 
   it("undoLayout reverses a movePaneToEdge", () => {
@@ -995,13 +1072,14 @@ describe("layout undo (Contract B)", () => {
   it("undo history is bounded and drains cleanly", () => {
     splitPane(pane("a"), null, "right");
     splitPane(pane("b"), "a", "right");
-    // Fire many history-recording mutations. `swapPanes` snapshots on every
-    // call, so it both grows the stack and is a no-op-free way to exceed the
-    // cap. The history stack is internally capped (LAYOUT_HISTORY_LIMIT = 50);
-    // from the outside we can only observe that undo keeps working and that
-    // draining the stack always terminates.
+    // Fire many history-recording mutations. `movePaneToEdge` snapshots on
+    // every call while both panes are in the tree, so flipping `a` from one
+    // side of `b` to the other grows the stack past the cap. The history stack
+    // is internally capped (LAYOUT_HISTORY_LIMIT = 50); from the outside we
+    // can only observe that undo keeps working and that draining the stack
+    // always terminates.
     for (let i = 0; i < 80; i++) {
-      swapPanes("a", "b");
+      movePaneToEdge("a", "b", i % 2 === 0 ? "right" : "left");
     }
     expect(canUndoLayout()).toBe(true);
     // Draining the whole capped stack must terminate (guard caps the loop well
@@ -1033,9 +1111,9 @@ describe("layout undo (Contract B)", () => {
   it("closing a pane is not undoable (session is gone), but prior moves still are", () => {
     splitPane(pane("a"), null, "right");
     splitPane(pane("b"), "a", "right");
-    swapPanes("a", "b"); // records history
+    movePaneToEdge("a", "b", "bottom"); // records history
     removePane("b"); // close is destructive/final — must NOT record history
-    // Undo skips the (non-recorded) close and reverses the swap; the closed
+    // Undo skips the (non-recorded) close and reverses the move; the closed
     // pane stays gone — we never resurrect a leaf pointing at a dead session.
     expect(undoLayout()).toBe(true);
     expect(runtimeLayoutStore.cells.some((c) => c.id === "b")).toBe(false);

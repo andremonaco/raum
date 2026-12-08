@@ -11,9 +11,6 @@ import { createSignal } from "solid-js";
 const [hidden, setHidden] = createSignal(false);
 
 export const sidebarHidden = hidden;
-export function setSidebarHidden(next: boolean): void {
-  setHidden(next);
-}
 export function toggleSidebarHidden(): void {
   setHidden((v) => !v);
 }

@@ -177,6 +177,46 @@ async fn wait_for_http(
     }
 }
 
+/// Append `text` to a *running* OpenCode TUI's prompt box, without
+/// submitting it.
+///
+/// Split from [`submit_opencode_tui_prompt`] so the caller (`raum session
+/// send`) can look at the pane between the two steps and decline to submit —
+/// the append lands next to whatever the user had already typed.
+///
+/// # Errors
+/// Returns a message when the TUI's server is unreachable or rejects the call.
+pub async fn append_opencode_prompt(base_url: &str, port: u16, text: &str) -> Result<(), String> {
+    let client = shared_client().ok_or_else(|| "HTTP client unavailable".to_string())?;
+    let resp = client
+        .post(format!("{base_url}:{port}/tui/append-prompt"))
+        .json(&json!({ "text": text }))
+        .send()
+        .await
+        .map_err(|e| format!("OpenCode is not reachable on port {port}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("OpenCode append-prompt returned {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// Submit whatever is in a running OpenCode TUI's prompt box.
+///
+/// # Errors
+/// Returns a message when the TUI's server is unreachable or rejects the call.
+pub async fn submit_opencode_tui_prompt(base_url: &str, port: u16) -> Result<(), String> {
+    let client = shared_client().ok_or_else(|| "HTTP client unavailable".to_string())?;
+    let resp = client
+        .post(format!("{base_url}:{port}/tui/submit-prompt"))
+        .send()
+        .await
+        .map_err(|e| format!("OpenCode submit-prompt failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("OpenCode submit-prompt returned {}", resp.status()));
+    }
+    Ok(())
+}
+
 /// Fire one append-then-submit pair. Best-effort; logs and swallows
 /// errors so the caller can keep retrying.
 async fn publish_brief(client: &reqwest::Client, base_url: &str, port: u16, brief: &str) {

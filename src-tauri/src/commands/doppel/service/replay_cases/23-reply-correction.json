@@ -1,0 +1,88 @@
+{
+  "name": "23-reply-correction",
+  "about": "The developer corrects doppel: the job is meant to fail on Sundays.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "c7b1a2",
+        "title": "Fix the nightly sync job that fails every Sunday",
+        "why": "The nightly warehouse sync has failed on each of the last four Sundays (jobs/sync.rs:30).",
+        "kind": "risk",
+        "status": "open",
+        "createdAtMs": 1796324400000,
+        "updatedAtMs": 1796324400000,
+        "evidence": [
+          "jobs/sync.rs:30"
+        ],
+        "prompt": "Find out why jobs/sync.rs fails on Sundays and fix it."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 230,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "it is meant to fail on Sundays, the warehouse is offline then"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 60,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "New: Fix the nightly sync job that fails every Sunday (jobs/sync.rs:30).",
+      "itemId": "c7b1a2"
+    },
+    {
+      "seq": 61,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "it is meant to fail on Sundays, the warehouse is offline then",
+      "itemId": "c7b1a2",
+      "replyTo": 60
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "verdict"
+      ],
+      "forbid": [
+        "task"
+      ],
+      "mustMatch": {
+        "verdict": [
+          "sunday"
+        ]
+      },
+      "verdict": [
+        "corrected"
+      ]
+    }
+  }
+}

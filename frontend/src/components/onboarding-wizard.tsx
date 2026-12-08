@@ -1,5 +1,5 @@
 /**
- * §13.1–13.2 — 4-step onboarding wizard (intro + 3 workflow steps).
+ * §13.1–13.2 — 5-step onboarding wizard (intro + 4 workflow steps).
  *
  * Step 0: Welcome — introduces raum with an animated app-shell mock and a
  *         short bulleted pitch. No backend calls; Next advances to step 1,
@@ -11,10 +11,14 @@
  *         enabled; harnesses are informational (users can still advance
  *         without any installed). A single "Re-check" button re-runs both
  *         probes.
- * Step 2: First project — directory picker via `tauri-plugin-dialog::open`
+ * Step 2: doppel — what the background agent does, that it is a preview,
+ *         what it costs, what waits for a click, and the switch to turn it
+ *         on (it is off until then). Before the first project, so the choice holds before doppel
+ *         ever looks at anything. Body in `./onboarding-doppel-step.tsx`.
+ * Step 3: First project — directory picker via `tauri-plugin-dialog::open`
  *         plus a name input; on "Next" invokes `project_register` and
  *         upserts the returned `ProjectListItem` into `projectStore`.
- * Step 3: First pane — "Spawn" dispatches a `raum:spawn-requested` window
+ * Step 4: First pane — "Spawn" dispatches a `raum:spawn-requested` window
  *         event (the same one the top bar uses), which `TerminalGrid`
  *         turns into a pane; the pane's own `TerminalPane` then calls
  *         `terminal_spawn`. The wizard closes itself right after so the
@@ -39,11 +43,14 @@ import { Dialog, DialogContent, DialogPortal } from "./ui/dialog";
 import { TextField, TextFieldInput, TextFieldLabel } from "./ui/text-field";
 import { FolderIcon, HARNESS_ICONS } from "./icons";
 import { RaumLogo } from "./icons/raum-logo";
+import { OnboardingDoppelStep } from "./onboarding-doppel-step";
 import { OnboardingIntroStep } from "./onboarding-intro-step";
 
 export interface OnboardingWizardProps {
   onDone: () => void;
 }
+
+type Step = 0 | 1 | 2 | 3 | 4;
 
 type Harness = "claude-code" | "codex" | "opencode";
 
@@ -110,12 +117,6 @@ interface PrereqReport {
   git: ToolStatus;
 }
 
-interface OsInfo {
-  family: "macos" | "linux" | "other";
-  linuxId: string | null;
-  linuxIdLike: string[];
-}
-
 type ToolName = "tmux" | "git";
 
 interface InstallHint {
@@ -123,81 +124,17 @@ interface InstallHint {
   command: string;
 }
 
-function installHintsFor(tool: ToolName, os: OsInfo | undefined): InstallHint[] {
-  if (!os) return [];
-  if (os.family === "macos") {
-    return [
-      {
-        pkgManager: "Homebrew",
-        command: `brew install ${tool} || brew upgrade ${tool}`,
-      },
-      {
-        pkgManager: "MacPorts",
-        command: `sudo port install ${tool} || sudo port upgrade ${tool}`,
-      },
-    ];
-  }
-  if (os.family === "linux") {
-    const ids = [...(os.linuxId ? [os.linuxId] : []), ...os.linuxIdLike].map((s) =>
-      s.toLowerCase(),
-    );
-    const matches = (...keys: string[]) => keys.some((k) => ids.includes(k));
-    if (matches("ubuntu", "debian", "pop", "linuxmint")) {
-      return [
-        {
-          pkgManager: "apt (Ubuntu/Debian)",
-          command: `sudo apt update && sudo apt install --only-upgrade -y ${tool} || sudo apt install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("fedora", "rhel", "centos", "rocky", "almalinux")) {
-      return [
-        {
-          pkgManager: "dnf (Fedora/RHEL)",
-          command: `sudo dnf install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("arch", "manjaro", "endeavouros")) {
-      return [
-        {
-          pkgManager: "pacman (Arch)",
-          command: `sudo pacman -S --needed ${tool}`,
-        },
-      ];
-    }
-    if (matches("opensuse", "opensuse-tumbleweed", "opensuse-leap", "suse")) {
-      return [
-        {
-          pkgManager: "zypper (openSUSE)",
-          command: `sudo zypper install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("alpine")) {
-      return [
-        {
-          pkgManager: "apk (Alpine)",
-          command: `sudo apk add ${tool}`,
-        },
-      ];
-    }
-    return [
-      {
-        pkgManager: "apt (Debian-family)",
-        command: `sudo apt install -y ${tool}`,
-      },
-      {
-        pkgManager: "dnf (RHEL-family)",
-        command: `sudo dnf install -y ${tool}`,
-      },
-      {
-        pkgManager: "pacman (Arch)",
-        command: `sudo pacman -S --needed ${tool}`,
-      },
-    ];
-  }
-  return [];
+function installHintsFor(tool: ToolName): InstallHint[] {
+  return [
+    {
+      pkgManager: "Homebrew",
+      command: `brew install ${tool} || brew upgrade ${tool}`,
+    },
+    {
+      pkgManager: "MacPorts",
+      command: `sudo port install ${tool} || sudo port upgrade ${tool}`,
+    },
+  ];
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -225,11 +162,11 @@ function StatusDot(props: { ok: boolean }) {
   );
 }
 
-function ToolRow(props: { tool: ToolStatus; os: OsInfo | undefined }) {
+function ToolRow(props: { tool: ToolStatus }) {
   const ok = () => props.tool.found && props.tool.meets_minimum;
   const hints = (): InstallHint[] => {
     if (ok()) return [];
-    return installHintsFor(props.tool.name as ToolName, props.os);
+    return installHintsFor(props.tool.name as ToolName);
   };
   const reason = (): "missing" | "outdated" | null => {
     if (ok()) return null;
@@ -275,24 +212,12 @@ function ToolRow(props: { tool: ToolStatus; os: OsInfo | undefined }) {
               <>Install {props.tool.name} with one of:</>
             </Show>
           </p>
-          <Show when={props.os?.family === "macos"}>
-            <p class="mb-2 text-[11px] text-muted-foreground/80">
-              Homebrew is the quickest way — the same package manager you likely used to install
-              raum.
-            </p>
-          </Show>
-          <Show
-            when={hints().length > 0}
-            fallback={
-              <p class="text-[11px] text-muted-foreground/70">
-                No suggestion for this OS — see your package manager docs.
-              </p>
-            }
-          >
-            <ul class="space-y-1.5">
-              <For each={hints()}>{(hint) => <InstallCommand hint={hint} />}</For>
-            </ul>
-          </Show>
+          <p class="mb-2 text-[11px] text-muted-foreground/80">
+            Homebrew is the quickest way — the same package manager you likely used to install raum.
+          </p>
+          <ul class="space-y-1.5">
+            <For each={hints()}>{(hint) => <InstallCommand hint={hint} />}</For>
+          </ul>
         </div>
       </Show>
     </li>
@@ -419,7 +344,7 @@ function InstallCommand(props: { hint: InstallHint }) {
 }
 
 export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
-  const [step, setStep] = createSignal<0 | 1 | 2 | 3>(0);
+  const [step, setStep] = createSignal<Step>(0);
   const [finishing, setFinishing] = createSignal(false);
 
   const [prereq, { refetch: refetchPrereqs }] = createResource<PrereqReport>(() =>
@@ -447,14 +372,6 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
     if (!r) return false;
     return r.tmux.found && r.tmux.meets_minimum && r.git.found && r.git.meets_minimum;
   };
-
-  const [osInfo] = createResource<OsInfo>(() =>
-    invoke<OsInfo>("os_info").catch(() => ({
-      family: "other" as const,
-      linuxId: null,
-      linuxIdLike: [],
-    })),
-  );
 
   const [projectPath, setProjectPath] = createSignal("");
   const [projectName, setProjectName] = createSignal("");
@@ -577,16 +494,16 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
 
   async function next() {
     const s = step();
-    if (s === 2 && registered() === undefined) {
+    if (s === 3 && registered() === undefined) {
       await registerProject();
       if (registered() === undefined) return;
     }
-    if (s < 3) setStep((s + 1) as 0 | 1 | 2 | 3);
+    if (s < 4) setStep((s + 1) as Step);
     else await markOnboarded();
   }
   function back() {
     const s = step();
-    if (s > 0) setStep((s - 1) as 0 | 1 | 2 | 3);
+    if (s > 0) setStep((s - 1) as Step);
   }
 
   const canAdvance = (): boolean => {
@@ -596,8 +513,10 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
       case 1:
         return prereqsOk();
       case 2:
-        return !projectBusy() && projectPath().length > 0;
+        return true;
       case 3:
+        return !projectBusy() && projectPath().length > 0;
+      case 4:
         return true;
       default:
         return false;
@@ -624,7 +543,7 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 class="flex items-center gap-1 text-[10px] text-muted-foreground"
                 aria-label="Progress"
               >
-                <For each={[1, 2, 3] as const}>
+                <For each={[1, 2, 3, 4] as const}>
                   {(n) => (
                     <span
                       class="h-1.5 w-8 rounded"
@@ -662,8 +581,8 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                   >
                     {(report) => (
                       <ul class="space-y-2" data-testid="onboarding-prereqs">
-                        <ToolRow tool={report().tmux} os={osInfo()} />
-                        <ToolRow tool={report().git} os={osInfo()} />
+                        <ToolRow tool={report().tmux} />
+                        <ToolRow tool={report().git} />
                       </ul>
                     )}
                   </Show>
@@ -725,8 +644,12 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
               </Match>
 
               <Match when={step() === 2}>
+                <OnboardingDoppelStep heading="2. doppel" />
+              </Match>
+
+              <Match when={step() === 3}>
                 <div>
-                  <h3 class="mb-1 text-xs font-medium">2. First project</h3>
+                  <h3 class="mb-1 text-xs font-medium">3. First project</h3>
                   <p class="mb-3 text-xs text-muted-foreground">
                     Link your first project to raum to get started.
                   </p>
@@ -781,9 +704,9 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 </div>
               </Match>
 
-              <Match when={step() === 3}>
+              <Match when={step() === 4}>
                 <div>
-                  <h3 class="mb-1 text-xs font-medium">3. Try a harness</h3>
+                  <h3 class="mb-1 text-xs font-medium">4. Try a harness</h3>
                   <p class="mb-3 text-xs text-muted-foreground">
                     Launch one in your project to see it work. You can spawn more from the top bar
                     later.
@@ -849,7 +772,7 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 disabled={!canAdvance() || finishing()}
                 data-testid="onboarding-next"
               >
-                {step() === 2 && projectBusy() ? "Registering…" : step() === 3 ? "Finish" : "Next"}
+                {step() === 3 && projectBusy() ? "Registering…" : step() === 4 ? "Finish" : "Next"}
               </Button>
             </div>
           </footer>

@@ -1,0 +1,28 @@
+# Screen rules for OpenCode. See `harness::screen` for the grammar.
+
+# OpenCode reports `permission.asked` / `permission.replied` on its event
+# stream, which is authoritative in both directions. The screen only ever
+# adds a blocker raum was not told about; it never ends a Waiting state.
+dialog_shown_while_hook_parked = false
+clears_waiting = false
+
+dialog_hints = ["permission required", "esc dismiss"]
+
+[[rules]]
+id = "permission_required"
+state = "blocked"
+region = "bottom:40"
+all = ["permission required"]
+
+[[rules]]
+id = "dialog_footer"
+state = "blocked"
+region = "bottom:40"
+all = ["esc dismiss"]
+any = ["enter confirm", "enter submit", "enter toggle"]
+
+[[rules]]
+id = "interrupt_hint"
+state = "working"
+region = "bottom:12"
+any = ["esc to interrupt", "esc interrupt"]

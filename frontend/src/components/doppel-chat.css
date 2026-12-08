@@ -1,0 +1,139 @@
+/*
+ * doppel's chat. A conversation reads as prose, so it is set in the system
+ * font like Settings; commands, branches and numbers stay in the mono face.
+ */
+
+.doppel-chat {
+  font-family: system-ui, sans-serif;
+  --doppel-bubble: color-mix(in oklab, var(--foreground) 9%, transparent);
+}
+
+.doppel-chat :is(code, kbd, pre),
+.doppel-chat .font-mono {
+  font-family: var(--font-mono);
+}
+
+.doppel-bubble {
+  max-width: 100%;
+  border-radius: 18px;
+  padding: 7px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.doppel-bubble[data-side="doppel"] {
+  background: var(--doppel-bubble);
+  color: var(--foreground);
+}
+
+.doppel-bubble[data-side="user"] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+/* The last bubble of a run points at who said it. */
+.doppel-bubble[data-side="doppel"][data-tail] {
+  border-end-start-radius: 5px;
+}
+
+.doppel-bubble[data-side="user"][data-tail] {
+  border-end-end-radius: 5px;
+}
+
+.doppel-bubble[data-side="user"] code {
+  background: color-mix(in oklab, var(--primary-foreground) 12%, transparent);
+}
+
+/* The answers under a question, and the buttons of the switched-off screen. */
+.doppel-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+
+.doppel-chip:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.doppel-chip[data-primary] {
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 500;
+}
+
+.doppel-chip[data-primary]:hover:not(:disabled) {
+  background: var(--primary);
+  opacity: 0.9;
+}
+
+.doppel-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.doppel-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+}
+
+.doppel-typing > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+  opacity: 0.45;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .doppel-typing > span {
+    animation: doppel-typing 1.2s ease-in-out infinite;
+  }
+
+  .doppel-typing > span:nth-child(2) {
+    animation-delay: 0.15s;
+  }
+
+  .doppel-typing > span:nth-child(3) {
+    animation-delay: 0.3s;
+  }
+
+  /* Only what arrives while the chat is open slides in. */
+  .doppel-row[data-arrived] {
+    animation: doppel-row-in 180ms ease-out;
+  }
+}
+
+@keyframes doppel-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes doppel-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

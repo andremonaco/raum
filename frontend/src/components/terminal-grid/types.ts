@@ -1,5 +1,5 @@
 import { type AgentKind } from "../../lib/agentKind";
-import { type CellKind, type CellTab } from "../../stores/runtimeLayoutStore";
+import { type CellKind } from "../../stores/runtimeLayoutStore";
 
 // ---- cross-harness review -------------------------------------------------
 
@@ -9,7 +9,6 @@ export interface ReviewSpawnPayload {
   projectSlug: string;
   worktreeId: string | null;
   reviewedSessionId: string;
-  reviewerSessionId: string;
 }
 
 // ---- AutoLabelBinder ------------------------------------------------------
@@ -21,14 +20,6 @@ export interface AutoLabelBinderProps {
   projectSlug?: string;
   worktreeId?: string;
   sessionId?: string;
-}
-
-// ---- ReviewSnapOverlay ----------------------------------------------------
-
-export interface ReviewSnapOverlayProps {
-  cellId: string;
-  cellKind: CellKind;
-  targetSessionId: string | undefined;
 }
 
 // ---- ReviewBracesLayer ----------------------------------------------------
@@ -45,15 +36,4 @@ export interface ReviewTetherPosition {
   reviewerCellId: string;
   reviewedCellId: string;
   key: string;
-}
-
-// ---- PaneHeader -----------------------------------------------------------
-
-export interface PaneHeaderProps {
-  cellId: string;
-  kind: string;
-  title: string | undefined;
-  tabs: CellTab[];
-  activeTabId: string;
-  isMaximized: boolean;
 }

@@ -1,39 +1,34 @@
-//! Stream coalescer for the PTY → IPC bridge.
+//! Stream coalescer for the tmux client → terminal bridge.
 //!
-//! The reader thread on the tmux master fd hands us 16 KB chunks as fast as
-//! the kernel produces them. Forwarding each one as its own
-//! `Channel<InvokeResponseBody::Raw>` IPC event has two failure modes under
-//! large bursts (e.g. a Claude Code "plan" that emits tens of KB at once):
-//!
-//! 1. Tauri v2 routes `Raw` payloads via two transports — inline `eval` for
-//!    small payloads, custom-protocol fetch for large ones. Many back-to-back
-//!    ~16 KB chunks straddle that boundary and stress the WebView's queue.
-//! 2. xterm.js sees each `term.write` synchronously; a long parade of small
-//!    writes blows past its internal write-buffer pacing.
+//! The control client's reader thread hands us pane output in chunks as fast
+//! as tmux produces it. Handing each one to the session's native terminal on
+//! its own would, under large bursts (e.g. a Claude Code "plan" that emits
+//! tens of KB at once), cost one call into the terminal library — and one
+//! parse and frame request — per small chunk.
 //!
 //! The coalescer batches consecutive reads into a size-bounded
 //! ([`FLUSH_BYTES`]) or quiescence-bounded ([`QUIET_MS`], capped by
-//! [`MAX_HOLD_MS`]) frame before the IPC send, so the downstream sees fewer,
-//! uniformly-sized messages. It is pure logic — driven from the reader
+//! [`MAX_HOLD_MS`]) frame before it is handed on, so the downstream sees
+//! fewer, uniformly-sized writes. It is pure logic — driven from the reader
 //! pipeline by `feed`, `flush_if_due`, and `force_flush`.
 //!
 //! The quiescence bound exists because some TUI progress renderers (e.g.
 //! `uv`, `pnpm`) redraw a multi-line block as several small, separately
 //! timed writes — one cursor-move+erase+rewrite per line — instead of one
 //! atomic write per frame. A blind fixed-interval flush can slice such a
-//! redraw in half, forwarding a partially-updated frame that xterm.js then
-//! paints, which reads as flicker/tearing even though the bytes themselves
+//! redraw in half, forwarding a partially-updated frame that the terminal
+//! then paints, which reads as flicker/tearing even though the bytes themselves
 //! are never corrupted. Waiting for a short quiet gap after the last byte
 //! lets a whole redraw settle before it is shipped, while [`MAX_HOLD_MS`]
 //! still bounds latency for output that never goes quiet (e.g. a busy log
 //! tail).
 //!
-//! See `pty_bridge.rs` for the wiring.
+//! See [`crate::control`] for the wiring.
 use std::time::{Duration, Instant};
 
 /// Size threshold: flush as soon as the buffer reaches this many bytes.
 ///
-/// Sized to halve the number of IPC events on heavy bursts (e.g. a shell
+/// Sized to halve the number of writes on heavy bursts (e.g. a shell
 /// pane running `pulumi up` or a tight `for` loop printing thousands of
 /// lines). The quiescence/max-hold bounds below still drain small/
 /// interactive output promptly, so this threshold only kicks in when the
@@ -52,7 +47,7 @@ pub const QUIET_MS: u64 = 4;
 /// satisfy [`QUIET_MS`] on its own.
 pub const MAX_HOLD_MS: u64 = 16;
 
-/// Accumulates raw PTY bytes and flushes them into a single IPC frame when
+/// Accumulates raw pane bytes and flushes them as a single frame when
 /// the size threshold, the quiet gap, or the max-hold cap is reached.
 #[derive(Debug)]
 pub struct StreamCoalescer {
@@ -191,9 +186,9 @@ impl Default for StreamCoalescer {
 }
 
 /// Drain a reader thread's bounded channel through a [`StreamCoalescer`]
-/// into `on_data` until the channel closes or the sink rejects. Shared by
-/// the PTY and control-mode bridges — both run this as the body of their
-/// coalescer thread. Force-flushes the tail on channel close so the last
+/// into `on_data` until the channel closes or the sink rejects. The
+/// control-mode bridge runs this as the body of its coalescer thread.
+/// Force-flushes the tail on channel close so the last
 /// bytes of a final burst are never lost.
 pub fn drain_coalesced(
     data_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
@@ -422,8 +417,8 @@ mod tests {
         // Regression: a 1 MB burst arriving as 16 KB reads (the PTY reader
         // upper-bounded read size before we raised it to 64 KB) should
         // coalesce into ⌈1 MB / FLUSH_BYTES⌉ size-triggered flushes — not
-        // 64 individual flushes. This is what protects xterm.js / the
-        // WebView from a parade of small writes during heavy bursts.
+        // 64 individual flushes. This is what protects the terminal from a
+        // parade of small writes during heavy bursts.
         let out = RefCell::new(Vec::new());
         let mut sink = collect_sink(&out);
         let mut c = StreamCoalescer::new();

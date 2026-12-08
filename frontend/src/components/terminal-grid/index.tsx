@@ -1,34 +1,27 @@
 /**
- * <TerminalGrid> — BSP split-tree terminal grid with persistent panes.
+ * <TerminalGrid> — the BSP split-tree terminal grid.
  *
- * Architecture:
- *   - **Pane layer** — a single flat `<For each={cells}>` keyed on pane id.
- *     Each `<LeafFrame>` is positioned absolutely via percentage coords
- *     derived from the tree projection (`x/y/w/h` on a 10 000-unit grid,
- *     divided by 100 for CSS `%`). Because panes stay at the same DOM
- *     position across any layout mutation, xterm instances persist and tmux
- *     sessions keep streaming. Only `top/left/width/height` changes — like
- *     gridstack did, but with arbitrary asymmetric geometry.
- *   - **Divider layer** — `<DividerLayer>` walks the tree and overlays one
- *     draggable divider between every pair of adjacent siblings at every
- *     split. Coordinates also in percentage-of-root, so the browser layout
- *     engine keeps dividers aligned with panes on window resize.
- *   - **DnD layer** — drop zones + drag ghost rendered above both when a
- *     drag is in flight (driven by `dragState()` in `lib/paneDnD.ts`).
+ * The web layout store owns the layout; the native grid (`lib/nativeGrid.ts`,
+ * `native/PLAN.md`) draws it: every pane's frame, header, tabs and dividers,
+ * and a terminal for every tab with a session. It hands the user's gestures
+ * (focus, tabs, splits, drags, dividers, maximize) back through the same store
+ * calls. What stays web here:
  *
- * Gestures (all drag & drop):
- *   - Drag pane header → 5-zone overlay on the hovered target:
- *       • outer 20% rim on each side → split in that direction
- *       • middle 60% → swap pane contents
- *     Drop near the grid's outer edge (within 24 px) → the whole tree gets
- *     wrapped, so the dragged pane becomes a top-level column/row — this is
- *     how you build the `o/u | i` layout.
- *   - Drag divider between siblings → resize adjacent panes with rAF
- *     throttling; double-click divider → reset to 50/50.
- *   - Double-click pane header → maximize/restore.
- *   - Spawn event → splits the focused pane along its longer axis; nothing
- *     else is disturbed.
- *   - Close pane → collapses the tree; the sibling absorbs freed space.
+ *   - **Surface layer** — one `<TerminalSurfaceHost>` per tab
+ *     (`surfaces.tsx`), each a `<TerminalPane>` that runs the session
+ *     lifecycle and holds the pane's web overlays over the native body. Hosts
+ *     are positioned absolutely via percentage coords derived from the tree
+ *     projection (`x/y/w/h` on a 10 000-unit grid) and stay at the same DOM
+ *     position across any layout mutation, so a pane's lifecycle survives
+ *     every reflow.
+ *   - **Pane overlay layer** — one `<PaneOverlayFrame>` per layout pane for
+ *     its review picker, and the review chips between linked panes.
+ *   - The empty states, the dock and the tab menu.
+ *
+ * A native drag that settles on a zone previews its landing here
+ * (`externalDragPreview`): the projected tree moves the web surfaces and the
+ * native panes together. Spawn events split one visible pane according to available
+ * space; closing a pane collapses the tree and its sibling absorbs the space.
  */
 
 import {
@@ -41,6 +34,7 @@ import {
   createSignal,
   onCleanup,
   onMount,
+  untrack,
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -50,16 +44,15 @@ import {
   setCrossProjectProjectionCacheMaxSize,
 } from "../../lib/crossProjectProjection";
 import { useKeymap } from "../../lib/keymapContext";
-import {
-  projectToRects,
-  removeLeaf,
-  splitAtLeaf,
-  splitAtRoot,
-  type LayoutNode,
-  type Rect,
-} from "../../lib/layoutTree";
-import { ROOT_TARGET, dragPointerX, dragPointerY, dragState } from "../../lib/paneDnD";
+import { projectToRects, type LayoutNode, type Rect } from "../../lib/layoutTree";
+import { externalDragPreview, previewLayout } from "../../lib/paneDnD";
 import { WINDOW_RESIZE_ACTIVE_CLASS, installWindowResizeClass } from "../../lib/gridResizeClass";
+import { installKeyboardHandoff } from "../../lib/keyboardHandoff";
+import { choosePanePlacement, type PointerPoint } from "../../lib/panePlacement";
+import { terminalFontSize } from "../../lib/terminalFont";
+import { readGap, readGridStyle, useNativeGrid } from "../../lib/nativeGrid";
+import { createPaneEnterTracker } from "../../lib/paneMotion";
+import { TERMINAL_SELF_HEAL_EVENT, type TerminalSelfHealDetail } from "../../lib/paneEvents";
 import { timeMemoSettle } from "../../lib/perf";
 import {
   projectionPrewarmSteps,
@@ -71,7 +64,6 @@ import {
   projectTerminalSurfaces,
   type TerminalSurfaceDescriptor,
 } from "../../lib/terminalSurfaceProjection";
-import { listTerminals } from "../../lib/terminalRegistry";
 import { activeProjectSlug, projectBySlug, projectStore } from "../../stores/projectStore";
 import {
   LAYOUT_UNIT,
@@ -101,7 +93,7 @@ import {
   undoLayout,
   type CellKind,
   type PaneContent,
-  type RuntimeCell,
+  type PromptAuthor,
 } from "../../stores/runtimeLayoutStore";
 import { toast } from "solid-sonner";
 import { listCrossProjectHarnessSessions, terminalStore } from "../../stores/terminalStore";
@@ -110,24 +102,17 @@ import {
   activeWorktreeStore,
   matchesWorktreeScope,
 } from "../../stores/worktreeStore";
-import { DividerLayer } from "../divider-layer";
 import { Dock } from "../dock";
 import { FolderIcon, HARNESS_ICONS } from "../icons";
 import { crossProjectViewMode, setCrossProjectViewMode } from "../top-row";
-import { DropZoneGuides } from "./drop-zone-guides";
 import { PlusGlyph } from "./glyphs";
-import { LeafFrame } from "./leaf-frame";
-import { ProjectedSessionFrame } from "./projected-frame";
+import { PaneOverlayFrame } from "./pane-overlay-frame";
 import { ReviewBracesLayer } from "./review-overlay";
+import { CommandMenuHost } from "./command-menu";
+import { TabMenuHost } from "./tab-menu";
 import { TerminalSurfaceLayer } from "./surfaces";
 import { KIND_LABELS } from "./constants";
-import { getScopedProjection, requestTerminalKill, zoneToDirection } from "./utils";
-
-// Re-export the cross-harness review helpers so external imports of
-// `./components/terminal-grid` (which now resolves to `index.tsx`) continue
-// to find them. Internal call sites use the dedicated modules directly.
-export { activeSessionForCell, consumeReviewSpawn, startReviewFromDrop } from "./review-spawn";
-export type { ReviewSpawnPayload } from "./review-spawn";
+import { getScopedProjection, requestTerminalKill } from "./utils";
 
 export const TerminalGrid: Component = () => {
   const keymap = useKeymap();
@@ -159,7 +144,7 @@ export const TerminalGrid: Component = () => {
   const PREWARM_DEADLINE_MS = 500;
   let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
   const gridGestureActive = (): boolean => {
-    if (dragState() !== null) return true;
+    if (externalDragPreview() !== null) return true;
     const root = rootEl();
     if (!root) return false;
     return (
@@ -275,51 +260,23 @@ export const TerminalGrid: Component = () => {
 
   // LIVE-PREVIEW TREE.
   //
-  // As the user hovers over a drop zone, replay the would-be mutation
-  // *locally* using the same pure tree ops that the commit path uses. Panes
-  // then render at their projected positions, so the grid reflows under
-  // the cursor and the user sees the final layout before releasing. Nothing
-  // touches the real store until pointerup — if the user drifts away from
-  // the zone, the preview clears and the real layout is untouched.
-  //
-  // Mutation replay mirrors onDrop exactly (swap vs. split, root vs. pane).
+  // While the native grid's drag rests on a drop zone, replay the would-be
+  // mutation *locally* using the same pure tree ops the commit path uses
+  // (`previewLayout`). Panes then render at their projected positions, so the
+  // grid reflows under the cursor and the user sees the final layout before
+  // releasing. Nothing touches the real store until the drop — if the drag
+  // leaves the zone, the preview clears and the real layout is untouched.
   // Defined here (above `terminalSurfaces`) so the surface projection memo
-  // can route preview rects to non-source surfaces without a forward TDZ.
+  // can route preview rects without a forward TDZ.
   const previewTree = createMemo<LayoutNode | null>(() => {
-    const s = dragState();
+    const preview = externalDragPreview();
     const base = activeTree();
-    if (!s || !s.targetId || !s.zone || !base) return null;
-    if (s.sourceId === s.targetId) return null;
-
-    if (s.zone === "center") {
-      // Center zone now means "start a cross-harness review", not a swap.
-      // The actual change (kill source session + respawn with the brief)
-      // happens in `startReviewFromDrop` on pointerup; nothing about the
-      // tree changes during the drag, so the preview tree is unmodified.
-      // This also keeps the source pane anchored to its original slot
-      // instead of animating over the target — the user wants to see
-      // "this pane will become the reviewer" stay in place, not swap.
-      return null;
-    }
-
-    const direction = zoneToDirection(s.zone);
-    if (!direction) return null;
-    // Dwell gate: hovering a zone lights up its guide immediately (see
-    // <DropZoneGuides>), but the grid only reflows the gap open once the short
-    // hold has elapsed and paneDnD flips `armed`. Until then the guides are
-    // the only feedback, so sweeping across zones doesn't thrash the layout.
-    if (!s.armed) return null;
-    const removed = removeLeaf(base, s.sourceId);
-    if (!removed) return null;
-    const newLeaf: LayoutNode = { kind: "leaf", id: s.sourceId };
-    return s.targetId === ROOT_TARGET
-      ? splitAtRoot(removed, direction, newLeaf)
-      : splitAtLeaf(removed, s.targetId, direction, newLeaf);
+    if (!preview || !base) return null;
+    return previewLayout(base, preview);
   });
 
-  // Projected cell geometry keyed by pane id. Both `LeafFrame` (chrome) and
-  // `terminalSurfaces` (live PTY) consume this so chrome and surfaces reflow
-  // in lockstep during a drag.
+  // Projected cell geometry keyed by pane id. Both the pane overlay frames and
+  // `terminalSurfaces` consume this so they reflow in lockstep during a drag.
   const previewCellMap = createMemo<Map<string, Rect> | null>(() => {
     const pt = previewTree();
     if (!pt) return null;
@@ -327,8 +284,8 @@ export const TerminalGrid: Component = () => {
     return new Map(rects.map((r) => [r.id, r]));
   });
 
-  // Cells that belong to the active tree, preserving store identity so xterm
-  // instances stay mounted across `activeTree` recomputes.
+  // Cells that belong to the active tree, preserving store identity so their
+  // overlay frames stay mounted across `activeTree` recomputes.
   const activeCells = createMemo(() => {
     const map = activeRectMap();
     return runtimeLayoutStore.cells.filter((c) => map.has(c.id));
@@ -371,8 +328,9 @@ export const TerminalGrid: Component = () => {
 
   // Panes registered in the store but not in the BSP tree — minimized
   // harnesses living in the dock. Feed them into the surface projector so
-  // xterm stays mounted across the in-tree → off-tree transition (preserves
-  // scrollback). Geometry is null; the surface layer hides them.
+  // their pane stays mounted across the in-tree → off-tree transition
+  // (parking keeps it mounted too). Geometry is null; the surface layer hides
+  // them.
   const offTreePanes = createMemo(() => {
     const inTreeIds = new Set(runtimeLayoutStore.cells.map((c) => c.id));
     const mins = minimizedPaneIds();
@@ -391,8 +349,7 @@ export const TerminalGrid: Component = () => {
   // pane it came from. Project-less shells stay global (visible in every
   // project's dock), like un-minimized shells in the grid. The unscoped
   // `offTreePanes()` still feeds `projectTerminalSurfaces` below, so every
-  // minimized session keeps its xterm mounted across project switches and
-  // scrollback survives.
+  // minimized session keeps its pane mounted across project switches.
   const scopedMinimizedPanes = createMemo(() => {
     const slug = activeProjectSlug();
     const scope = activeScope();
@@ -401,16 +358,6 @@ export const TerminalGrid: Component = () => {
       (p) =>
         p.projectSlug === undefined ||
         (p.projectSlug === slug && matchesWorktreeScope(scope, p.worktreeId, mainPath)),
-    );
-  });
-
-  // True once the drag latches an edge/root zone (dwell armed, not a review
-  // snap): the dragged pane then settles into the exact slot it will occupy,
-  // so it IS its own landing preview instead of a separate placeholder.
-  const dragFitsSlot = createMemo(() => {
-    const s = dragState();
-    return (
-      !!s && s.armed && !s.snapped && s.zone !== null && s.zone !== "center" && s.targetId !== null
     );
   });
 
@@ -428,15 +375,9 @@ export const TerminalGrid: Component = () => {
       // `<TerminalSurfaceHost>` so a pane click can't rebuild every
       // descriptor in the app.
       maximizedPaneId: effectiveMaximizedPaneId(),
-      // Live drag preview: route sibling cells to their projected rects so
-      // their terminals reflow in lockstep with the chrome layer's
-      // `previewCellMap`. Source cell stays at committed rect; the
-      // `surface-dragging-source` class translates it to follow the cursor.
+      // Live drag preview: route the cells to their projected rects so the
+      // surfaces reflow in lockstep with the native panes.
       previewRectMap: previewCellMap(),
-      dragSourceId: dragState()?.sourceId ?? null,
-      // Once latched, the dragged pane settles into its slot — route its
-      // surface there too (the chrome routes via the render loop below).
-      routeDragSource: dragFitsSlot(),
     }),
   );
 
@@ -480,7 +421,7 @@ export const TerminalGrid: Component = () => {
         const activeTab = pane.tabs.find((t) => t.id === pane.activeTabId);
         if (!activeTab?.sessionId) return;
         window.dispatchEvent(
-          new CustomEvent("raum:terminal-self-heal", {
+          new CustomEvent<TerminalSelfHealDetail>(TERMINAL_SELF_HEAL_EVENT, {
             detail: {
               cellId: paneId,
               tabId: activeTab.id,
@@ -506,19 +447,7 @@ export const TerminalGrid: Component = () => {
 
     // ---- Pane management via keyboard (Contract A action-ids) ----------
     //
-    // Splits dispatch the SAME `raum:spawn-requested` event the top-row and
-    // drag-spawn use, inheriting the focused pane's kind/project/worktree so
-    // the new pane is a sibling of the same harness. The store's
-    // `splitFocusedOrRoot` chooses the axis (longer side); the explicit
-    // right/down ids exist for muscle-memory parity with tmux/VSCode even
-    // though the resulting axis is the store's call. Focus/move/resize route
-    // straight to the STORE directional helpers (Contract B).
-
-    /** Re-spawn a sibling of the focused pane in an explicit direction. The
-     *  `splitDirection` rides the spawn event so `splitFocusedOrRoot` forces a
-     *  genuine horizontal ("right") vs. vertical ("bottom") split rather than
-     *  the balanced aspect-ratio heuristic. Shell panes (no project) still
-     *  split fine. */
+    // Directional shortcuts split the focused pane and inherit its active worktree.
     function spawnSiblingOfFocused(splitDirection: "right" | "bottom"): void {
       const paneId = focusedPaneId();
       if (!paneId) return;
@@ -605,8 +534,7 @@ export const TerminalGrid: Component = () => {
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
-  // New-terminal spawn: split the focused pane along its longer axis, or
-  // seed the tree if empty. Never redistributes the existing layout.
+  // Automatic spawns use the active project and worktree’s projected grid.
   onMount(() => {
     function onSpawn(ev: Event) {
       const detail = (
@@ -615,7 +543,9 @@ export const TerminalGrid: Component = () => {
           projectSlug?: string;
           worktreeId?: string;
           splitDirection?: "right" | "bottom";
+          pointer?: PointerPoint;
           initialPrompt?: string;
+          promptAuthor?: PromptAuthor;
           modelOverride?: { model: string; effort?: string };
         }>
       ).detail;
@@ -631,15 +561,40 @@ export const TerminalGrid: Component = () => {
         // Commit & push button) are forwarded to `terminal_spawn` so the
         // harness launches pre-loaded with a task at the requested tier.
         tabs: [
-          { id: tabId, initialPrompt: detail.initialPrompt, modelOverride: detail.modelOverride },
+          {
+            id: tabId,
+            initialPrompt: detail.initialPrompt,
+            promptAuthor: detail.promptAuthor,
+            modelOverride: detail.modelOverride,
+          },
         ],
         activeTabId: tabId,
         projectSlug: detail.projectSlug,
         worktreeId: detail.worktreeId,
       };
-      // `splitDirection` (set by the keyboard split-right/split-down actions)
-      // forces the orientation; spawns without it keep the balanced heuristic.
-      splitFocusedOrRoot(newPane, detail.splitDirection);
+      const root = rootEl();
+      const autoPlace =
+        !detail.splitDirection &&
+        root &&
+        detail.projectSlug === activeProjectSlug() &&
+        matchesWorktreeScope(activeScope(), detail.worktreeId, activeMainPath());
+      const placement = autoPlace
+        ? choosePanePlacement({
+            rects: activeRectMap().values(),
+            bounds: root.getBoundingClientRect(),
+            focused: focusedPaneId(),
+            maximized: effectiveMaximizedPaneId(),
+            pointer: crossProjectMode() ? undefined : detail.pointer,
+            fontSize: terminalFontSize(),
+            gap: readGap(root),
+            ...readGridStyle(),
+          })
+        : undefined;
+      splitFocusedOrRoot(
+        newPane,
+        detail.splitDirection ?? placement?.direction,
+        autoPlace ? (placement?.target ?? null) : focusedPaneId(),
+      );
       setFocusedPaneId(id);
       // Drop maximize when a new pane appears — the user just asked for a new
       // terminal to type in, so they want to see (and reach) it.
@@ -649,6 +604,17 @@ export const TerminalGrid: Component = () => {
     onCleanup(() => window.removeEventListener("raum:spawn-requested", onSpawn));
   });
 
+  // Pane entrance: mark cells that just joined the layout so the native pane,
+  // its overlay frame and its surface play `pane-enter`. Diffed over ALL cells (not the active project's)
+  // so switching projects never reads as panes being "added". Held off until
+  // the saved layout has rehydrated — a restored grid appears in place.
+  const paneEnterTracker = createPaneEnterTracker();
+  createEffect(() => {
+    const ids = runtimeLayoutStore.cells.map((c) => c.id);
+    paneEnterTracker.update(ids, untrack(activeLayoutHydrationSettled));
+  });
+  onCleanup(() => paneEnterTracker.dispose());
+
   // Window-resize 1:1: stamp `window-resize-active` on the grid root while
   // the OS window is mid-resize so styles.css zeroes the `.leaf-frame`
   // position transition (panes track the new geometry instead of lagging it).
@@ -656,13 +622,6 @@ export const TerminalGrid: Component = () => {
     const teardown = installWindowResizeClass(() => rootEl());
     onCleanup(teardown);
   });
-
-  function focusRegisteredSession(sessionId: string): void {
-    requestAnimationFrame(() => {
-      const registered = listTerminals().find((terminal) => terminal.sessionId === sessionId);
-      registered?.focus();
-    });
-  }
 
   function findLayoutOwner(
     sessionId: string,
@@ -687,12 +646,8 @@ export const TerminalGrid: Component = () => {
       if (!sessionId) return;
 
       const owner = findLayoutOwner(sessionId);
-      if (!owner) {
-        // Not in the grid (a dock orphan, say): nothing to select, but the
-        // surface may still be mounted — focus it where it stands.
-        focusRegisteredSession(sessionId);
-        return;
-      }
+      // Not in the grid (a dock orphan, say): nothing to select.
+      if (!owner) return;
       // Put the pane back in the tree FIRST: the activation helper validates
       // the target against the scoped projection, which only sees in-tree
       // cells.
@@ -703,7 +658,6 @@ export const TerminalGrid: Component = () => {
         setActiveTabId(owner.cellId, owner.tabId);
         setFocusedPaneId(owner.cellId);
         setCrossProjectViewMode(null);
-        focusRegisteredSession(sessionId);
         return;
       }
       // A pinned worktree scope that doesn't contain the target would prune it
@@ -742,69 +696,64 @@ export const TerminalGrid: Component = () => {
     else setFocusedPaneId(cellId);
   }
 
-  // Drive --drag-dx / --drag-dy on the grid root from the drag pointer.
-  // The source pane's transform reads these via CSS var inheritance so the
-  // pane literally follows the cursor 1:1, with zero Solid re-renders on
-  // the pane layer — only the root's inline style changes per pointermove.
-  //
-  // While the magnetic snap is engaged we ALSO emit `--snap-dx/--snap-dy`,
-  // the delta from the source pane's resting centre to the snapped
-  // target's centre. The `.is-snapped` rule in styles.css swaps from the
-  // cursor-tracking translate to this target-anchored translate so the
-  // dragged card visibly docks into the target's middle (the "click into
-  // place" beat). When the snap releases (Escape, drift past hysteresis,
-  // or pointerup), the vars are removed and the rule reverts to cursor
-  // tracking — same 120 ms ease animates the release.
+  // The tree the native grid draws and its dividers belong to: the preview
+  // while a drag rests on a zone, so dividers reflow with the panes. Falls
+  // back to the real tree.
+  const renderTree = createMemo<LayoutNode | null>(() => previewTree() ?? activeTree());
+
+  // NATIVE GRID (`lib/nativeGrid.ts`, `native/PLAN.md`). It draws every
+  // pane's frame, header, tabs and dividers, and a terminal for every tab
+  // with a session, from a snapshot of this grid, and hands the user's
+  // gestures back through the store calls. The surfaces, the in-pane
+  // overlays and the empty states stay web.
+  const viewKey = (): string => {
+    const scope = activeScope();
+    return `${activeProjectSlug() ?? ""}|${scope.mode === "worktree" ? scope.path : "*"}`;
+  };
+  useNativeGrid({
+    root: rootEl,
+    surfaces: terminalSurfaces,
+    tree: renderTree,
+    // The landing the grid shows right now, if `renderTree` is a preview.
+    preview: () => (previewTree() ? externalDragPreview() : null),
+    maximized: effectiveMaximizedPaneId,
+    crossProjectMode,
+    viewKey,
+  });
+  // A web element that takes keys gets the keyboard from a grid terminal, and
+  // gives it back when it goes (`keyboardHandoff.ts`).
+  onMount(() => onCleanup(installKeyboardHandoff()));
+
+  // What the tab menu sits at window coordinates over (`tab-menu.tsx`): the
+  // view, where each pane is drawn and the grid's box. It closes when it
+  // changes. The box is measured, since the sidebar or
+  // the window moves the grid without touching the layout.
+  const [rootBox, setRootBox] = createSignal("");
   createEffect(() => {
-    const s = dragState();
     const root = rootEl();
     if (!root) return;
-    if (!s) {
-      root.style.removeProperty("--drag-dx");
-      root.style.removeProperty("--drag-dy");
-      root.style.removeProperty("--snap-dx");
-      root.style.removeProperty("--snap-dy");
-      return;
-    }
-    root.style.setProperty("--drag-dx", `${dragPointerX() - s.startPointerX}px`);
-    root.style.setProperty("--drag-dy", `${dragPointerY() - s.startPointerY}px`);
-
-    // Compute --snap-dx/dy only while snapped on a real pane (root-edge
-    // magnets keep cursor tracking). Both the source's resting pixel
-    // rect and `s.targetRect` are derived from the same projection
-    // (`cellToRect` math against `root.getBoundingClientRect()`), so the
-    // centre-to-centre delta is exact — no sub-pixel drift between the
-    // chrome and surface mirrors.
-    if (s.snapped && s.targetRect && s.targetId !== null && s.targetId !== ROOT_TARGET) {
-      const sourceCell = runtimeLayoutStore.cells.find((c) => c.id === s.sourceId);
-      if (sourceCell) {
-        const rootRect = root.getBoundingClientRect();
-        const sx = rootRect.width / LAYOUT_UNIT;
-        const sy = rootRect.height / LAYOUT_UNIT;
-        const sourceLeft = rootRect.left + sourceCell.x * sx;
-        const sourceTop = rootRect.top + sourceCell.y * sy;
-        const sourceCx = sourceLeft + (sourceCell.w * sx) / 2;
-        const sourceCy = sourceTop + (sourceCell.h * sy) / 2;
-        const targetCx = s.targetRect.left + s.targetRect.width / 2;
-        const targetCy = s.targetRect.top + s.targetRect.height / 2;
-        root.style.setProperty("--snap-dx", `${targetCx - sourceCx}px`);
-        root.style.setProperty("--snap-dy", `${targetCy - sourceCy}px`);
-        return;
-      }
-    }
-
-    // Edge / root latch is handled by routing the source to its slot rect
-    // (see `dragFitsSlot`), not a transform — so no `--snap-*` vars here.
-    root.style.removeProperty("--snap-dx");
-    root.style.removeProperty("--snap-dy");
+    const measure = (): void => {
+      const r = root.getBoundingClientRect();
+      setRootBox(`${r.left},${r.top},${r.width},${r.height}`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    window.addEventListener("resize", measure);
+    onCleanup(() => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    });
   });
-
-  // Tree passed to DividerLayer — preview while hovering a zone so dividers
-  // reflow with the panes (otherwise they'd be stuck at pre-drag positions
-  // while panes animate to projected ones). Falls back to the real tree.
-  // (`previewTree` and `previewCellMap` are defined above so the surface
-  // projection memo can read them.)
-  const renderTree = createMemo<LayoutNode | null>(() => previewTree() ?? activeTree());
+  // What the grid's menus (tab menu, command menu) are placed against: they
+  // close when it changes.
+  const menuPlacement = createMemo((): string => {
+    const view = crossProjectMode() ?? viewKey();
+    const rects = Array.from(previewCellMap() ?? activeRectMap(), ([id, r]) => {
+      return `${id}:${r.x},${r.y},${r.w},${r.h}`;
+    }).join(";");
+    return `${view}|${effectiveMaximizedPaneId() ?? ""}|${rects}|${rootBox()}`;
+  });
 
   // Empty-state branching for the active-project view (cross-project mode has
   // its own "no matching sessions" message and is excluded here).
@@ -836,17 +785,13 @@ export const TerminalGrid: Component = () => {
 
   return (
     <div class="flex h-full w-full flex-col">
-      {/* The grid canvas fills the entire main region with zero outer
-        padding — the chrome (top-row, sidebar, dock) is `bg-background`
-        and the canvas is `var(--selected)`, so the colour contrast IS the
-        visual separation, no padding moat required. This keeps the gap
-        between the top-row buttons and the canvas equal to the top-row's
-        own internal slack (≈6 px above buttons, 6 px below = canvas top),
-        and matches the canvas's left/right/bottom against sidebar/right
-        edge/dock with the same hairline contrast on every side. */}
-      <div class="flex-1 min-h-0 overflow-hidden bg-background">
+      {/* The grid has no surface of its own: it is painted with the same
+        `bg-canvas` as the top-row, sidebar and dock, and panes float on it
+        as cards. The gutter around and between panes comes from
+        `--pane-gap` (see styles.css), not from a tinted tray. */}
+      <div class="flex-1 min-h-0 overflow-hidden bg-canvas">
         <div
-          class="relative h-full w-full overflow-hidden rounded-xl"
+          class="relative h-full w-full overflow-hidden"
           classList={{ "maximize-anim": maximizeAnim() }}
           ref={setRootEl}
           data-dnd-root="true"
@@ -870,7 +815,7 @@ export const TerminalGrid: Component = () => {
               buttons would be a dead end. Offer the one action that unblocks
               everything: add a project. */}
           <Show when={showFirstRunCta()}>
-            <div class="absolute inset-0 z-10 grid place-items-center bg-surface-sunken">
+            <div class="absolute inset-0 z-10 grid place-items-center">
               <div class="flex max-w-sm flex-col items-center gap-4 px-6 text-center">
                 <FolderIcon class="size-9 text-foreground-subtle" />
                 <div class="flex flex-col gap-1">
@@ -899,7 +844,7 @@ export const TerminalGrid: Component = () => {
               Buttons that need a project are disabled until one is active. */}
           <Show when={showSpawnGrid()}>
             <div
-              class="absolute inset-0 z-10 grid h-full w-full gap-px bg-border-subtle"
+              class="absolute inset-0 z-10 grid h-full w-full gap-[var(--pane-gap)] p-[calc(var(--pane-gap)/2)]"
               style={{
                 "grid-template-columns": `repeat(${Math.min(availableKinds()?.length ?? 1, 2)}, 1fr)`,
               }}
@@ -911,7 +856,7 @@ export const TerminalGrid: Component = () => {
                   return (
                     <button
                       type="button"
-                      class="group flex flex-col items-center justify-center gap-3 bg-surface-sunken text-foreground-dim transition-colors duration-[var(--motion-base)] ease-[var(--motion-ease)] hover:bg-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-sunken disabled:hover:text-foreground-dim"
+                      class="group flex flex-col items-center justify-center gap-3 rounded-[var(--pane-radius)] border border-[var(--pane-border)] bg-terminal-bg text-foreground-dim shadow-[var(--pane-shadow)] transition-[color,border-color,box-shadow] duration-[var(--motion-base)] ease-[var(--motion-ease)] hover:border-[var(--pane-border-focus)] hover:text-foreground hover:shadow-[var(--pane-shadow-focus)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--pane-border)] disabled:hover:text-foreground-dim disabled:hover:shadow-[var(--pane-shadow)]"
                       disabled={disabled()}
                       title={disabled() ? "Add a project before spawning a harness" : undefined}
                       onClick={() => {
@@ -947,82 +892,40 @@ export const TerminalGrid: Component = () => {
 
           <Show when={crossProjectMode() === null}>
             <Show when={activeCells().length > 0}>
-              <div class="terminal-chrome-layer absolute inset-0">
+              <div class="pane-overlay-layer absolute inset-0">
                 <For each={activeCells()}>
                   {(cell) => {
-                    const effective = createMemo<RuntimeCell>(() => {
-                      // Drag source: stay anchored to its committed scoped rect
-                      // (the same one the surface uses) so chrome and xterm
-                      // share the resting frame the `--drag-dx/--drag-dy`
-                      // transform translates from. Skipping this and using the
-                      // raw cell rect (global tree) would jump the chrome to a
-                      // different slot than the surface the moment the drag
-                      // starts — visible as the top-bar detaching from its
-                      // terminal body, especially under an active worktree
-                      // scope where global vs. scoped rects diverge.
-                      const isSource = dragState()?.sourceId === cell.id;
-                      // Siblings route to their preview rect; the source stays
-                      // at its committed rect (and follows the cursor) UNTIL the
-                      // drag latches, when it too settles into its slot.
-                      const preview =
-                        !isSource || dragFitsSlot()
-                          ? (previewCellMap()?.get(cell.id) ?? null)
-                          : null;
-                      const rect = preview ?? activeRectMap().get(cell.id) ?? null;
+                    // The rect the pane is drawn at: its drag preview rect while
+                    // a drag previews a landing, else its committed scoped rect.
+                    const placed = createMemo(() => {
+                      const rect =
+                        previewCellMap()?.get(cell.id) ?? activeRectMap().get(cell.id) ?? null;
                       if (!rect) return cell;
-                      return {
-                        ...cell,
-                        x: rect.x,
-                        y: rect.y,
-                        w: rect.w,
-                        h: rect.h,
-                      };
+                      return { ...cell, x: rect.x, y: rect.y, w: rect.w, h: rect.h };
                     });
                     return (
-                      <LeafFrame cell={effective()} maximizedPaneId={effectiveMaximizedPaneId()} />
+                      <PaneOverlayFrame
+                        cell={placed()}
+                        maximizedPaneId={effectiveMaximizedPaneId()}
+                      />
                     );
                   }}
                 </For>
               </div>
             </Show>
 
-            {/* Hide dividers while a pane is maximized: there's nothing to
-                resize when one pane fills the canvas, and the chrome frame
-                renders transparent (only the 28 px header is opaque), so
-                the small grip pills would otherwise show through the
-                maximized terminal. */}
+            {/* The review chips sit between linked panes; with one pane
+                filling the canvas there is no edge between two of them. */}
             <Show when={effectiveMaximizedPaneId() === null}>
-              <DividerLayer tree={renderTree()} />
               <ReviewBracesLayer />
             </Show>
-          </Show>
-
-          <Show when={crossProjectMode() !== null && projectedSessionIds().length > 0}>
-            <div class="terminal-chrome-layer absolute inset-0">
-              <For each={projectedSessionIds()}>
-                {(sessionId) => {
-                  const rect = createMemo(() => projectedRectMap().get(sessionId) ?? null);
-                  return <ProjectedSessionFrame sessionId={sessionId} rect={rect()} />;
-                }}
-              </For>
-            </div>
-          </Show>
-
-          {/* DnD chrome layer — ABOVE the panes, pointer-events: none. Holds
-              the drop-zone grip handles (the "where can it land" menu). The
-              dragged pane is its own landing preview: once latched it settles
-              into its slot, so there's no placeholder rect or drag chip.
-              Active-project view only; DropZoneGuides gates on dragState(). */}
-          <Show when={crossProjectMode() === null}>
-            <div class="pointer-events-none absolute inset-0 z-[55]">
-              <DropZoneGuides tree={activeTree()} />
-            </div>
           </Show>
         </div>
       </div>
       <Dock minimizedPanes={scopedMinimizedPanes()} onRestore={onRestoreFromDock} />
+      {/* The tab menu and rename field, opened by the native grid's tabs. */}
+      <TabMenuHost placement={menuPlacement} />
+      <CommandMenuHost placement={menuPlacement} />
     </div>
   );
 };
-
-export default TerminalGrid;

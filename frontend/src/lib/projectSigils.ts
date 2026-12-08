@@ -46,10 +46,6 @@ export type ProjectSigil = (typeof PROJECT_SIGIL_PALETTE)[number];
 /** Sentinel sent to `project_update` to clear an explicit sigil back to derived. */
 export const SIGIL_RESET = "";
 
-export function isValidSigil(g: string): g is ProjectSigil {
-  return (PROJECT_SIGIL_PALETTE as readonly string[]).includes(g);
-}
-
 /**
  * Deterministically pick a sigil for a slug. Matches `derive_sigil` in
  * `crates/raum-core/src/sigil.rs` byte-for-byte (UTF-8 bytes, u32 wrapping

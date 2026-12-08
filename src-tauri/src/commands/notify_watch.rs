@@ -2,9 +2,9 @@
 //!
 //! Both [`git_watcher`](super::git_watcher) and
 //! [`worktree::fs_watcher`](super::worktree) wrap a `notify` backend that can
-//! die under fd/watch pressure — `EMFILE` on macOS FSEvents, `ENOSPC` on Linux
-//! inotify — and only recover with a fresh watcher. The bookkeeping for that is
-//! identical and easy to get subtly wrong, so it lives here once:
+//! die under fd pressure (`EMFILE` on FSEvents) and only recover with a fresh
+//! watcher. The bookkeeping for that is identical and easy to get subtly
+//! wrong, so it lives here once:
 //!
 //! * [`HealthState`] — the error/rebuild state machine (record ok/err,
 //!   rebuild-eligibility, exponential backoff after failed rebuilds).

@@ -10,14 +10,10 @@
 import { Component, For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "solid-sonner";
-import {
-  EMPTY_WORKTREE_STATUS,
-  clearWorktreeListCache,
-  type Worktree,
-  type WorktreeStatus,
-} from "../stores/worktreeStore";
+import { EMPTY_WORKTREE_STATUS, type Worktree, type WorktreeStatus } from "../stores/worktreeStore";
 import { idsByWorktreeId, terminalStore, type TerminalRecord } from "../stores/terminalStore";
 import { createOperationProgress } from "../lib/operationProgress";
+import { relistWorktrees } from "../lib/relistWorktrees";
 import {
   AlertCircleIcon,
   FolderIcon,
@@ -197,7 +193,7 @@ export const DeleteWorktreeModal: Component<DeleteWorktreeModalProps> = (props) 
         onProgress: channel,
       });
 
-      clearWorktreeListCache(props.projectSlug);
+      void relistWorktrees(props.projectSlug);
       toast.success("Worktree removed", {
         description: branch() ?? props.worktree.path,
       });

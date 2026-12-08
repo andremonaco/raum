@@ -4,6 +4,7 @@ pub mod hooks;
 pub mod hydrate;
 pub mod orchestrate;
 pub mod pattern;
+pub mod plan;
 pub mod prefix;
 pub mod worktree;
 
@@ -14,6 +15,7 @@ pub use hooks::{
 pub use hydrate::{
     HydrationError, HydrationReport, apply_hydration, apply_hydration_async,
     apply_hydration_async_with_progress, apply_hydration_with_progress,
+    apply_plan_async_with_progress, apply_plan_with_progress,
 };
 pub use orchestrate::{
     CreateError, CreateParams, CreateReport, Progress, StepStatus, create_worktree,
@@ -23,6 +25,9 @@ pub use orchestrate::{
 pub use pattern::{
     PatternError, PatternInputs, preview_path_pattern, resolve_worktree_pattern,
     validate_path_pattern,
+};
+pub use plan::{
+    HydrationPlan, LeftOut, LeftOutReason, is_noise_filename, list_ignored, plan_hydration,
 };
 pub use prefix::{PrefixContext, apply_branch_prefix};
 pub use worktree::{

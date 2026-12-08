@@ -1,5 +1,5 @@
-//! Integration test: `capture_pane_text` returns plain-text scrollback for
-//! the global ⌘⇧F search. We spawn a session, pump a marker through the
+//! Integration test: `capture_pane_text_tail` returns plain-text scrollback
+//! for the global ⌘⇧F search. We spawn a session, pump a marker through the
 //! shell, then assert the capture contains the marker with no ANSI escapes.
 
 use std::path::PathBuf;
@@ -23,16 +23,27 @@ fn unique_socket() -> String {
     format!("raum-capture-{}-{}", std::process::id(), nanos)
 }
 
+/// Kills the test's server however the test ends, so a failed assertion
+/// leaves no tmux server behind.
+struct KillServerOnDrop(TmuxManager);
+
+impl Drop for KillServerOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill_server();
+    }
+}
+
 #[tokio::test]
-async fn capture_pane_text_returns_plain_scrollback() {
+async fn capture_pane_text_tail_returns_plain_scrollback() {
     if !tmux_available() {
-        eprintln!("capture_pane_text test: tmux not on PATH, skipping");
+        eprintln!("capture_pane_text_tail test: tmux not on PATH, skipping");
         return;
     }
 
     let socket = unique_socket();
     let session_id = format!("cap-{}", std::process::id());
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
 
     let cwd = PathBuf::from("/tmp");
     mgr.new_session(&session_id, &cwd, None, None)
@@ -47,8 +58,8 @@ async fn capture_pane_text_returns_plain_scrollback() {
     for _ in 0..20 {
         sleep(Duration::from_millis(50));
         let snap = mgr
-            .capture_pane_text(&session_id)
-            .expect("capture_pane_text");
+            .capture_pane_text_tail(&session_id, None)
+            .expect("capture_pane_text_tail");
         captured = snap.normal;
         if captured.contains("RAUM_NEEDLE_MARKER") {
             assert!(snap.alternate.is_none(), "no TUI is running");
@@ -59,13 +70,9 @@ async fn capture_pane_text_returns_plain_scrollback() {
                 "capture should not contain ANSI escapes: {captured:?}"
             );
 
-            let _ = mgr.kill_session(&session_id);
-            let _ = mgr.kill_server();
             return;
         }
     }
 
-    let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
     panic!("marker never appeared in tmux capture; last stdout:\n{captured}");
 }

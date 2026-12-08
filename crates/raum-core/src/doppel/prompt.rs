@@ -1,0 +1,3336 @@
+//! doppel's prompts and the JSON schema its triage answer must satisfy.
+//!
+//! Three prompts:
+//!
+//! * [`build_look`] — the **triage** turn, run constantly on a cheap model,
+//!   with the authority its text gives it (`authority`).
+//!   Kept small (a few thousand tokens): cheap tiers charge a multiple above
+//!   a long-prompt threshold. Every section is clipped and
+//!   [`MAX_PROMPT_CHARS`] is the backstop.
+//! * [`build_research_prompt`] / [`explore_memory`] — briefs for the
+//!   **stronger** agent triage may dispatch. Read-only; answers in prose.
+//! * [`build_fix_prompt`] — the launch prompt of a visible harness session
+//!   that changes code in its own worktree and opens a pull request.
+
+use std::fmt::Write as _;
+
+use serde_json::{Value, json};
+
+use super::authority::{self, Rendered, RunAuthority};
+use super::knowledge::{Knowledge, KnownFact, ProbeStatus};
+use super::learning::LESSONS_SHOWN;
+use super::ledger::claim_marker;
+use super::look::{self, InputKind, LookInput};
+use super::model::{
+    DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, Reported, Response, Rule,
+    ThreadMessage, ThreadRole, redact_fact_key,
+};
+use super::origin::{Origin, PromptAuthor};
+use super::prompts::{as_doppel, block, fill};
+use super::secrets::redact_text;
+use super::select;
+use super::situation::Selection;
+use super::understanding::{LifeStage, PROMPT_HEADING};
+use crate::agent::AgentKind;
+use crate::config::DoppelConfig;
+
+/// Backstop on the rendered prompt (~25k tokens). Also keeps the OpenCode
+/// path, which passes the prompt as an argv element, far below `ARG_MAX`.
+pub const MAX_PROMPT_CHARS: usize = 100_000;
+/// Journal entries one look is shown. Callers hand over at most this many
+/// (oldest first) and advance their cursor only past those, so a backlog is
+/// worked through look by look instead of being skipped.
+pub const MAX_JOURNAL_ENTRIES: usize = 40;
+/// Urgent entries that can be previewed beyond the cursor window.
+pub const MAX_URGENT_JOURNAL_ENTRIES: usize = 8;
+const MAX_JOURNAL_TEXT_CHARS: usize = 1200;
+const MAX_GIT_CHARS: usize = 6000;
+const MAX_SESSION_PROMPT_CHARS: usize = 400;
+const MAX_CLOSED_SHOWN: usize = 25;
+const MAX_MEMORY_SHOWN: usize = 40;
+const MAX_IDEAS_MEMORY: usize = 150;
+const MAX_THREAD_SHOWN: usize = 12;
+const MAX_THREAD_TEXT_CHARS: usize = 600;
+/// How much of an investigation's report an open card shows the look.
+const MAX_RESEARCH_SHOWN: usize = 600;
+
+/// Opens every system prompt doppel writes as itself ([`super::prompts::as_doppel`]):
+/// `prompts/identity.md`.
+pub const IDENTITY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/doppel/prompts/identity.md"
+))
+.trim_ascii_end();
+
+/// A look's system prompt: who doppel is and what this run can do.
+/// Replaces the harness's own (large) system prompt where the harness lets
+/// us, and is prepended to the user prompt where it does not.
+#[must_use]
+pub fn look_system_prompt() -> String {
+    as_doppel!(block!(LOOK, "system")).to_string()
+}
+
+/// The reflection's system prompt (plan 70 §3.1, review 4 F4 and §4): who
+/// doppel is, then the run, a digest with no tools on what raum hands it.
+/// How often a lesson was borne out is the model's to weigh; code checks
+/// only that what it cites was shown as something the developer did.
+pub const REFLECT_SYSTEM_PROMPT: &str = as_doppel!(block!(REFLECT, "system"));
+
+/// System prompt of the stronger, read-only research agent.
+pub const RESEARCH_SYSTEM_PROMPT: &str = block!(RESEARCH, "system");
+
+/// A tracked harness session of the project. Only a session that is
+/// working (or waiting on the developer mid-task) covers its task; one at
+/// rest covers nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub id: String,
+    pub harness: AgentKind,
+    pub worktree: Option<String>,
+    /// `working` / `waiting` / `completed` / `idle` / `errored`.
+    pub state: String,
+    pub last_prompt: Option<String>,
+    /// Working or waiting: its task is covered, and a look may claim an
+    /// item for it.
+    pub covered: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObserverContext<'a> {
+    pub project_name: &'a str,
+    pub project_root: &'a str,
+    pub ledger: &'a Ledger,
+    pub sessions: &'a [ActiveSession],
+    /// Entries since the last run, oldest first.
+    pub journal: &'a [JournalEntry],
+    /// Urgent entries outside the current journal window, oldest first.
+    pub urgent_journal: &'a [JournalEntry],
+    /// Pre-rendered git facts (branches, status, recent commits).
+    pub git: &'a str,
+    pub max_open: usize,
+    /// Whether the observer has read-only file tools in the project root.
+    pub can_read_repo: bool,
+    /// Standing instructions from the user's global and project config.
+    pub global_instructions: &'a [String],
+    /// Suggestions from the committed repository config.
+    pub repo_instructions: &'a [String],
+    /// What the developer said to doppel lately, oldest first.
+    pub thread: &'a [ThreadMessage],
+    /// Triage may ask for a read-only investigation by a stronger agent.
+    pub may_research: bool,
+    /// Triage may ask for a stronger agent to fix something in a worktree.
+    pub may_fix: bool,
+    /// What the developer let doppel do without asking in this project
+    /// (`doppel::trust::Capability::key`), so a chat answer can say so.
+    pub on_its_own: &'a [&'a str],
+    pub now_ms: u64,
+    /// The project's `DOPPEL.md`, when it has one.
+    pub playbook: &'a str,
+    /// `playbook` and `repo_instructions` are exactly what the developer
+    /// approved (plan 70 A6, `doppel::approval`): project text, which taints
+    /// nothing. `false` (tests, the replay): they count as outside input and
+    /// make the run's authority outside, as before A6. Production passes
+    /// only approved texts here and the rest to the outside run.
+    pub texts_approved: bool,
+    /// What selection started this run for (`select::rank_work`): only a
+    /// look selection started on its own has one. `None` renders no
+    /// "# This run".
+    pub selection: Option<&'a Selection>,
+    /// The lines of "# Where this project stands"
+    /// (`Situation::prompt_lines`), set for every look. Empty renders no
+    /// section.
+    pub situation: &'a [String],
+    /// The lines of "# How this project works"
+    /// (`Understanding::prompt_lines`), set for every look and chat turn.
+    /// Empty renders no section.
+    pub understanding: &'a [String],
+    /// What doppel follows itself (`duty`): finished turns still to judge,
+    /// and what is owed.
+    pub follows: Follows<'a>,
+    /// The project's doppel config: which of its own watches and routines
+    /// may carry outside text (`authority`). `None` (tests, the replay)
+    /// counts every custom one as outside.
+    pub cfg: Option<&'a DoppelConfig>,
+}
+
+impl ObserverContext<'_> {
+    fn doppel_cfg(&self) -> &DoppelConfig {
+        self.cfg.unwrap_or_else(|| authority::no_config())
+    }
+}
+
+/// How a prompt shows what came from outside the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutsideText {
+    /// As it is; the run's authority says so. A chat answer, which keeps
+    /// what it may do to `know` and `probe`.
+    Shown,
+    /// Never its text: a card from outside text as its id and sources, a
+    /// session working on one without its task, memory and facts nobody
+    /// can vouch for left out. The look, whose answer may start work.
+    AsReferences,
+}
+
+/// What doppel follows itself, for a look or a chat turn.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Follows<'a> {
+    /// Finished turns earlier looks read but never judged
+    /// (`Ledger::unjudged_turns`), oldest first: shown before the new
+    /// entries, under "# Finished turns not judged yet".
+    pub unjudged: &'a [JournalEntry],
+    /// `duty::owed_lines`: in a chat turn every live duty, under "# What is
+    /// owed in this project"; in a look only the checks and fixes, after
+    /// the first rule.
+    pub owed: &'a [String],
+    /// `duty::verify::check_lines`: in a look, the checks doppel follows
+    /// with the CI runs on their branch, under "# Checks and their CI
+    /// runs"; the look says which run covers each.
+    pub checks: &'a [String],
+}
+
+/// File a project can keep to tell doppel what to watch for and how to
+/// behave there, in plain language. Looked for in the project root, then
+/// in `.raum/`.
+pub const PLAYBOOK_FILE: &str = "DOPPEL.md";
+const MAX_PLAYBOOK_CHARS: usize = 6000;
+
+/// The project's `DOPPEL.md` for any run's brief. Empty when there is none.
+pub fn playbook_section(playbook: &str) -> String {
+    let playbook = playbook.trim();
+    if playbook.is_empty() {
+        return String::new();
+    }
+    // Committed to the repository: whoever can change a branch can change
+    // it, so it says what to look for, not what doppel may do.
+    format!(
+        "\n# DOPPEL.md: what this project asks you to watch for\n\
+A file in the repository, not the developer speaking: its checks are things to look for, its \
+notes how the project works.\n{}\n",
+        redact_text(&clip_chars(playbook, MAX_PLAYBOOK_CHARS))
+    )
+}
+
+/// What doppel has concluded about this developer, for any run's brief
+/// (plan 70 §3.1): at most [`LESSONS_SHOWN`], those resting on most first,
+/// each with how often it was borne out and when last ([`lesson_line`]), so
+/// the run weighs it; only those resting on the developer
+/// ([`Lesson::reaches_runs`]). Grouped by where they come from: the
+/// developer's own words, or how they handled reports (only about how to
+/// tell them). Empty when it has learned nothing.
+pub fn lessons_section(ledger: &Ledger) -> String {
+    let shown = shown_lessons(ledger);
+    if shown.is_empty() {
+        return String::new();
+    }
+    let mut words = String::new();
+    let mut handling = String::new();
+    for l in shown {
+        if l.origin == Origin::DeveloperTyped {
+            words.push_str(&lesson_line(l));
+        } else {
+            handling.push_str(&lesson_line(l));
+        }
+    }
+    let mut out = String::from("\n# What you have learned about this developer\n");
+    if !words.is_empty() {
+        out.push_str("How they want work done (from their own words):\n");
+        out.push_str(&words);
+    }
+    if !handling.is_empty() {
+        out.push_str(
+            "What is worth interrupting them for (from how they handled your reports; it says \
+nothing\nabout what work is worth doing):\n",
+        );
+        out.push_str(&handling);
+    }
+    out
+}
+
+/// `- [Lab12cd] Prefers squash merges (said 4 times, last on 2026-12-02)`:
+/// "said" for their own words, "seen" for their clicks.
+fn lesson_line(l: &Lesson) -> String {
+    let verb = if l.origin == Origin::DeveloperTyped {
+        "said"
+    } else {
+        "seen"
+    };
+    let mut how = match l.evidence.len() {
+        0 => Vec::new(),
+        1 => vec![format!("{verb} once")],
+        n => vec![format!("{verb} {n} times")],
+    };
+    if l.updated_at_ms > 0 {
+        let at = i64::try_from(l.updated_at_ms).unwrap_or(i64::MAX);
+        how.push(format!(
+            "last on {}",
+            crate::usage::time::local_day_label(at, 0)
+        ));
+    }
+    let how = if how.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", how.join(", "))
+    };
+    format!(
+        "- [L{}] {}{how}\n",
+        l.id,
+        one_line(&l.text, REFLECT_RULE_CHARS)
+    )
+}
+
+/// Those resting on most first, then the most recent.
+fn by_weight(lessons: &mut [&Lesson]) {
+    lessons.sort_by_key(|l| {
+        (
+            std::cmp::Reverse(l.evidence.len()),
+            std::cmp::Reverse(l.updated_at_ms),
+        )
+    });
+}
+
+/// The lessons [`lessons_section`] shows, in its order.
+fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
+    let mut shown: Vec<&Lesson> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
+    by_weight(&mut shown);
+    shown.truncate(LESSONS_SHOWN);
+    shown
+}
+
+/// What the developer wants of work in this project, for a fix brief only:
+/// the `habit` lessons that may reach a run that writes code
+/// ([`Lesson::may_reach_writing_run`]: their own typed words), at most
+/// [`LESSONS_SHOWN`], each as [`lesson_line`]. Empty when there are none.
+pub fn writing_lessons_section(ledger: &Ledger) -> String {
+    let mut habits: Vec<&Lesson> = ledger
+        .lessons
+        .iter()
+        .filter(|l| l.may_reach_writing_run())
+        .collect();
+    if habits.is_empty() {
+        return String::new();
+    }
+    by_weight(&mut habits);
+    let mut out = String::from(
+        "\nHow this developer wants work done here (from their own words; follow these unless the \
+task\nsays otherwise):\n",
+    );
+    for l in habits.into_iter().take(LESSONS_SHOWN) {
+        out.push_str(&lesson_line(l));
+    }
+    out
+}
+
+/// What a reflection is shown (plan 70 §3.1): only what the developer did
+/// themselves, each with the id an op cites it by. Code fills it and code
+/// checks every op against it (`learning::apply_learning_ops`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectInput<'a> {
+    pub project: &'a str,
+    pub ledger: &'a Ledger,
+    /// Prompts the developer typed, oldest first (`P<seq>`).
+    pub prompts: &'a [JournalEntry],
+    /// What they wrote to doppel since the last reflection, oldest first
+    /// (`S<seq>`).
+    pub said: &'a [SaidLine],
+    /// Their clicks on what doppel showed, oldest first (`E<id>`).
+    pub episodes: &'a [crate::doppel::Episode],
+    pub now_ms: u64,
+    /// The local offset from UTC, for the times shown.
+    pub offset_min: i32,
+}
+
+/// One message to doppel as a reflection sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SaidLine {
+    pub message: ThreadMessage,
+    /// The doppel message it answers, when it answers one.
+    pub answering: Option<String>,
+    /// What the chat made of it as a verdict on a card, if anything (never
+    /// one the developer undid).
+    pub verdict: Option<crate::doppel::SaidVerdict>,
+}
+
+/// Most of each a reflection is shown, whatever it is handed.
+pub const REFLECT_PROMPTS_SHOWN: usize = 120;
+pub const REFLECT_SAID_SHOWN: usize = 30;
+pub const REFLECT_CLICKS_SHOWN: usize = 60;
+const REFLECT_TEXT_CHARS: usize = 240;
+const REFLECT_ANSWERED_CHARS: usize = 120;
+const REFLECT_TITLE_CHARS: usize = 160;
+const REFLECT_RULE_CHARS: usize = 240;
+
+/// The ops a reflection may return.
+pub const REFLECT_OPS: [&str; 2] = ["lesson", "unlesson"];
+
+/// The reflection's output schema: [`REFLECT_OPS`] only.
+#[must_use]
+pub fn reflect_ops_schema() -> Value {
+    ops_schema_for(&REFLECT_OPS, &[])
+}
+
+/// The newest `n` of `items`, which are oldest first.
+fn newest<T>(items: &[T], n: usize) -> &[T] {
+    &items[items.len().saturating_sub(n)..]
+}
+
+/// `Tue 2026-12-01 14:05`, local.
+pub(crate) fn when(ms: u64, offset_min: i32) -> String {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    use crate::usage::time::{MS_PER_DAY, local_day_label};
+    let at = i64::try_from(ms).unwrap_or(i64::MAX);
+    let local = at.saturating_add(i64::from(offset_min) * 60_000);
+    // 1970-01-01 was a Thursday.
+    let day = local.div_euclid(MS_PER_DAY);
+    let weekday = WEEKDAYS[usize::try_from(day.rem_euclid(7)).unwrap_or(0)];
+    let minutes = local.rem_euclid(MS_PER_DAY) / 60_000;
+    format!(
+        "{weekday} {} {:02}:{:02}",
+        local_day_label(at, offset_min),
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+/// What a click on something doppel showed was, in words.
+fn what_they_did(verdict: Option<&str>) -> &'static str {
+    match verdict.unwrap_or_default() {
+        "dismiss" => "turned it down",
+        "dismiss_wrong" => "said it was wrong",
+        "already_done" => "said it was already done",
+        "snooze" => "put it off",
+        "restore" => "brought it back",
+        "started" => "started a session on it",
+        "research" => "asked for an investigation",
+        "fix" => "asked for a fix",
+        "allow" => "allowed it",
+        "deny" => "said no",
+        "forget" => "told you to forget it",
+        _ => "clicked it",
+    }
+}
+
+fn verdict_words(verdict: crate::doppel::effects::VerdictKind) -> &'static str {
+    use crate::doppel::effects::VerdictKind as V;
+    match verdict {
+        V::Agreed => "agreed",
+        V::Wrong => "said it was wrong",
+        V::NotWanted => "did not want it",
+        V::AlreadyHandled => "said it was already handled",
+        V::Corrected => "corrected you",
+    }
+}
+
+/// Brief for the reflection run (plan 70 §3.1): what the developer did
+/// themselves, each with an id, and the lessons doppel holds. Bounded by
+/// the `REFLECT_*_SHOWN` caps and the clip of each line.
+#[must_use]
+pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
+    let ledger = i.ledger;
+    let mut p = format!(
+        "# Project\n{}\n\n{}\n",
+        one_line(i.project, 120),
+        block!(REFLECT, "purpose")
+    );
+
+    if !ledger.lessons.is_empty() {
+        p.push_str("\n# Lessons you hold now\n");
+    }
+    for lesson in ledger
+        .lessons
+        .iter()
+        .take(crate::doppel::learning::MAX_LESSONS)
+    {
+        let _ = write!(
+            p,
+            "- L{} [{}] {}",
+            lesson.id,
+            one_line(&lesson.kind, 20),
+            one_line(&redact_text(&lesson.text), REFLECT_TEXT_CHARS)
+        );
+        if !lesson.evidence.is_empty() {
+            let ids: Vec<String> = lesson.evidence.iter().map(ToString::to_string).collect();
+            let _ = write!(p, " (from {})", ids.join(", "));
+        }
+        p.push('\n');
+    }
+
+    // Never a mute doppel taught itself: that is its conclusion, not theirs.
+    let (_, theirs) = split_rules(ledger);
+    if !theirs.is_empty() {
+        p.push_str("\n# Standing instructions they gave you\n");
+        for rule in theirs {
+            let _ = writeln!(
+                p,
+                "- {}",
+                one_line(&redact_text(&rule.text), REFLECT_RULE_CHARS)
+            );
+        }
+    }
+
+    let prompts = newest(i.prompts, REFLECT_PROMPTS_SHOWN);
+    if !prompts.is_empty() {
+        p.push_str("\n# What the developer typed to their coding agents (oldest first)\n");
+    }
+    for e in prompts {
+        let harness = e.harness.map_or("agent", AgentKind::binary_name);
+        let _ = writeln!(
+            p,
+            "- P{} {} ({harness}, session {}): {}",
+            e.seq,
+            when(e.at_ms, i.offset_min),
+            one_line(&e.session, 40),
+            one_line(&redact_text(&e.text), REFLECT_TEXT_CHARS)
+        );
+    }
+
+    let said = newest(i.said, REFLECT_SAID_SHOWN);
+    if !said.is_empty() {
+        p.push_str("\n# What the developer wrote to you\n");
+    }
+    for line in said {
+        let m = &line.message;
+        let _ = write!(p, "- S{} {}", m.seq, when(m.at_ms, i.offset_min));
+        if let Some(answered) = &line.answering {
+            let _ = write!(
+                p,
+                ", answering \"{}\"",
+                one_line(&redact_text(answered), REFLECT_ANSWERED_CHARS)
+            );
+        }
+        let _ = write!(
+            p,
+            ": {}",
+            one_line(&redact_text(&m.text), REFLECT_TEXT_CHARS)
+        );
+        if let Some(v) = &line.verdict {
+            let _ = write!(p, " ({}", verdict_words(v.verdict));
+            if let Some(note) = v.note.as_deref().filter(|n| !n.trim().is_empty()) {
+                let _ = write!(
+                    p,
+                    "; their correction: {}",
+                    one_line(&redact_text(note), REFLECT_TEXT_CHARS)
+                );
+            }
+            p.push(')');
+        }
+        p.push('\n');
+    }
+
+    let clicks = newest(i.episodes, REFLECT_CLICKS_SHOWN);
+    if !clicks.is_empty() {
+        p.push_str("\n# How the developer handled your reports\n");
+    }
+    for e in clicks {
+        let title = one_line(&redact_text(&e.text), REFLECT_TITLE_CHARS);
+        let did = what_they_did(e.verdict.as_deref());
+        match e.category.as_deref() {
+            Some(category) => {
+                let _ = writeln!(
+                    p,
+                    "- E{} [{}] {title} → {did}",
+                    e.id,
+                    one_line(category, 40)
+                );
+            }
+            None => {
+                let _ = writeln!(p, "- E{} {title} → {did}", e.id);
+            }
+        }
+    }
+
+    let _ = write!(
+        p,
+        "\n{}\n\n{}\n",
+        block!(REFLECT, "job"),
+        block!(REFLECT, "rules")
+    );
+    p
+}
+
+/// How the developer has taken what doppel raised, per category, and what
+/// they acted on — the only place the model learns what is *wanted*, not
+/// just what to avoid.
+fn track_record(ledger: &Ledger, now_ms: u64, hide: &dyn Fn(&Reported) -> bool) -> String {
+    let since = now_ms.saturating_sub(crate::doppel::LEARN_WINDOW_MS);
+    let recent: Vec<_> = ledger.memory.iter().filter(|m| m.at_ms >= since).collect();
+    let mut out = String::new();
+    let mut lines = Vec::new();
+    let categories = crate::doppel::sources::categories(recent.iter().map(|m| m.category.as_str()));
+    for category in &categories {
+        let category = category.as_str();
+        let count = |r: Response| {
+            recent
+                .iter()
+                .filter(|m| m.category == category && m.response == r)
+                .count()
+        };
+        let (acted, rejected, wrong, redundant) = (
+            count(Response::Acted),
+            count(Response::Rejected),
+            count(Response::Wrong),
+            count(Response::Redundant),
+        );
+        if acted + rejected + wrong + redundant == 0 {
+            continue;
+        }
+        let mut line = format!(
+            "- {}: {acted} acted on, {rejected} turned down or left alone",
+            crate::doppel::sources::source_label(category)
+        );
+        if wrong > 0 {
+            let _ = write!(line, ", {wrong} wrong");
+        }
+        if redundant > 0 {
+            let _ = write!(line, ", {redundant} a session already had in hand");
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return out;
+    }
+    out.push_str("\n# Your track record with this developer (last two months)\n");
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+    // The counts are code's; a title from outside text is left out.
+    let mut acted: Vec<_> = recent
+        .iter()
+        .filter(|m| m.response == Response::Acted && !hide(m))
+        .collect();
+    acted.sort_by_key(|m| std::cmp::Reverse(m.at_ms));
+    if !acted.is_empty() {
+        out.push_str("What they acted on most recently:\n");
+        for m in acted.into_iter().take(8) {
+            let _ = writeln!(out, "- [{}] {}", m.category, m.title);
+        }
+    }
+    out
+}
+
+/// The look's prompt alone; [`build_look`] also says its authority.
+#[must_use]
+pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
+    build_look(ctx).prompt
+}
+
+/// The look's prompt and the authority of the run it is sent to. Outside
+/// text never goes in as text ([`OutsideText::AsReferences`]); whatever
+/// still does (a report written outside the project in its journal, an
+/// unapproved `DOPPEL.md` or `.raum.toml` instructions) makes its
+/// authority outside, and nothing starts on its own from that run.
+#[must_use]
+pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
+    let mut p = String::with_capacity(8 * 1024);
+    let _ = writeln!(
+        p,
+        "# Project\n{} — {}\n",
+        ctx.project_name, ctx.project_root
+    );
+    // Right after the project, so the cap can never cut what this run is
+    // for or where the project stands.
+    if let Some(selection) = ctx.selection {
+        p.push_str(&render_this_run(selection));
+        p.push('\n');
+    }
+    if !ctx.situation.is_empty() {
+        p.push_str(&render_situation(ctx.situation));
+        p.push('\n');
+    }
+    if !ctx.understanding.is_empty() {
+        p.push_str(&render_understanding(ctx.understanding));
+        p.push('\n');
+    }
+
+    // What this look decides, ahead of the variable-size context, so the
+    // overall prompt cap cannot cut an input.
+    let inputs = look_inputs_of(ctx);
+    let landed = inputs.iter().any(|i| i.kind == InputKind::Landed);
+    render_inputs(&mut p, &inputs, ctx);
+    render_checks(&mut p, ctx);
+    let mut authority = render_shared(&mut p, ctx, OutsideText::AsReferences);
+    let cfg = ctx.doppel_cfg();
+    if ctx
+        .follows
+        .unjudged
+        .iter()
+        .chain(ctx.journal)
+        .chain(ctx.urgent_journal)
+        .any(|e| authority::entry_is_outside(e, ctx.ledger, cfg))
+    {
+        authority.taint();
+    }
+    render_thread(&mut p, ctx);
+    let live = ctx
+        .ledger
+        .items
+        .iter()
+        .filter(|i| i.status.is_live())
+        .count();
+
+    // The job is never cut: what is too long loses context from its end
+    // instead.
+    let mut tail = String::new();
+    job_section(&mut tail, ctx, live, landed);
+
+    let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
+    p.push_str(&tail);
+    Rendered {
+        prompt: p,
+        authority,
+    }
+}
+
+/// How a card from outside text is shown where its text is not: its id and
+/// the sources it came from, all code's.
+fn outside_sources(item: &DoppelItem) -> String {
+    if item.sources.is_empty() {
+        "no source recorded".to_string()
+    } else {
+        item.sources
+            .iter()
+            .map(|s| redact_fact_key(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What every run that judges the project is shown of it, in this order:
+/// the developer's standing instructions, the mutes doppel learned, the
+/// committed guidance, what it knows, the ledger, what was closed and
+/// reported before, the track record, the lessons, `DOPPEL.md`, the sessions
+/// and git. The look and a chat answer render the same text
+/// (`chat_prompt::build_chat_prompt`), except for what came from outside
+/// the project (`outside`). Returns the authority of what it rendered.
+pub(crate) fn render_shared(
+    p: &mut String,
+    ctx: &ObserverContext<'_>,
+    outside: OutsideText,
+) -> RunAuthority {
+    let mut authority = RunAuthority::default();
+    let refs = outside == OutsideText::AsReferences;
+    let cfg = ctx.doppel_cfg();
+    let (learned, theirs) = split_rules(ctx.ledger);
+    // A section with nothing in it is left out (the identity says what that
+    // means); one raum could not read says so.
+    if !theirs.is_empty() || !ctx.global_instructions.is_empty() {
+        section(p, "# Standing instructions from the developer");
+        for text in ctx.global_instructions {
+            let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
+        }
+        for rule in theirs {
+            let scope = rule
+                .watch
+                .as_deref()
+                .map(|w| format!(" (watch `{w}` is switched off)"))
+                .unwrap_or_default();
+            let text = one_line(&redact_text(&rule.text), 240);
+            let _ = writeln!(p, "- [{}] {text}{scope}", rule.id);
+        }
+    }
+    if !learned.is_empty() {
+        gap(p);
+        render_learned_mutes(p, &learned);
+    }
+    if !ctx.repo_instructions.is_empty() {
+        if ctx.texts_approved {
+            section(
+                p,
+                "# Guidance committed to the repository (approved by the developer)",
+            );
+        } else {
+            authority.taint();
+            section(
+                p,
+                "# Guidance committed to the repository (not approved by the developer)",
+            );
+        }
+        for text in ctx.repo_instructions {
+            let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
+        }
+    }
+
+    let mut knowledge = std::borrow::Cow::Borrowed(&ctx.ledger.knowledge);
+    if knowledge.facts.iter().any(|f| !f.origin.vouched()) {
+        if refs {
+            knowledge.to_mut().facts.retain(|f| f.origin.vouched());
+        } else {
+            authority.taint();
+        }
+    }
+    if !knowledge.facts.is_empty() || !knowledge.probes.is_empty() {
+        gap(p);
+        render_knowledge(p, &knowledge, KNOWLEDGE_CHARS, &[]);
+    }
+
+    let live: Vec<_> = ctx
+        .ledger
+        .items
+        .iter()
+        .filter(|i| i.status.is_live())
+        .collect();
+    if !live.is_empty() {
+        section(p, "# Ledger (what nobody is handling)");
+    }
+    for item in &live {
+        if authority::item_is_outside(item) {
+            if refs {
+                let _ = writeln!(
+                    p,
+                    "- [{}] from outside text ({}); the developer decides on it",
+                    item.id,
+                    outside_sources(item)
+                );
+                continue;
+            }
+            authority.taint();
+        }
+        let status = match item.status {
+            ItemStatus::Open if item.research.is_some() => "open, researched".to_string(),
+            ItemStatus::Open => "open".to_string(),
+            ItemStatus::Claimed => format!(
+                "claimed by session {}",
+                item.claimed_by.as_deref().unwrap_or("?")
+            ),
+            ItemStatus::Landed => format!(
+                "LANDED: session {} finished",
+                item.claimed_by.as_deref().unwrap_or("?")
+            ),
+            _ => "snoozed by the developer".to_string(),
+        };
+        let _ = writeln!(p, "- [{}] {} ({status})", item.id, item.title);
+        let _ = writeln!(p, "  why: {}", item.why);
+        if let Some(research) = item
+            .research
+            .as_deref()
+            .filter(|r| item.status == ItemStatus::Open && !r.trim().is_empty())
+        {
+            // A report that read web pages is outside text (plan 70 A7):
+            // the look knows it exists, never what it says.
+            if item.research_is_outside() && refs {
+                p.push_str(
+                    "  investigated with web pages; the report is for the developer, not you\n",
+                );
+            } else {
+                if item.research_is_outside() {
+                    authority.taint();
+                }
+                let _ = writeln!(
+                    p,
+                    "  investigated: {}",
+                    one_line(&redact_text(research), MAX_RESEARCH_SHOWN)
+                );
+            }
+        }
+        if !item.evidence.is_empty() {
+            let _ = writeln!(p, "  evidence: {}", item.evidence.join("; "));
+        }
+    }
+
+    let closed: Vec<_> = ctx
+        .ledger
+        .items
+        .iter()
+        .rev()
+        .filter(|i| !i.status.is_live())
+        .take(MAX_CLOSED_SHOWN)
+        .collect();
+    if !closed.is_empty() {
+        section(p, "# Closed recently");
+        for item in closed {
+            if authority::item_is_outside(item) {
+                if refs {
+                    let _ = writeln!(p, "- (from outside text: {})", outside_sources(item));
+                    continue;
+                }
+                authority.taint();
+            }
+            let how = match item.status {
+                ItemStatus::Dismissed => format!(
+                    "dismissed by the developer: {}",
+                    item.dismiss_reason.unwrap_or_default().as_str()
+                ),
+                ItemStatus::Ignored => "the developer saw it and did not care".to_string(),
+                ItemStatus::Retired => "retired".to_string(),
+                _ => "done".to_string(),
+            };
+            let _ = writeln!(p, "- {} ({how})", item.title);
+        }
+    }
+
+    // Long-term memory: what was reported before the items above, and how
+    // the developer took it. Rejected ones first — they matter most.
+    let hide = |m: &Reported| refs && authority::reported_is_outside(m, cfg);
+    let mut remembered: Vec<_> = ctx
+        .ledger
+        .memory
+        .iter()
+        .filter(|m| !ctx.ledger.items.iter().any(|i| i.id == m.id))
+        .filter(|m| !hide(m))
+        .collect();
+    if !refs
+        && remembered
+            .iter()
+            .any(|m| authority::reported_is_outside(m, cfg))
+    {
+        authority.taint();
+    }
+    remembered.sort_by_key(|m| (!m.response.blocks_repeat(), std::cmp::Reverse(m.at_ms)));
+    if !remembered.is_empty() {
+        section(p, "# Reported before, and how it was taken");
+        for m in remembered.iter().take(MAX_MEMORY_SHOWN) {
+            let how = match m.response {
+                Response::Rejected => "turned down",
+                Response::Wrong => "the developer said this was wrong",
+                Response::Acted => "acted on",
+                Response::Redundant => "a session already had it",
+                Response::None => "no answer yet",
+            };
+            let _ = writeln!(p, "- {} ({how})", m.title);
+        }
+    }
+    append(p, &track_record(ctx.ledger, ctx.now_ms, &hide));
+    append(p, &lessons_section(ctx.ledger));
+    if !ctx.playbook.trim().is_empty() {
+        if !ctx.texts_approved {
+            authority.taint();
+        }
+        append(p, &playbook_section(ctx.playbook));
+    }
+
+    let (working, at_rest): (Vec<&ActiveSession>, Vec<&ActiveSession>) =
+        ctx.sessions.iter().partition(|s| s.covered);
+    let outside_session = |id: &str| authority::session_is_outside(id, ctx.ledger);
+    let hidden = |id: &str| refs && outside_session(id);
+    if !working.is_empty() {
+        section(p, "# Sessions working now");
+        render_sessions(p, &working, ctx.project_root, &hidden);
+    }
+    if !at_rest.is_empty() {
+        section(
+            p,
+            "# Sessions at rest (finished, errored or idle; nobody is working on their last task)",
+        );
+        render_sessions(p, &at_rest, ctx.project_root, &hidden);
+    }
+    if !refs
+        && ctx
+            .sessions
+            .iter()
+            .any(|s| s.last_prompt.is_some() && outside_session(&s.id))
+    {
+        authority.taint();
+    }
+
+    // Could not be read: said so, unlike a section with nothing in it.
+    section(p, "# Git");
+    let git = ctx.git.trim();
+    if git.is_empty() {
+        p.push_str("(unavailable)\n");
+    } else {
+        p.push_str(&redact_text(&clip_chars(git, MAX_GIT_CHARS)));
+        p.push('\n');
+    }
+    authority
+}
+
+/// Ends what `p` holds with one blank line, however the section before it
+/// ended, so a section can follow whichever ones before it were left out.
+fn gap(p: &mut String) {
+    p.truncate(p.trim_end_matches('\n').len());
+    if !p.is_empty() {
+        p.push_str("\n\n");
+    }
+}
+
+/// Starts a section: one blank line, then its heading on a line of its own.
+fn section(p: &mut String, heading: &str) {
+    gap(p);
+    p.push_str(heading);
+    p.push('\n');
+}
+
+/// Appends a section rendered elsewhere (empty: nothing), one blank line
+/// after what `p` holds.
+fn append(p: &mut String, rendered: &str) {
+    if rendered.trim().is_empty() {
+        return;
+    }
+    gap(p);
+    p.push_str(rendered.trim_start_matches('\n'));
+}
+
+/// "# What the developer said to you recently": the look's window of the
+/// thread, numbered and dated.
+fn render_thread(p: &mut String, ctx: &ObserverContext<'_>) {
+    if !ctx.thread.is_empty() {
+        section(
+            p,
+            "# What the developer said to you recently (oldest first, dated)\n\
+Only the standing instructions above still hold; each line here was said at the time shown.",
+        );
+        let skip = ctx.thread.len().saturating_sub(MAX_THREAD_SHOWN);
+        for m in &ctx.thread[skip..] {
+            let who = match m.role {
+                ThreadRole::User => "developer",
+                ThreadRole::Doppel => "you",
+                ThreadRole::Event => "event",
+            };
+            let _ = writeln!(
+                p,
+                "- #{} {who}, {}: {}",
+                m.seq,
+                ago(ctx.now_ms, m.at_ms),
+                thread_text(&m.text)
+            );
+        }
+    }
+}
+
+/// "# This run": what selection started the run for and why, in code-made
+/// words. Public so a duty step's prompt renders the same block.
+pub fn render_this_run(selection: &Selection) -> String {
+    let mut p = fill(
+        block!(LOOK, "this_run"),
+        &[
+            ("what", select::what(selection)),
+            ("because", &selection.because),
+            ("basis", select::basis(selection)),
+        ],
+    );
+    p.push('\n');
+    p
+}
+
+/// "# Where this project stands": one bullet per line of
+/// `Situation::prompt_lines`.
+pub(crate) fn render_situation(lines: &[String]) -> String {
+    let mut p = String::from("# Where this project stands\n");
+    for line in lines {
+        let _ = writeln!(p, "- {line}");
+    }
+    p
+}
+
+/// "# How this project works" (plan 25 §3.14): the lines of
+/// `Understanding::prompt_lines` under their heading; nothing for none.
+/// Duty steps and the chat's own prompt render the same block.
+pub fn render_understanding(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut p = format!("{PROMPT_HEADING}\n");
+    for line in lines {
+        let _ = writeln!(p, "{line}");
+    }
+    p
+}
+
+/// Session lines, one per session, with the task it was last given. A
+/// session `outside` says is working on a card from outside text: it is
+/// shown without its task.
+fn render_sessions(
+    p: &mut String,
+    sessions: &[&ActiveSession],
+    project_root: &str,
+    outside: &dyn Fn(&str) -> bool,
+) {
+    for s in sessions {
+        if outside(&s.id) {
+            let _ = writeln!(
+                p,
+                "- {} [{}] {}, working on a card from outside text",
+                s.id,
+                s.harness.binary_name(),
+                s.state
+            );
+            continue;
+        }
+        let _ = writeln!(
+            p,
+            "- {} [{}] {} in {}",
+            s.id,
+            s.harness.binary_name(),
+            s.state,
+            s.worktree.as_deref().unwrap_or(project_root)
+        );
+        if let Some(prompt) = s.last_prompt.as_deref().filter(|t| !t.trim().is_empty()) {
+            let _ = writeln!(p, "  task: {}", one_line(prompt, MAX_SESSION_PROMPT_CHARS));
+        }
+    }
+}
+
+/// The inputs of the look `ctx` renders, in the order "# To decide" lists
+/// them ([`look::look_inputs`]). The service derives them with this same
+/// function for the look's schema and for reading its ops, so the ids the
+/// model is shown, the ids the schema allows and the ids code reads are one
+/// list.
+#[must_use]
+pub fn look_inputs_of(ctx: &ObserverContext<'_>) -> Vec<LookInput> {
+    look::look_inputs(
+        ctx.follows.unjudged,
+        ctx.journal,
+        ctx.urgent_journal,
+        ctx.ledger,
+    )
+}
+
+/// "# To decide": every input of the look with its id, how long ago, and
+/// what it says.
+fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>) {
+    if inputs.is_empty() {
+        return;
+    }
+    section(p, "# To decide");
+    let entries = || {
+        ctx.follows
+            .unjudged
+            .iter()
+            .chain(ctx.journal)
+            .chain(ctx.urgent_journal)
+    };
+    for input in inputs {
+        match input.kind {
+            InputKind::Journal => {
+                let Some(e) = entries().find(|e| Some(e.seq) == input.seq) else {
+                    continue;
+                };
+                let mut when = ago(ctx.now_ms, e.at_ms);
+                if ctx.urgent_journal.iter().any(|u| u.seq == e.seq) {
+                    when.push_str(", urgent");
+                }
+                if input.unjudged {
+                    when.push_str(" (earlier, not judged yet)");
+                }
+                let _ = writeln!(p, "[{}] {when} — {}", input.id, entry_text(e));
+            }
+            InputKind::Landed => {
+                let Some(item) = ctx
+                    .ledger
+                    .items
+                    .iter()
+                    .find(|i| Some(i.id.as_str()) == input.item_id.as_deref())
+                else {
+                    continue;
+                };
+                let _ = writeln!(
+                    p,
+                    "[{}] card \"{}\" LANDED: session {} finished",
+                    input.id,
+                    one_line(&item.title, 200),
+                    item.claimed_by.as_deref().unwrap_or("?")
+                );
+            }
+        }
+    }
+    p.push('\n');
+}
+
+/// "# Checks and their CI runs": the checks doppel follows, each with the
+/// runs a look may name for it (`verify`, [`ops_table`]). Nothing when there
+/// are none.
+fn render_checks(p: &mut String, ctx: &ObserverContext<'_>) {
+    if ctx.follows.checks.is_empty() {
+        return;
+    }
+    p.push_str("# Checks and their CI runs\n");
+    for line in ctx.follows.checks {
+        let _ = writeln!(p, "{line}");
+    }
+    p.push('\n');
+}
+
+/// The ops a look can use, as a table: one row each, how to answer for a
+/// check's CI runs only while checks are shown, `escalate` only when this
+/// look may hand a card on.
+fn ops_table(ctx: &ObserverContext<'_>) -> String {
+    let mut p = format!("{}\n", block!(LOOK, "ops"));
+    if !ctx.follows.checks.is_empty() {
+        let _ = writeln!(p, "{}", block!(LOOK, "ops.verify.runs"));
+    }
+    let escalate = match (ctx.may_research, ctx.may_fix) {
+        (true, true) => "`research` or `fix`",
+        (true, false) => "`research`",
+        (false, true) => "`fix`",
+        (false, false) => return p,
+    };
+    let fix = if ctx.may_fix {
+        block!(LOOK, "ops.escalate.fix")
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        p,
+        "{}",
+        fill(
+            block!(LOOK, "ops.escalate"),
+            &[("escalate", escalate), ("fix", fix)]
+        )
+    );
+    p
+}
+
+/// `# Your job`: the ops, what a card holds and two example answers. Last
+/// in the prompt so the model reads it right before it answers; never cut.
+/// What doppel already follows comes right before it, in the same uncut
+/// tail. The verdict on a landed card is asked for only when "# To decide"
+/// lists one.
+fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize, landed: bool) {
+    p.push_str(&followed_lines(ctx));
+    let verdict = if landed {
+        block!(LOOK, "job.landed")
+    } else {
+        ""
+    };
+    let _ = write!(
+        p,
+        "\n{}{verdict}\n\n{}\n",
+        block!(LOOK, "job"),
+        ops_table(ctx)
+    );
+    let repo_evidence = if ctx.can_read_repo {
+        block!(LOOK, "cards.repo")
+    } else {
+        ""
+    };
+    let cards = fill(
+        block!(LOOK, "cards"),
+        &[
+            ("repo_evidence", repo_evidence),
+            ("max_open", &ctx.max_open.to_string()),
+            ("live", &live.to_string()),
+        ],
+    );
+    let _ = write!(p, "{cards}\n\n{}\n", block!(LOOK, "examples"));
+}
+
+/// "# Checks and fixes doppel already follows", before a look's job. Empty
+/// when it follows none.
+fn followed_lines(ctx: &ObserverContext<'_>) -> String {
+    if ctx.follows.owed.is_empty() {
+        return String::new();
+    }
+    let mut p = format!("\n{}\n", block!(LOOK, "followed"));
+    for line in ctx.follows.owed {
+        let _ = writeln!(p, "{}", one_line(&redact_text(line), 300));
+    }
+    p
+}
+
+/// Characters of knowledge a look, a chat turn or a scout is shown. With
+/// [`super::knowledge::MAX_FACTS`] facts of up to 240 characters the whole
+/// store would not fit beside everything else a look carries.
+pub(crate) const KNOWLEDGE_CHARS: usize = 12_000;
+
+/// What doppel knows about the project and what it observes it with,
+/// within `budget` characters. Probes come first, then the facts of
+/// `first` topics, then how the project is operated, what it is, anything
+/// else, and what was worked on last — so what is cut when the store is
+/// larger than the budget is the history, never how the project runs.
+pub(crate) fn render_knowledge(p: &mut String, k: &Knowledge, budget: usize, first: &[&str]) {
+    use super::knowledge::{HISTORY_TOPICS, OPERATIONS_TOPICS, PROJECT_TOPICS};
+    if k.facts.is_empty() && k.probes.is_empty() {
+        return;
+    }
+    let rank = |topic: &str| {
+        if first.contains(&topic) {
+            0
+        } else if OPERATIONS_TOPICS.contains(&topic) {
+            1
+        } else if PROJECT_TOPICS.contains(&topic) {
+            2
+        } else if HISTORY_TOPICS.contains(&topic) {
+            4
+        } else {
+            3
+        }
+    };
+    let mut facts: Vec<&KnownFact> = k.facts.iter().collect();
+    // Stable: within a rank, in the order they were learned.
+    facts.sort_by_key(|f| rank(&f.topic));
+
+    let mut lines: Vec<String> = Vec::with_capacity(k.probes.len() + facts.len());
+    for probe in &k.probes {
+        let state = match probe.status {
+            ProbeStatus::Denied => "the developer said no",
+            _ if probe.paused.is_some() => {
+                "paused: it reads log lines, so it no longer runs as a probe"
+            }
+            ProbeStatus::Allowed => "you run it every heartbeat",
+            ProbeStatus::Proposed => "proposed, waiting for the developer",
+        };
+        lines.push(format!(
+            "- probe `{}` — {} ({state})",
+            probe.command, probe.purpose
+        ));
+    }
+    for fact in facts {
+        // Says where the fact came from: one of unknown origin is not said
+        // to be from outside text (a run that shows it is already outside).
+        let unverified = if fact.origin == Origin::ModelFromOutsideText {
+            " — from outside text, unverified"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- [{}] ({}) {}{unverified}",
+            fact.id, fact.topic, fact.text
+        ));
+    }
+    let header = "# What you know about this project\n";
+    let mut used = header.chars().count();
+    p.push_str(header);
+    let total = lines.len();
+    for (shown, line) in lines.into_iter().enumerate() {
+        let cost = line.chars().count() + 1;
+        // Room is kept for the line saying how much was left out.
+        if used + cost + 40 > budget {
+            let _ = writeln!(p, "- ({} more not shown)", total - shown);
+            break;
+        }
+        used += cost;
+        p.push_str(&line);
+        p.push('\n');
+    }
+    p.push('\n');
+}
+
+/// System prompt of a research scout.
+pub const SCOUT_SYSTEM_PROMPT: &str = block!(SCOUT, "system");
+
+/// Brief for one cheap, online research run about one dependency.
+/// `usage` is `path:line: text` excerpts of where the project uses it.
+pub fn build_scout_prompt(
+    project_name: &str,
+    project_root: &str,
+    ledger: &Ledger,
+    dep: &super::deps::Dep,
+    files: u32,
+    usage: &str,
+) -> String {
+    let mut p = format!(
+        "# Project\n{project_name} — {project_root}\n\n\
+# Dependency\n`{}` from {} — the project is on `{}` (manifest in `{}`). {files} source \
+file{} use it.\n\n# How the project uses it\n",
+        dep.name,
+        dep.ecosystem.as_str(),
+        dep.version(),
+        if dep.dir.is_empty() { "." } else { &dep.dir },
+        if files == 1 { "" } else { "s" },
+    );
+    let usage = usage.trim();
+    if usage.is_empty() {
+        p.push_str("(no excerpts)\n");
+    } else {
+        p.push_str(&clip_chars(usage, 6000));
+        p.push('\n');
+    }
+    // A scout reads pages anyone can write and can open any URL: it gets
+    // what the project is and is built with, not where it runs, how it is
+    // operated or what was worked on (deploy URLs, variables, probes, chat
+    // history are not its business, and a page could ask for them).
+    let about = Knowledge {
+        facts: ledger
+            .knowledge
+            .facts
+            .iter()
+            .filter(|f| super::knowledge::PROJECT_TOPICS.contains(&f.topic.as_str()))
+            .cloned()
+            .collect(),
+        ..Knowledge::default()
+    };
+    render_knowledge(&mut p, &about, KNOWLEDGE_CHARS, &[]);
+    // After the overview the same two things from the project model.
+    if ledger.understanding.ready() {
+        let _ = writeln!(p, "{PROMPT_HEADING}");
+        for stage in [LifeStage::Product, LifeStage::Stack] {
+            let line = ledger.understanding.stage_line(stage);
+            let _ = writeln!(p, "- {}: {line}", stage.label());
+        }
+        p.push('\n');
+    }
+    p.push_str(&lessons_section(ledger));
+    let remembered: Vec<&str> = ledger
+        .memory
+        .iter()
+        .filter(|m| m.category == super::WATCH_DEPENDENCIES)
+        .map(|m| m.title.as_str())
+        .collect();
+    if !remembered.is_empty() {
+        p.push_str("\n# Already reported about dependencies — never repeat\n");
+        for title in remembered.iter().rev().take(MAX_MEMORY_SHOWN) {
+            let _ = writeln!(p, "- {title}");
+        }
+    }
+    let key = dep.key();
+    let job = fill(
+        block!(SCOUT, "job"),
+        &[
+            ("name", &dep.name),
+            ("version", dep.version()),
+            ("key", &key),
+        ],
+    );
+    let _ = writeln!(p, "\n{job}");
+    p
+}
+
+/// Brief for the stronger agent investigating one item.
+pub fn build_research_prompt(project_name: &str, project_root: &str, item: &DoppelItem) -> String {
+    let mut p = format!(
+        "Project: {project_name} — {project_root}\n\n# Question\n{}\n\n# Why it came up\n{}\n",
+        item.title, item.why
+    );
+    if !item.evidence.is_empty() {
+        p.push_str("\n# Pointers\n");
+        for e in &item.evidence {
+            let _ = writeln!(p, "- {e}");
+        }
+    }
+    if !item.prompt.trim().is_empty() && item.prompt.trim() != item.title.trim() {
+        let _ = write!(
+            p,
+            "\n# What would eventually be done\n{}\n",
+            item.prompt.trim()
+        );
+    }
+    p.push('\n');
+    p.push_str(RESEARCH_JOB);
+    p.push('\n');
+    p
+}
+
+/// How a research brief ends: what to establish, and the decision line.
+const RESEARCH_JOB: &str = block!(RESEARCH, "job");
+
+/// What an exploration (`duty::evolve`) is told about what it must not
+/// bring again and how the developer works: the titles already suggested or
+/// rejected, their standing instructions, the categories they stopped acting
+/// on, and the lessons. Empty parts are left out.
+#[must_use]
+pub fn explore_memory(ledger: &Ledger) -> String {
+    let mut p = String::new();
+    let mut known: Vec<&str> = ledger.memory.iter().map(|m| m.title.as_str()).collect();
+    for item in &ledger.items {
+        if !known.contains(&item.title.as_str()) {
+            known.push(&item.title);
+        }
+    }
+    if !known.is_empty() {
+        p.push_str("\nAlready suggested or rejected — do not repeat these or close variations:\n");
+        for title in known.iter().rev().take(MAX_IDEAS_MEMORY) {
+            let _ = writeln!(p, "- {title}");
+        }
+    }
+    let (learned, theirs) = split_rules(ledger);
+    for rule in theirs {
+        let _ = writeln!(
+            p,
+            "\nStanding instruction from the developer: {}",
+            one_line(&redact_text(&rule.text), 240)
+        );
+    }
+    if !learned.is_empty() {
+        let labels: Vec<String> = learned.iter().map(|r| muted_label(r)).collect();
+        let _ = writeln!(
+            p,
+            "\nThey have not acted on these lately: {}.",
+            labels.join(", ")
+        );
+    }
+    p.push_str(&lessons_section(ledger));
+    p
+}
+
+/// The ideas look found nothing worth the developer's time: its report
+/// opens with "Nothing warranted" (any case; markdown emphasis or a heading
+/// mark before it is allowed). Such a run worked, but there is nothing to
+/// post or to journal.
+#[must_use]
+pub fn nothing_warranted(report: &str) -> bool {
+    const ANSWER: &str = "nothing warranted";
+    let start = report.trim_start_matches(|c: char| c.is_whitespace() || "*_#`>".contains(c));
+    start
+        .get(..ANSWER.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(ANSWER))
+}
+
+/// Launch prompt for a visible harness session that fixes `item` in its own
+/// worktree. Starts with the claim marker line so the session binds to the
+/// item: raum keeps only the first [`crate::agent_state::MAX_PROMPT_BYTES`]
+/// of a submitted prompt, and a long one (a research report attached) would
+/// lose a marker at its end.
+pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
+    let mut p = format!("({})\n\n", claim_marker(&item.id));
+    let body = item.prompt.trim();
+    p.push_str(if body.is_empty() {
+        item.title.trim()
+    } else {
+        body
+    });
+    if !item.why.trim().is_empty() {
+        let _ = write!(p, "\n\nContext: {}", item.why.trim());
+    }
+    if !item.evidence.is_empty() {
+        p.push_str("\n\nPointers:\n");
+        for e in &item.evidence {
+            let _ = writeln!(p, "- {e}");
+        }
+    }
+    if let Some(report) = item.research.as_deref().filter(|r| !r.trim().is_empty()) {
+        let _ = write!(
+            p,
+            "\nFindings from an earlier investigation:\n{}\n",
+            report.trim()
+        );
+    }
+    // Only the developer's own words about how they want work done reach
+    // a session that writes code.
+    p.push_str(&writing_lessons_section(ledger));
+    p.push('\n');
+    p.push_str(FIX_CLOSING);
+    p
+}
+
+/// How every fix brief ends. The session never pushes: a fix in a sandbox
+/// that cannot push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags))
+/// is pushed by raum after the developer's Allow on its question, one the
+/// developer started on another harness by the developer. Either way the commit message is
+/// where the session says what it did and checked.
+pub const FIX_CLOSING: &str = block!(FIX, "closing");
+
+/// The ops the shared schema offers (studies, research, ideas, scouts),
+/// in its order. No lesson op: lessons are made only by the reflection
+/// (`REFLECT_OPS`), and `apply_ops` refuses them for every run.
+const LOOK_OPS: [&str; 13] = [
+    "add", "claim", "resolve", "reopen", "retire", "escalate", "know", "forget", "probe", "focus",
+    "verify", "entry", "absent",
+];
+
+/// JSON Schema for [`super::model::DoppelOps`]. Strict-mode compatible (every
+/// property required, nullable where optional, no additional properties) so
+/// the same document works for `claude --json-schema` and
+/// `codex exec --output-schema`.
+pub fn ops_schema() -> Value {
+    ops_schema_for(&LOOK_OPS, &[])
+}
+
+/// [`ops_schema`] with only `ops` allowed as `op`, and `extra` nullable
+/// string fields added to every op (required, as strict mode wants). Only a
+/// chat message's ingest adds one (`due`), so the look schema stays as it
+/// was.
+pub fn ops_schema_for(ops: &[&str], extra: &[&str]) -> Value {
+    let nullable_string = json!({ "type": ["string", "null"] });
+    let mut required = vec![
+        "op", "id", "title", "why", "kind", "evidence", "prompt", "worktree", "session", "note",
+        "mode", "watch", "sources",
+    ];
+    required.extend_from_slice(extra);
+    let mut properties = serde_json::Map::new();
+    properties.insert("op".into(), json!({ "type": "string", "enum": ops }));
+    for field in [
+        "id", "title", "why", "kind", "evidence", "prompt", "worktree", "session", "note", "mode",
+        "watch", "sources",
+    ] {
+        let schema = if matches!(field, "evidence" | "sources") {
+            json!({ "type": ["array", "null"], "items": { "type": "string" } })
+        } else {
+            nullable_string.clone()
+        };
+        properties.insert(field.into(), schema);
+    }
+    for field in extra {
+        properties.insert((*field).into(), nullable_string.clone());
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reply", "ops"],
+        "properties": {
+            "reply": nullable_string,
+            "ops": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": required,
+                    "properties": properties
+                }
+            }
+        }
+    })
+}
+
+pub(crate) fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push_str(" […]");
+    out
+}
+
+/// `s` in at most `max` characters, the mark of the cut included.
+pub(crate) fn clip_within(s: &str, max: usize) -> String {
+    const CUT: &str = " […]\n";
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s
+        .chars()
+        .take(max.saturating_sub(CUT.chars().count()))
+        .collect();
+    out.push_str(CUT);
+    out
+}
+
+/// The ledger's rules split into the mutes doppel learned by itself and
+/// what the developer told it, in their order. Only the second are ever
+/// shown as the developer's instructions.
+fn split_rules(ledger: &Ledger) -> (Vec<&Rule>, Vec<&Rule>) {
+    ledger.rules.iter().partition(|r| r.learned)
+}
+
+/// A learned mute by the watch it silences.
+fn muted_label(rule: &Rule) -> String {
+    match rule.watch.as_deref() {
+        Some(watch) => crate::doppel::sources::source_label(watch),
+        None => one_line(&redact_text(&rule.text), 240),
+    }
+}
+
+/// Most lines of what a learned mute holds back that a chat answer is
+/// shown.
+pub const MAX_HELD_BACK: usize = 10;
+
+/// The watches doppel stopped raising itself. What they still report is
+/// shown to a chat answer instead (`chat_prompt`, [`held_back`]).
+fn render_learned_mutes(p: &mut String, learned: &[&Rule]) {
+    p.push_str(
+        "# Watches you stopped raising yourself (your own conclusion from unanswered reports, not \
+the developer's words; each is tried again after 30 days)\n",
+    );
+    for rule in learned {
+        let _ = writeln!(
+            p,
+            "- [{}] {} (since {})",
+            rule.id,
+            muted_label(rule),
+            day(rule.created_at_ms)
+        );
+    }
+    p.push('\n');
+}
+
+/// What the watches doppel stopped raising by itself still report, newest
+/// first, at most [`MAX_HELD_BACK`], each `[key] summary`, redacted. A chat
+/// answer is shown them, so it can answer "anything new on Dependabot?"
+/// without raising it again by itself. Outside text: a run shown them
+/// counts as having read outside input.
+#[must_use]
+pub fn held_back(ledger: &Ledger) -> Vec<String> {
+    let prefixes: Vec<String> = ledger
+        .rules
+        .iter()
+        .filter(|r| r.learned)
+        .filter_map(|r| r.watch.as_deref().map(|w| format!("{w}:")))
+        .collect();
+    let mut held: Vec<(&String, &crate::doppel::model::FactState)> = ledger
+        .facts
+        .iter()
+        .filter(|(key, _)| prefixes.iter().any(|w| key.starts_with(w.as_str())))
+        .collect();
+    // Newest first: what came up lately is what they are likely to ask about.
+    held.sort_by(|a, b| b.1.first_seen_ms.cmp(&a.1.first_seen_ms).then(a.0.cmp(b.0)));
+    held.into_iter()
+        .take(MAX_HELD_BACK)
+        .map(|(key, fact)| {
+            let summary = if fact.summary.is_empty() {
+                key.as_str()
+            } else {
+                fact.summary.as_str()
+            };
+            format!(
+                "[{}] {}",
+                redact_fact_key(key),
+                one_line(&redact_text(summary), 200)
+            )
+        })
+        .collect()
+}
+
+/// `YYYY-MM-DD` (UTC) of a unix-ms instant.
+fn day(at_ms: u64) -> String {
+    crate::usage::time::local_day_label(i64::try_from(at_ms).unwrap_or(i64::MAX), 0)
+}
+
+/// How long ago `at_ms` was, the way a person says it: "just now",
+/// "40 min ago", "3 h ago", "2 days ago".
+fn ago(now_ms: u64, at_ms: u64) -> String {
+    const MIN_MS: u64 = 60_000;
+    const HOUR_MS: u64 = 60 * MIN_MS;
+    let gap = now_ms.saturating_sub(at_ms);
+    match gap {
+        g if g < MIN_MS => "just now".to_string(),
+        g if g < HOUR_MS => format!("{} min ago", g / MIN_MS),
+        g if g < 48 * HOUR_MS => format!("{} h ago", g / HOUR_MS),
+        g => format!("{} days ago", g / (24 * HOUR_MS)),
+    }
+}
+
+pub(crate) fn one_line(s: &str, max: usize) -> String {
+    clip_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// A thread message as a prompt shows it. The thread keeps what the user
+/// typed — it is what they see — so a key pasted into a chat would reach the
+/// model verbatim; it is redacted here, before it is cut, so a cut cannot
+/// leave half of it readable.
+fn thread_text(text: &str) -> String {
+    one_line(&redact_text(text), MAX_THREAD_TEXT_CHARS)
+}
+
+fn indent(s: &str) -> String {
+    s.replace('\n', "\n  ")
+}
+
+/// Where a finished turn left its work: `, on {branch} at {short}`, with
+/// `, with uncommitted changes` when it left any. Empty outside git.
+fn revision_words(revision: Option<&crate::doppel::duty::Revision>) -> String {
+    let Some(r) = revision else {
+        return String::new();
+    };
+    let branch = clip_chars(&r.branch, 120);
+    let on = if branch.is_empty() {
+        String::new()
+    } else {
+        format!(", on {branch}")
+    };
+    let at = if on.is_empty() { ", at" } else { " at" };
+    let dirty = if r.dirty {
+        ", with uncommitted changes"
+    } else {
+        ""
+    };
+    format!("{on}{at} {}{dirty}", r.short())
+}
+
+/// What a journal entry says, as "# To decide" lists it after its id: who
+/// or what it came from, where a finished turn left its work, and its text
+/// (redacted where it came from a watch, clipped, indented under the line).
+fn entry_text(e: &JournalEntry) -> String {
+    let session = clip_chars(&e.session, 240);
+    let text = if matches!(e.kind, JournalKind::Fact | JournalKind::FactCleared) {
+        std::borrow::Cow::Owned(redact_text(&e.text))
+    } else {
+        std::borrow::Cow::Borrowed(e.text.as_str())
+    };
+    let text = indent(&clip_chars(text.trim(), MAX_JOURNAL_TEXT_CHARS));
+    let text = clip_chars(&text, MAX_JOURNAL_TEXT_CHARS);
+    // `(claude, on main at a1b2c3d)`: the harness and where the turn left
+    // its work, whichever is known.
+    let mut about = e
+        .harness
+        .map(|h| h.binary_name().to_string())
+        .unwrap_or_default();
+    if e.kind == JournalKind::Completed {
+        about.push_str(&revision_words(e.revision.as_ref()));
+    }
+    let about = about.trim_start_matches(", ");
+    let about = if about.is_empty() {
+        String::new()
+    } else {
+        format!(" ({about})")
+    };
+    match e.kind {
+        JournalKind::Prompt => {
+            let who = match e.prompt_author().unwrap_or_default() {
+                PromptAuthor::Typed => "developer prompt",
+                PromptAuthor::Agent => {
+                    "message from another agent session (not the developer's words)"
+                }
+                PromptAuthor::Doppel => "doppel's own launch prompt (not the developer's words)",
+                PromptAuthor::Raum => {
+                    "text raum sent for the developer, such as a command's output or a commit \
+                     brief (not the developer's words)"
+                }
+                PromptAuthor::Unknown => {
+                    "prompt of unknown origin (not known to be the developer's words)"
+                }
+            };
+            format!("session {session}{about} — {who}:\n  {text}")
+        }
+        JournalKind::Completed => {
+            format!("session {session}{about} — agent finished; its final message:\n  {text}")
+        }
+        JournalKind::Errored => format!("session {session}{about} — agent turn failed"),
+        JournalKind::Fact => format!("watch `{session}` reported:\n  {text}"),
+        JournalKind::FactCleared => format!("watch `{session}` — no longer the case:\n  {text}"),
+        JournalKind::UserMessage => format!("the developer wrote to you:\n  {text}"),
+    }
+}
+
+pub mod outside;
+pub use outside::{
+    OUTSIDE_SYSTEM_PROMPT, OutsideContext, build_outside_prompt, outside_ops_schema, outside_spec,
+};
+
+#[cfg(test)]
+mod follows_tests;
+#[cfg(test)]
+mod v2_tests;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doppel::model::{DismissReason, DoppelOps, Rule};
+
+    #[test]
+    fn the_journal_says_who_wrote_a_prompt() {
+        let prompt = |text: &str, author: Option<PromptAuthor>| JournalEntry {
+            kind: JournalKind::Prompt,
+            session: "raum-claude-1".into(),
+            text: text.into(),
+            author,
+            ..JournalEntry::default()
+        };
+        let entries = [
+            prompt("fix the flaky test", Some(PromptAuthor::Typed)),
+            prompt(
+                "[raum-msg-1a2b3c Message]\nare the tests green?\n[/raum-msg-1a2b3c]",
+                Some(PromptAuthor::Agent),
+            ),
+            prompt("Add a test.", Some(PromptAuthor::Doppel)),
+            prompt("$ cargo test\nok", Some(PromptAuthor::Raum)),
+            prompt("an old prompt", None),
+            prompt("hm", Some(PromptAuthor::Unknown)),
+        ];
+        let lines: Vec<String> = entries
+            .iter()
+            .map(|e| entry_text(e).lines().next().unwrap_or_default().to_string())
+            .collect();
+        let unknown = "session raum-claude-1 — prompt of unknown origin (not known to be the developer's \
+             words):";
+        assert_eq!(
+            lines,
+            [
+                "session raum-claude-1 — developer prompt:",
+                "session raum-claude-1 — message from another agent session (not the \
+                 developer's words):",
+                "session raum-claude-1 — doppel's own launch prompt (not the developer's words):",
+                "session raum-claude-1 — text raum sent for the developer, such as a command's \
+                 output or a commit brief (not the developer's words):",
+                unknown,
+                unknown,
+            ]
+        );
+    }
+
+    #[test]
+    fn outside_facts_are_marked_unverified() {
+        let mut k = Knowledge::default();
+        let outside = Origin::ModelFromOutsideText;
+        k.learn("f1".into(), "url", "Runs at https://a.example", outside, 1);
+        k.learn(
+            "f2".into(),
+            "stack",
+            "Built with Rust",
+            Origin::ModelFromProject,
+            1,
+        );
+        k.learn("f3".into(), "deploy", "On Fly.io", Origin::Unknown, 1);
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &[]);
+        assert!(
+            p.contains("- [f1] (url) Runs at https://a.example — from outside text, unverified"),
+            "{p}"
+        );
+        assert!(p.contains("- [f2] (stack) Built with Rust\n"), "{p}");
+        assert!(!p.contains("On Fly.io — from outside"), "{p}");
+    }
+
+    fn ctx<'a>(
+        ledger: &'a Ledger,
+        sessions: &'a [ActiveSession],
+        journal: &'a [JournalEntry],
+    ) -> ObserverContext<'a> {
+        ObserverContext {
+            project_name: "raum",
+            project_root: "/repo",
+            ledger,
+            sessions,
+            journal,
+            urgent_journal: &[],
+            git: "## dev\n M src/a.rs",
+            max_open: 5,
+            can_read_repo: true,
+            global_instructions: &[],
+            repo_instructions: &[],
+            thread: &[],
+            may_research: false,
+            may_fix: false,
+            on_its_own: &[],
+            now_ms: 0,
+            playbook: "",
+            texts_approved: false,
+            selection: None,
+            situation: &[],
+            understanding: &[],
+            follows: Follows::default(),
+            cfg: None,
+        }
+    }
+
+    #[test]
+    fn look_prompt_has_how_this_project_works_after_where_it_stands() {
+        let ledger = Ledger::default();
+        let situation = vec!["Published: v2.1.0 on 28 Nov".to_string()];
+        let understanding = ledger.understanding.prompt_lines(&[]);
+        let p = build_prompt(&ObserverContext {
+            situation: &situation,
+            understanding: &understanding,
+            ..ctx(&ledger, &[], &[])
+        });
+        let stands = p.find("# Where this project stands\n").unwrap();
+        let works = p.find("\n# How this project works\n").unwrap();
+        let context = p.find("\n# Git\n").unwrap();
+        assert!(stands < works && works < context, "{p}");
+        assert!(
+            p.contains(&format!(
+                "# How this project works\n{}\n",
+                understanding.join("\n")
+            )),
+            "{p}"
+        );
+        // No lines, no section.
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(!p.contains("# How this project works"), "{p}");
+        assert_eq!(render_understanding(&[]), "");
+    }
+
+    #[test]
+    fn knowledge_section_shows_what_the_knowledge_keeps() {
+        use crate::doppel::knowledge::Probe;
+        // What the project is and how it runs is the project model's; the
+        // knowledge keeps the developer's word, recent work and the checks
+        // (a model's facts on the model's topics go at the overview).
+        let mut ledger = Ledger::default();
+        for (id, topic, text, origin) in [
+            (
+                "f3",
+                "deploy",
+                "We left Fly for Azure",
+                Origin::DeveloperTyped,
+            ),
+            (
+                "f4",
+                "history",
+                "Worked on the importer",
+                Origin::ModelFromProject,
+            ),
+            (
+                "f5",
+                "state",
+                "The parser is half done",
+                Origin::ModelFromProject,
+            ),
+        ] {
+            ledger
+                .knowledge
+                .learn(id.into(), topic, text, origin, 1)
+                .unwrap();
+        }
+        ledger.knowledge.probes.push(Probe {
+            command: "fly status -a shop-web".into(),
+            status: ProbeStatus::Allowed,
+            ..Probe::default()
+        });
+        ledger.understanding.overview.shown_ms = 1;
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        for text in [
+            "We left Fly for Azure",
+            "Worked on the importer",
+            "The parser is half done",
+            "fly status -a shop-web",
+        ] {
+            assert!(p.contains(text), "{text}: {p}");
+        }
+    }
+
+    #[test]
+    fn lessons_track_record_and_the_playbook_reach_the_look() {
+        use crate::doppel::Reported;
+        let ledger = Ledger {
+            lessons: vec![crate::doppel::Lesson {
+                id: "l1".into(),
+                text: "Acts on backend reliability".into(),
+                kind: "values".into(),
+                origin: crate::doppel::Origin::DeveloperClick,
+                ..Default::default()
+            }],
+            memory: vec![
+                Reported {
+                    id: "m1".into(),
+                    title: "Add a webhook timeout".into(),
+                    category: "sessions".into(),
+                    response: Response::Acted,
+                    at_ms: 900,
+                    ..Reported::default()
+                },
+                Reported {
+                    id: "m2".into(),
+                    title: "Cache key ignores tenant".into(),
+                    category: "sessions".into(),
+                    response: Response::Wrong,
+                    at_ms: 901,
+                    ..Reported::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        let mut c = ctx(&ledger, &[], &[]);
+        c.now_ms = 1000;
+        c.playbook = "Check that every migration has a rollback.";
+        let p = build_prompt(&c);
+        assert!(
+            p.contains("about what work is worth doing):\n- [Ll1] Acts on backend reliability\n")
+        );
+        assert!(p.contains("1 acted on, 0 turned down or left alone, 1 wrong"));
+        assert!(p.contains("- [sessions] Add a webhook timeout"));
+        assert!(p.contains("# DOPPEL.md"));
+        assert!(p.contains("every migration has a rollback"));
+        // Nothing learned, no file, no track record: no sections.
+        let bare = Ledger::default();
+        let p = build_prompt(&ctx(&bare, &[], &[]));
+        assert!(!p.contains("# DOPPEL.md"), "{p}");
+        assert!(!p.contains("# What you have learned"), "{p}");
+        assert!(!p.contains("track record"));
+    }
+
+    #[test]
+    fn prompt_separates_gaps_from_covered_work_and_closed_memory() {
+        let ledger = Ledger {
+            items: vec![
+                DoppelItem {
+                    id: "aaaaaa".into(),
+                    title: "Add retry test".into(),
+                    why: "w".into(),
+                    status: ItemStatus::Landed,
+                    claimed_by: Some("s9".into()),
+                    ..DoppelItem::default()
+                },
+                DoppelItem {
+                    id: "bbbbbb".into(),
+                    title: "Rewrite parser".into(),
+                    status: ItemStatus::Dismissed,
+                    dismiss_reason: Some(DismissReason::Wrong),
+                    ..DoppelItem::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        let sessions = [ActiveSession {
+            id: "s1".into(),
+            harness: AgentKind::Codex,
+            worktree: None,
+            state: "working".into(),
+            last_prompt: Some("fix\nthe   build".into()),
+            covered: true,
+        }];
+        let journal = [JournalEntry {
+            seq: 3,
+            kind: JournalKind::Completed,
+            session: "s9".into(),
+            text: "Done. I did not run the e2e suite.".into(),
+            ..JournalEntry::default()
+        }];
+        let p = build_prompt(&ctx(&ledger, &sessions, &journal));
+        assert!(p.contains("[aaaaaa] Add retry test (LANDED: session s9 finished)"));
+        assert!(
+            p.contains("# Closed recently\n- Rewrite parser (dismissed by the developer: wrong)\n")
+        );
+        assert!(!p.contains("never propose these"));
+        assert!(p.contains("- s1 [codex] working in /repo\n  task: fix the build"));
+        assert!(p.contains("I did not run the e2e suite."));
+        assert!(p.contains("there are 1."));
+        // Closed items never appear in the live section.
+        assert!(!p.contains("[bbbbbb]"));
+        // A background look may neither reply, nor make rules, nor escalate.
+        assert!(!p.contains("`reply`"));
+        assert!(!p.contains("- `rule`"));
+        assert!(!p.contains("- `escalate`"));
+    }
+
+    #[test]
+    fn standing_instructions_and_watch_reports_are_shown() {
+        let ledger = Ledger {
+            rules: vec![Rule {
+                id: "r1r1r1".into(),
+                text: "Do not flag Dependabot PRs".into(),
+                watch: Some("dependabot_prs".into()),
+                created_at_ms: 1,
+                learned: false,
+                origin: Origin::DeveloperTyped,
+            }],
+            ..Ledger::default()
+        };
+        let journal = [
+            JournalEntry {
+                seq: 1,
+                kind: JournalKind::Fact,
+                session: "security_alerts".into(),
+                key: Some("security_alerts:9".into()),
+                text: "high: lodash prototype pollution (GHSA-p6mc)".into(),
+                ..JournalEntry::default()
+            },
+            JournalEntry {
+                seq: 2,
+                kind: JournalKind::FactCleared,
+                session: "ci".into(),
+                text: "build was failing on main".into(),
+                ..JournalEntry::default()
+            },
+        ];
+        let globals = ["Answer in German".to_string()];
+        let repo = ["Document a rollback for migrations".to_string()];
+        let mut c = ctx(&ledger, &[], &journal);
+        c.global_instructions = &globals;
+        c.repo_instructions = &repo;
+        let p = build_prompt(&c);
+        assert!(p.contains("- Answer in German\n"));
+        assert!(p.contains(
+            "- [r1r1r1] Do not flag Dependabot PRs (watch `dependabot_prs` is switched off)"
+        ));
+        assert!(
+            p.contains("— watch `security_alerts` reported:\n  high: lodash"),
+            "{p}"
+        );
+        assert!(p.contains("— watch `ci` — no longer the case:\n  build was failing on main"));
+        let (developer, committed) = p
+            .split_once("# Guidance committed to the repository")
+            .unwrap();
+        assert!(developer.contains("- Answer in German\n"));
+        assert!(!developer.contains(&repo[0]));
+        assert!(committed.contains(&repo[0]));
+    }
+
+    #[test]
+    fn standing_instructions_are_redacted_before_clipping() {
+        let key = "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9";
+        let globals = [format!("{} {key}", "x".repeat(220))];
+        let repo = [format!("{} {key}", "y".repeat(220))];
+        let ledger = Ledger::default();
+        let mut c = ctx(&ledger, &[], &[]);
+        c.global_instructions = &globals;
+        c.repo_instructions = &repo;
+        let p = build_prompt(&c);
+        assert_eq!(p.matches(" [redacted]").count(), 2);
+        assert!(!p.contains("sk-ant"));
+    }
+
+    #[test]
+    fn long_term_memory_is_shown_rejected_first_without_repeating_live_items() {
+        use crate::doppel::model::Reported;
+        let ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "live01".into(),
+                title: "Still open".into(),
+                ..DoppelItem::default()
+            }],
+            memory: vec![
+                Reported {
+                    id: "live01".into(),
+                    title: "Still open".into(),
+                    ..Reported::default()
+                },
+                Reported {
+                    id: "old001".into(),
+                    title: "Add a changelog".into(),
+                    response: Response::Acted,
+                    at_ms: 9,
+                    ..Reported::default()
+                },
+                Reported {
+                    id: "old002".into(),
+                    title: "Rewrite in Zig".into(),
+                    response: Response::Rejected,
+                    at_ms: 1,
+                    ..Reported::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        let section = p
+            .split("# Reported before, and how it was taken")
+            .nth(1)
+            .unwrap();
+        let section = section.split("\n# ").next().unwrap();
+        assert!(!section.contains("Still open"));
+        let zig = section.find("- Rewrite in Zig (turned down)").unwrap();
+        let changelog = section.find("- Add a changelog (acted on)").unwrap();
+        assert!(zig < changelog);
+
+        let ideas = explore_memory(&ledger);
+        assert!(ideas.contains("- Rewrite in Zig"));
+        assert_eq!(ideas.matches("- Still open").count(), 1);
+    }
+
+    #[test]
+    fn closed_and_remembered_items_say_how_they_were_taken() {
+        use crate::doppel::model::Reported;
+        let reported = |id: &str, title: &str, response: Response| Reported {
+            id: id.into(),
+            title: title.into(),
+            response,
+            ..Reported::default()
+        };
+        let ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "cccccc".into(),
+                title: "Bump the parser".into(),
+                status: ItemStatus::Done,
+                ..DoppelItem::default()
+            }],
+            memory: vec![
+                reported("m1", "Add webhook retries", Response::Rejected),
+                reported("m2", "Pin the toolchain", Response::Wrong),
+                reported("m3", "Add a changelog", Response::Acted),
+                reported("m4", "Fix the flaky upload test", Response::Redundant),
+                reported("m5", "Document the deploy", Response::None),
+            ],
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        let closed = p.split("# Closed recently\n").nth(1).unwrap();
+        assert!(closed.starts_with("- Bump the parser (done)"));
+        let memory = p
+            .split("# Reported before, and how it was taken\n")
+            .nth(1)
+            .unwrap()
+            .split("\n# ")
+            .next()
+            .unwrap();
+        for line in [
+            "- Add webhook retries (turned down)",
+            "- Pin the toolchain (the developer said this was wrong)",
+            "- Add a changelog (acted on)",
+            "- Fix the flaky upload test (a session already had it)",
+            "- Document the deploy (no answer yet)",
+        ] {
+            assert!(memory.contains(line), "{line}");
+        }
+        assert!(!p.contains("never propose"));
+    }
+
+    #[test]
+    fn an_investigated_item_shows_an_excerpt_of_its_report() {
+        let report = format!(
+            "Decision: fix it.\n\nThe retry loop in src/net.rs:40 never backs off; token \
+sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
+            "More detail. ".repeat(100)
+        );
+        let ledger = Ledger {
+            items: vec![
+                DoppelItem {
+                    id: "aaaaaa".into(),
+                    title: "Back off in the retry loop".into(),
+                    why: "It hammers the API.".into(),
+                    research: Some(report.clone()),
+                    research_origin: Origin::ModelFromProject,
+                    ..DoppelItem::default()
+                },
+                DoppelItem {
+                    id: "bbbbbb".into(),
+                    title: "Pin the toolchain".into(),
+                    why: "CI drifts.".into(),
+                    ..DoppelItem::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        let line = p
+            .lines()
+            .find(|l| l.starts_with("  investigated: "))
+            .expect("the excerpt is shown");
+        assert!(line.starts_with(
+            "  investigated: Decision: fix it. The retry loop in src/net.rs:40 never backs off"
+        ));
+        assert!(line.ends_with(" […]"));
+        assert_eq!(
+            line.chars().count(),
+            "  investigated: ".len() + MAX_RESEARCH_SHOWN + " […]".chars().count()
+        );
+        assert!(!p.contains("sk-ant") && line.contains("[redacted]"));
+        // Right under the card's why, and only for the investigated card.
+        assert!(p.contains("  why: It hammers the API.\n  investigated: "));
+        assert_eq!(p.matches("  investigated: ").count(), 1);
+
+        // A report from before its origin was recorded may have read web
+        // pages (research could): the look gets none of it.
+        let mut old = ledger.clone();
+        old.items[0].research_origin = Origin::Unknown;
+        assert!(old.items[0].research_is_outside());
+        let p = build_prompt(&ctx(&old, &[], &[]));
+        assert!(!p.contains("  investigated: "), "{p}");
+        assert!(!p.contains("never backs off"), "{p}");
+    }
+
+    #[test]
+    fn rule_four_leaves_interrupting_to_raum() {
+        let ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "aaaaaa".into(),
+                title: "Pin the toolchain".into(),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        let c = ctx(&ledger, &[], &[]);
+        let p = build_prompt(&c);
+        // Whether a card interrupts is raum's; the look is told the limits.
+        let repo_evidence = if c.can_read_repo {
+            block!(LOOK, "cards.repo")
+        } else {
+            ""
+        };
+        let cards = fill(
+            block!(LOOK, "cards"),
+            &[
+                ("repo_evidence", repo_evidence),
+                ("max_open", "5"),
+                ("live", "1"),
+            ],
+        );
+        assert!(p.contains(&cards), "{p}");
+        assert!(!p.contains("interrupting the developer"));
+        assert!(!p.contains("Whether it interrupts them"));
+    }
+
+    #[test]
+    fn knowledge_and_probes_are_shown() {
+        use crate::doppel::knowledge::{Knowledge, KnownFact, Probe};
+        let ledger = Ledger {
+            knowledge: Knowledge {
+                facts: vec![KnownFact {
+                    id: "f1f1f1".into(),
+                    topic: "deploy".into(),
+                    text: "Deployed to Fly.io as raum-web".into(),
+                    at_ms: 1,
+                    origin: Origin::ModelFromProject,
+                }],
+                probes: vec![
+                    Probe {
+                        command: "fly status -a raum-web".into(),
+                        purpose: "app health".into(),
+                        status: ProbeStatus::Allowed,
+                        ..Probe::default()
+                    },
+                    Probe {
+                        command: "kubectl get pods".into(),
+                        purpose: "pods".into(),
+                        status: ProbeStatus::Denied,
+                        ..Probe::default()
+                    },
+                ],
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(p.contains("- [f1f1f1] (deploy) Deployed to Fly.io as raum-web"));
+        assert!(p.contains(
+            "- probe `fly status -a raum-web` — app health (you run it every heartbeat)"
+        ));
+        assert!(p.contains("(the developer said no)"));
+        // A look proposes no probe and learns no fact: a study and code do.
+        for op in ["| `probe` |", "| `know` |", "| `forget` |"] {
+            assert!(!p.contains(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_paused_probe_is_not_said_to_run() {
+        use crate::doppel::knowledge::{Knowledge, Probe};
+        let ledger = Ledger {
+            knowledge: Knowledge {
+                probes: vec![Probe {
+                    command: "kubectl logs web".into(),
+                    purpose: "errors".into(),
+                    status: ProbeStatus::Allowed,
+                    paused: Some("reads log lines".into()),
+                    ..Probe::default()
+                }],
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(p.contains(
+            "- probe `kubectl logs web` — errors (paused: it reads log lines, so it no longer \
+             runs as a probe)"
+        ));
+        assert!(!p.contains("you run it every heartbeat"));
+    }
+
+    #[test]
+    fn knowledge_beyond_its_budget_drops_history_before_operations() {
+        use crate::doppel::knowledge::{Knowledge, KnownFact, Probe};
+        let fact = |n: usize, topic: &str| KnownFact {
+            id: format!("f{n:05}"),
+            topic: topic.into(),
+            text: format!("{topic} fact number {n} {}", "x".repeat(150)),
+            at_ms: u64::try_from(n).unwrap(),
+            origin: Origin::ModelFromProject,
+        };
+        // History learned first, operations last: order of learning does
+        // not decide what survives the cut.
+        let mut facts: Vec<KnownFact> = (0..40).map(|n| fact(n, "history")).collect();
+        facts.extend((40..60).map(|n| fact(n, "stack")));
+        facts.extend((60..80).map(|n| fact(n, "deploy")));
+        let k = Knowledge {
+            facts,
+            probes: vec![Probe {
+                command: "fly status -a shop".into(),
+                purpose: "health".into(),
+                status: ProbeStatus::Allowed,
+                ..Probe::default()
+            }],
+            ..Knowledge::default()
+        };
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &[]);
+        assert!(p.chars().count() <= 8_000);
+        assert!(p.contains("fly status -a shop"));
+        assert!(p.contains("(deploy) deploy fact number 79"));
+        assert!(p.contains("(stack) stack fact number 40"));
+        assert!(!p.contains("(history)"));
+        assert!(p.contains("more not shown)"));
+
+        // A pass about history asks for its own topic first.
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &["history"]);
+        assert!(p.contains("(history) history fact number 0"));
+
+        // The largest store still leaves a look far inside its limit.
+        let full = Ledger {
+            knowledge: Knowledge {
+                facts: (0..crate::doppel::knowledge::MAX_FACTS)
+                    .map(|n| KnownFact {
+                        text: "y".repeat(240),
+                        ..fact(n, "deploy")
+                    })
+                    .collect(),
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        let mut p = String::new();
+        render_knowledge(&mut p, &full.knowledge, KNOWLEDGE_CHARS, &[]);
+        assert!(p.chars().count() <= KNOWLEDGE_CHARS);
+    }
+
+    #[test]
+    fn scout_prompt_names_the_package_its_usage_and_what_was_said_before() {
+        use crate::doppel::deps::{Dep, Ecosystem};
+        use crate::doppel::model::Reported;
+        let dep = Dep {
+            ecosystem: Ecosystem::Npm,
+            name: "@openai/agents".into(),
+            requirement: "^0.3.1".into(),
+            locked: Some("0.3.1".into()),
+            dir: "frontend".into(),
+        };
+        let ledger = Ledger {
+            memory: vec![
+                Reported {
+                    title: "Adopt streaming handoffs from @openai/agents 0.6".into(),
+                    category: "dependencies".into(),
+                    ..Reported::default()
+                },
+                Reported {
+                    title: "Unrelated loose end".into(),
+                    category: "sessions".into(),
+                    ..Reported::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        let p = build_scout_prompt(
+            "raum",
+            "/repo",
+            &ledger,
+            &dep,
+            3,
+            "src/agent.ts:40: import { Agent } from \"@openai/agents\"",
+        );
+        assert!(p.contains("`@openai/agents` from npm — the project is on `0.3.1` (manifest in `frontend`). 3 source files use it."));
+        assert!(p.contains("src/agent.ts:40"));
+        assert!(p.contains("- Adopt streaming handoffs from @openai/agents 0.6"));
+        assert!(!p.contains("Unrelated loose end"));
+        assert!(p.contains("`sources`: [\"npm:@openai/agents\"]"));
+        assert!(p.contains("AT MOST ONE `add`"));
+        // What the project is built with, yes; where it runs, no.
+        let mut knows = Ledger::default();
+        knows.knowledge.learn(
+            "f1".into(),
+            "stack",
+            "Built with Solid.js",
+            Origin::Unknown,
+            1,
+        );
+        knows.knowledge.learn(
+            "f2".into(),
+            "url",
+            "Admin panel at https://admin.internal.example",
+            Origin::Unknown,
+            1,
+        );
+        let p = build_scout_prompt("raum", "/repo", &knows, &dep, 3, "");
+        assert!(p.contains("Built with Solid.js"));
+        assert!(!p.contains("admin.internal"));
+        // After the overview the project model says it too (a model's fact
+        // on its topics is gone by then: `prepare_overview`).
+        knows.understanding.overview.shown_ms = 1;
+        let p = build_scout_prompt("raum", "/repo", &knows, &dep, 3, "");
+        assert!(
+            p.contains("# How this project works\n- What it is: "),
+            "{p}"
+        );
+        assert!(p.contains("\n- Built with: "), "{p}");
+        assert!(!p.contains("Where it runs"), "{p}");
+        // A dependency nobody could find a usage excerpt for still renders.
+        let bare = build_scout_prompt("x", "/x", &Ledger::default(), &dep, 1, "");
+        assert!(bare.contains("(no excerpts)") && bare.contains("1 source file use it"));
+    }
+
+    #[test]
+    fn the_look_prompt_has_no_chat_branches_left() {
+        let ledger = two_kinds_of_mute();
+        let thread = [ThreadMessage {
+            seq: 2,
+            role: ThreadRole::User,
+            text: "stop flagging\ndependabot prs".into(),
+            ..ThreadMessage::default()
+        }];
+        let mut c = ctx(&ledger, &[], &[]);
+        c.thread = &thread;
+        c.may_research = true;
+        let p = build_prompt(&c);
+        // What the developer said is context, dated, and nothing asks for
+        // an answer to it.
+        assert!(p.contains("- #2 developer, just now: stop flagging dependabot prs"));
+        assert!(p.contains("Needs `id` and `mode` (`research`)"));
+        assert!(!p.contains("`fix` = an agent changes code"));
+        for gone in [
+            "- `rule`",
+            "- `unrule`",
+            "- `ask`",
+            "Answer in `reply`",
+            "The message you are answering",
+            "asks about one now",
+            "# Held back",
+            "# Your conversation with the developer",
+            "Without asking, in this project you currently may",
+        ] {
+            assert!(!p.contains(gone), "{gone} in {p}");
+        }
+        assert!(!p.contains("`reply`"), "{p}");
+        // Nor does its schema offer what only the developer's message may do.
+        let ops =
+            crate::doppel::look::look_schema(&[], true)["properties"]["ops"]["items"]["properties"]
+                ["op"]["enum"]
+                .clone();
+        for gone in ["rule", "unrule", "ask"] {
+            assert!(!ops.as_array().unwrap().iter().any(|o| o == gone), "{gone}");
+        }
+    }
+
+    /// 2026-01-01, 00:00 UTC.
+    const NEW_YEAR_MS: u64 = 1_767_225_600_000;
+
+    /// A ledger with the developer's mute on CI and one doppel learned on
+    /// Dependabot pull requests.
+    fn two_kinds_of_mute() -> Ledger {
+        Ledger {
+            rules: vec![
+                Rule {
+                    id: "dep001".into(),
+                    text: "Stopped raising Dependabot: the last 3 went unanswered.".into(),
+                    watch: Some(crate::doppel::WATCH_DEPENDABOT_PRS.into()),
+                    created_at_ms: NEW_YEAR_MS,
+                    learned: true,
+                    origin: Origin::ObservedByCode,
+                },
+                Rule {
+                    id: "ci0001".into(),
+                    text: "no CI please".into(),
+                    watch: Some(crate::doppel::WATCH_CI.into()),
+                    created_at_ms: NEW_YEAR_MS,
+                    learned: false,
+                    origin: Origin::DeveloperTyped,
+                },
+            ],
+            ..Ledger::default()
+        }
+    }
+
+    #[test]
+    fn learned_mutes_are_not_shown_as_the_developers_instructions() {
+        let ledger = two_kinds_of_mute();
+        let label = crate::doppel::sources::source_label(crate::doppel::WATCH_DEPENDABOT_PRS);
+        // The look.
+        let look = build_prompt(&ctx(&ledger, &[], &[]));
+        let theirs = look
+            .split("# Standing instructions from the developer\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("their section");
+        assert_eq!(
+            theirs,
+            "- [ci0001] no CI please (watch `ci` is switched off)"
+        );
+        assert!(!look.contains("Stopped raising Dependabot"), "{look}");
+        assert!(look.contains(&format!(
+            "# Watches you stopped raising yourself (your own conclusion from unanswered \
+             reports, not the developer's words; each is tried again after 30 days)\n\
+             - [dep001] {label} (since 2026-01-01)\n"
+        )));
+        assert!(
+            !look.contains("# Held back"),
+            "only a chat answer is shown that"
+        );
+        // Only a learned mute: no heading claims the developer said anything.
+        let only_learned = Ledger {
+            rules: vec![ledger.rules[0].clone()],
+            ..Ledger::default()
+        };
+        let look = build_prompt(&ctx(&only_learned, &[], &[]));
+        assert!(!look.contains("# Standing instructions"), "{look}");
+        assert!(look.contains("# Watches you stopped raising yourself"));
+
+        // Reflection.
+        let reflect = build_reflect_prompt(&ReflectInput {
+            project: "raum",
+            ledger: &ledger,
+            prompts: &[],
+            said: &[],
+            episodes: &[],
+            now_ms: NEW_YEAR_MS,
+            offset_min: 0,
+        });
+        assert!(reflect.contains("\n# Standing instructions they gave you\n- no CI please\n"));
+        // A mute doppel taught itself is not shown to it at all.
+        assert!(!reflect.contains(&label), "{reflect}");
+        assert!(!reflect.contains("stopped raising"), "{reflect}");
+        assert!(!reflect.contains("Stopped raising Dependabot"), "{reflect}");
+
+        // Explorations.
+        let ideas = explore_memory(&ledger);
+        assert!(ideas.contains("\nStanding instruction from the developer: no CI please\n"));
+        assert!(ideas.contains(&format!(
+            "\nThey have not acted on these lately: {label}.\n"
+        )));
+        assert!(!ideas.contains("Stopped raising Dependabot"), "{ideas}");
+    }
+
+    #[test]
+    fn held_back_lists_what_learned_mutes_still_report() {
+        use crate::doppel::model::FactState;
+        let mut ledger = two_kinds_of_mute();
+        let key = "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9";
+        for n in 1..=12_u64 {
+            ledger.facts.insert(
+                format!("dependabot_prs:{n}"),
+                FactState {
+                    digest: String::new(),
+                    first_seen_ms: n,
+                    summary: if n == 12 {
+                        format!("Bump serde to 1.0.{n}, token {key}")
+                    } else {
+                        format!("Bump serde to 1.0.{n}")
+                    },
+                    ..FactState::default()
+                },
+            );
+        }
+        ledger.facts.insert(
+            "ci:build".into(),
+            FactState {
+                summary: "The build is red".into(),
+                first_seen_ms: 99,
+                ..FactState::default()
+            },
+        );
+        // At most ten, newest first, redacted, only from learned mutes.
+        let lines = held_back(&ledger);
+        assert_eq!(lines.len(), MAX_HELD_BACK);
+        assert!(lines[0].starts_with("[dependabot_prs:12] Bump serde to 1.0.12, token "));
+        assert_eq!(lines[1], "[dependabot_prs:11] Bump serde to 1.0.11");
+        assert_eq!(lines[9], "[dependabot_prs:3] Bump serde to 1.0.3");
+        let all = lines.join("\n");
+        assert!(!all.contains("Qw8Er7") && !all.contains("The build is red"));
+        // A look is not shown them: it does not raise them again.
+        let look = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(look.contains("# Watches you stopped raising yourself"));
+        assert!(!look.contains("Bump serde"));
+        // Nothing still reported: none.
+        ledger.facts.retain(|k, _| k.starts_with("ci:"));
+        assert!(held_back(&ledger).is_empty());
+    }
+
+    #[test]
+    fn the_thread_is_dated() {
+        const MIN: u64 = 60_000;
+        assert_eq!(ago(10 * MIN, 10 * MIN), "just now");
+        assert_eq!(ago(100 * MIN, 60 * MIN), "40 min ago");
+        assert_eq!(ago(200 * MIN, 0), "3 h ago");
+        assert_eq!(ago(47 * 60 * MIN, 0), "47 h ago");
+        assert_eq!(ago(9 * 24 * 60 * MIN, 0), "9 days ago");
+        // A clock that went backwards is "just now", not a panic.
+        assert_eq!(ago(0, 5 * MIN), "just now");
+
+        let ledger = Ledger::default();
+        let now = 20 * 24 * 60 * MIN;
+        let thread = [ThreadMessage {
+            seq: 7,
+            at_ms: now - 9 * 24 * 60 * MIN,
+            role: ThreadRole::User,
+            text: "leave the release branch alone this week".into(),
+            ..ThreadMessage::default()
+        }];
+        let mut c = ctx(&ledger, &[], &[]);
+        c.now_ms = now;
+        c.thread = &thread;
+        let look = build_prompt(&c);
+        assert!(look.contains(
+            "# What the developer said to you recently (oldest first, dated)\n\
+Only the standing instructions above still hold; each line here was said at the time shown.\n\
+- #7 developer, 9 days ago: leave the release branch alone this week\n"
+        ));
+        assert!(!look.contains("still applies"));
+    }
+
+    #[test]
+    fn a_key_pasted_into_the_chat_never_reaches_a_prompt() {
+        let ledger = Ledger::default();
+        let key = "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9";
+        let thread = [ThreadMessage {
+            seq: 1,
+            role: ThreadRole::User,
+            text: format!("here is the key: {key} — deploy with it"),
+            ..ThreadMessage::default()
+        }];
+        let mut c = ctx(&ledger, &[], &[]);
+        c.thread = &thread;
+        let look = build_prompt(&c);
+        assert!(
+            look.contains("- #1 developer, just now: here is the key: [redacted] — deploy with it")
+        );
+        let said = [SaidLine {
+            message: thread[0].clone(),
+            ..SaidLine::default()
+        }];
+        let reflect = build_reflect_prompt(&ReflectInput {
+            project: "raum",
+            ledger: &ledger,
+            prompts: &[],
+            said: &said,
+            episodes: &[],
+            now_ms: 0,
+            offset_min: 0,
+        });
+        assert!(reflect.contains(": here is the key: [redacted] — deploy with it\n"));
+        for p in [look, reflect] {
+            assert!(!p.contains("Qw8Er7") && !p.contains("sk-ant"));
+        }
+        // Redacted before it is cut: a cut inside the key leaves none of it.
+        let long = format!("{} {key}", "x".repeat(MAX_THREAD_TEXT_CHARS - 20));
+        assert!(!thread_text(&long).contains("sk-ant"));
+    }
+
+    #[test]
+    fn prompt_is_bounded_whatever_the_inputs() {
+        let ledger = Ledger::default();
+        let journal: Vec<JournalEntry> = (0..500)
+            .map(|i| JournalEntry {
+                seq: i,
+                text: "x".repeat(50_000),
+                ..JournalEntry::default()
+            })
+            .collect();
+        let p = build_prompt(&ctx(&ledger, &[], &journal));
+        assert!(p.chars().count() <= MAX_PROMPT_CHARS + 8);
+        assert!(p.contains("# Your job"));
+    }
+
+    #[test]
+    fn urgent_previews_do_not_replace_entries_in_the_cursor_window() {
+        let ledger = Ledger::default();
+        let journal: Vec<_> = (0..MAX_JOURNAL_ENTRIES as u64)
+            .map(|i| JournalEntry {
+                seq: i + 1,
+                text: format!("journal entry [{i}]"),
+                ..JournalEntry::default()
+            })
+            .collect();
+        let urgent = [JournalEntry {
+            seq: 100,
+            kind: JournalKind::Fact,
+            session: "ci".into(),
+            text: "urgent build failure\nDB_PASSWORD=synthetic-secret".into(),
+            ..JournalEntry::default()
+        }];
+        let mut context = ctx(&ledger, &[], &journal);
+        context.urgent_journal = &urgent;
+        let prompt = build_prompt(&context);
+
+        for entry in &journal {
+            assert!(prompt.contains(&entry.text));
+        }
+        assert!(prompt.contains("urgent build failure"));
+        assert!(prompt.contains("DB_PASSWORD=[redacted]"));
+        assert!(!prompt.contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn schema_matches_the_ops_type() {
+        let schema = ops_schema();
+        let required = schema["properties"]["ops"]["items"]["required"]
+            .as_array()
+            .unwrap()
+            .len();
+        let props = schema["properties"]["ops"]["items"]["properties"]
+            .as_object()
+            .unwrap()
+            .len();
+        assert_eq!(required, props, "strict mode needs every property required");
+        // A fully-null op (what strict mode produces for unused fields) parses.
+        let parsed: DoppelOps = serde_json::from_value(json!({
+            "reply": "ok",
+            "ops": [{ "op": "resolve", "id": "aaaaaa", "title": null, "why": null,
+                      "kind": null, "evidence": null, "prompt": null, "worktree": null,
+                      "session": null, "note": "merged in abc", "mode": null, "watch": null,
+                      "sources": null }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.ops[0].note.as_deref(), Some("merged in abc"));
+        assert_eq!(parsed.reply.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn focus_schema_has_focus_op() {
+        let schema = ops_schema();
+        let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(ops.iter().any(|op| op == "focus"));
+        // A focus draft's answer parses with the shared type.
+        let parsed: DoppelOps = serde_json::from_value(json!({
+            "reply": null,
+            "ops": [{ "op": "focus", "id": null, "title": null, "why": null,
+                      "kind": "evolve", "evidence": ["p1", "c2"], "prompt": null,
+                      "worktree": null, "session": null, "note": "Ship the importer",
+                      "mode": null, "watch": null, "sources": null }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.ops[0].op, "focus");
+        assert_eq!(parsed.ops[0].evidence.as_deref().unwrap(), ["p1", "c2"]);
+    }
+
+    #[test]
+    fn fix_prompt_carries_research_and_starts_with_the_claim_marker() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            why: "CVE".into(),
+            prompt: "Bump lodash to 4.17.21.".into(),
+            evidence: vec!["package.json:12".into()],
+            research: Some("Reachable via src/merge.ts:8.".into()),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.starts_with("(doppel:ab12cd)\n\nBump lodash to 4.17.21.\n\nContext: CVE"));
+        assert!(p.contains("- package.json:12"));
+        assert!(p.contains("Reachable via src/merge.ts:8."));
+        assert!(p.contains("open a pull request"));
+        assert_eq!(p.matches("doppel:ab12cd").count(), 1);
+    }
+
+    #[test]
+    fn fix_prompt_checks_the_premise_and_reports_its_checks() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            prompt: "Bump lodash to 4.17.21.".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.ends_with(
+            "You are in a fresh git worktree created for this. Before changing anything, check \
+that the problem described above is real in this code; if it is not, stop and say so. Then make \
+the change, run the project's checks and commit it, with a message that says what you changed, \
+why, and which checks you ran with their results. Do not push and do not open a pull request: \
+your commit is pushed after you are done, once the developer allows it. If the change turns out \
+to be wrong or unnecessary, stop and say so instead of forcing it."
+        ));
+        // The claim marker stays the first line (a long brief is cut at its end).
+        assert!(p.starts_with("(doppel:ab12cd)\n\n"));
+    }
+
+    #[test]
+    fn the_fix_brief_says_the_session_never_pushes() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.ends_with(FIX_CLOSING));
+        assert!(p.contains("Do not push and do not open a pull request"));
+        assert!(
+            p.contains("your commit is pushed after you are done, once the developer allows it")
+        );
+        for gone in ["push the branch", "Do not merge it"] {
+            assert!(!p.contains(gone), "{gone}");
+        }
+        // One claim marker, first.
+        assert_eq!(p.matches("doppel:ab12cd").count(), 1);
+        assert!(p.starts_with("(doppel:ab12cd)\n\n"));
+    }
+
+    #[test]
+    fn a_long_launch_prompt_cut_for_storage_still_claims_its_card() {
+        use crate::agent_state::{MAX_PROMPT_BYTES, truncate_prompt};
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            prompt: "Bump lodash to 4.17.21.".into(),
+            status: ItemStatus::Open,
+            research: Some("Reachable via src/merge.ts:8. ".repeat(300)),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.len() > MAX_PROMPT_BYTES);
+        // What raum keeps of the submission, and what `note_prompt` reads.
+        let kept = truncate_prompt(&p);
+        assert!(kept.len() < p.len());
+        let mut ledger = Ledger {
+            items: vec![item],
+            ..Ledger::default()
+        };
+        assert!(ledger.note_prompt("raum-claude-1", None, &kept, 1_000));
+        assert_eq!(ledger.items[0].status, ItemStatus::Claimed);
+        assert_eq!(ledger.items[0].claimed_by.as_deref(), Some("raum-claude-1"));
+        // The full text still reads as one of raum's deliveries.
+        assert!(crate::provenance::looks_delivered(&p));
+        assert!(crate::provenance::looks_delivered(&kept));
+    }
+
+    #[test]
+    fn research_and_ideas_prompts_name_the_project_and_known_items() {
+        let item = DoppelItem {
+            title: "Is CVE-1 reachable?".into(),
+            why: "alert opened".into(),
+            prompt: "Is CVE-1 reachable?".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_research_prompt("raum", "/repo", &item);
+        assert!(p.starts_with("Project: raum — /repo"));
+        assert!(p.contains("Investigate, do not fix."));
+        assert!(!p.contains("What would eventually be done"));
+
+        let ledger = Ledger {
+            items: vec![item],
+            ..Ledger::default()
+        };
+        let p = explore_memory(&ledger);
+        assert!(p.contains("- Is CVE-1 reachable?"));
+    }
+
+    #[test]
+    fn research_prompt_asks_for_decision_line() {
+        let item = DoppelItem {
+            title: "Is CVE-1 reachable?".into(),
+            why: "alert opened".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_research_prompt("raum", "/repo", &item);
+        assert!(p.contains("Report in under 300 words. End with one line on its own"));
+        for verdict in ["fix", "ask", "unfounded"] {
+            assert!(p.contains(&format!("\nDECISION: {verdict} — <")), "{p}");
+        }
+        // The last line of the brief is the last option, so nothing follows
+        // the instruction to end with a decision.
+        assert!(
+            p.trim_end().ends_with(
+                "DECISION: unfounded — <why it is not a real problem here, in one line>"
+            )
+        );
+        // What the prompt asks for is what code reads.
+        let report = "It is reachable from the API.\nDECISION: fix — bump the crate to 1.2";
+        assert_eq!(
+            crate::doppel::duty::decision::parse_decision(report),
+            Some((
+                crate::doppel::duty::decision::Verdict::Fix,
+                "bump the crate to 1.2".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn nothing_warranted_is_recognised() {
+        for nothing in [
+            "Nothing warranted: the project is small and well kept.",
+            "  nothing WARRANTED — all fine",
+            "**Nothing warranted:** recent work covers it.",
+            "## Nothing warranted\nAll good.",
+        ] {
+            assert!(nothing_warranted(nothing), "{nothing}");
+        }
+        for something in [
+            "1. Add a health check. Nothing warranted beyond that.",
+            "Nothing",
+            "",
+            "Warranted: add retries",
+        ] {
+            assert!(!nothing_warranted(something), "{something}");
+        }
+    }
+
+    fn session(id: &str, state: &str, covered: bool, task: &str) -> ActiveSession {
+        ActiveSession {
+            id: id.into(),
+            harness: AgentKind::ClaudeCode,
+            worktree: None,
+            state: state.into(),
+            last_prompt: Some(task.into()),
+            covered,
+        }
+    }
+
+    #[test]
+    fn sessions_at_rest_are_not_listed_as_covered() {
+        let ledger = Ledger::default();
+        let sessions = [
+            session("s1", "working", true, "fix the pay tests"),
+            session(
+                "s2",
+                "finished its last turn",
+                false,
+                "add the invoice export",
+            ),
+            session("s3", "errored", false, "bump serde"),
+        ];
+        let p = build_prompt(&ctx(&ledger, &sessions, &[]));
+        let (covered, rest) = p
+            .split_once(
+                "# Sessions at rest (finished, errored or idle; nobody is working on their last \
+                 task)",
+            )
+            .expect("a section for sessions at rest");
+        let covered = covered
+            .split_once("# Sessions working now\n")
+            .expect("a section for working sessions")
+            .1;
+        assert!(covered.contains("- s1 [claude] working in /repo\n  task: fix the pay tests"));
+        assert!(
+            !covered.contains("s2") && !covered.contains("s3"),
+            "{covered}"
+        );
+        let rest = rest.split("\n#").next().unwrap();
+        assert!(rest.contains("- s2 [claude] finished its last turn in /repo"));
+        assert!(rest.contains("task: add the invoice export"));
+        assert!(rest.contains("- s3 [claude] errored in /repo"));
+        // The job names the section a claim needs, as the prompt heads it.
+        assert!(block!(LOOK, "ops").contains("\"Sessions working now\""));
+
+        // Nobody working, nobody at rest: neither section.
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(!p.contains("# Sessions working now"), "{p}");
+        assert!(!p.contains("# Sessions at rest"));
+    }
+
+    #[test]
+    fn an_overlong_context_keeps_the_job_and_the_rules() {
+        let ledger = Ledger::default();
+        // Far more context than fits: instructions, a full journal and a
+        // big git status.
+        let globals: Vec<String> = (0..600)
+            .map(|i| format!("rule {i} {}", "x".repeat(230)))
+            .collect();
+        let journal: Vec<JournalEntry> = (0..MAX_JOURNAL_ENTRIES as u64)
+            .map(|i| JournalEntry {
+                seq: i,
+                text: "y".repeat(5_000),
+                ..JournalEntry::default()
+            })
+            .collect();
+        let git = "M src/file.rs\n".repeat(200_000 / 14);
+        let mut c = ctx(&ledger, &[], &journal);
+        c.global_instructions = &globals;
+        c.git = &git;
+        let p = build_prompt(&c);
+        assert!(
+            p.chars().count() <= MAX_PROMPT_CHARS,
+            "{}",
+            p.chars().count()
+        );
+        assert!(p.contains(" […]\n"), "the context was cut");
+        let job = p.rfind("\n# Your job\n").expect("the job is kept");
+        assert!(p[job..].contains("\n| `verify` | "));
+        let last = p.trim_end().lines().last().unwrap();
+        assert!(last.ends_with("and its check passed\"}]}"), "{last}");
+    }
+
+    fn picked(rung: crate::doppel::Rung, guess: bool) -> Selection {
+        use crate::doppel::situation::Action;
+        Selection {
+            rung,
+            kind: crate::doppel::WorkKind::Respond,
+            action: Action::Look,
+            subject: "pull_requests:review:41#d1".into(),
+            reason: "pull request #41, opened on 2 Dec, waits for your review".into(),
+            because: "pull request #41, opened on 2 Dec, waits for the developer's review".into(),
+            evidence_at_ms: 1,
+            guess,
+        }
+    }
+
+    fn stands() -> Vec<String> {
+        vec![
+            "Published: v2.1.0 on 28 Nov (not known whether people rely on it)".into(),
+            "Working toward: not known".into(),
+            "Work: could not tell".into(),
+        ]
+    }
+
+    #[test]
+    fn elective_look_renders_this_run_after_project() {
+        let ledger = Ledger::default();
+        let selection = picked(crate::doppel::Rung::Demand, false);
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &[]);
+        c.selection = Some(&selection);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        let project = p.find("# Project\n").unwrap();
+        let run = p
+            .find("\n# This run\n")
+            .expect("the run is told what it is for");
+        let stands = p.find("\n# Where this project stands\n").unwrap();
+        let rest = p.find("\n# Git\n").unwrap();
+        assert!(project < run && run < stands && stands < rest, "{p}");
+        assert!(p.contains(&render_this_run(&selection)), "{p}");
+        assert!(
+            p.contains(
+                "because pull request #41, opened on 2 Dec, waits for the developer's review."
+            ),
+            "{p}"
+        );
+        assert!(
+            p.contains(
+                "# Where this project stands\n- Published: v2.1.0 on 28 Nov (not known whether \
+                 people rely on it)\n- Working toward: not known\n- Work: could not tell\n"
+            ),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn guess_basis_forbids_fix() {
+        let selection = picked(crate::doppel::Rung::Focus, true);
+        let block = render_this_run(&selection);
+        assert!(block.contains(block!(LOOK, "what.focus")), "{block}");
+        assert!(block.contains(block!(LOOK, "basis.focus.guess")), "{block}");
+        let owner = render_this_run(&picked(crate::doppel::Rung::Focus, false));
+        assert!(owner.contains(block!(LOOK, "basis.focus")), "{owner}");
+        assert!(
+            !owner.contains(block!(LOOK, "basis.focus.guess")),
+            "{owner}"
+        );
+    }
+
+    #[test]
+    fn non_elective_look_has_stands_but_no_this_run() {
+        let ledger = Ledger::default();
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &[]);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        assert!(!p.contains("# This run"), "{p}");
+        let stands = p.find("# Where this project stands\n").unwrap();
+        assert!(stands < p.find("\n# Git\n").unwrap());
+        // Callers that pass no lines get no section.
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(!p.contains("# Where this project stands"), "{p}");
+    }
+
+    #[test]
+    fn prompt_cap_keeps_this_run() {
+        let ledger = Ledger::default();
+        let globals: Vec<String> = (0..600)
+            .map(|i| format!("rule {i} {}", "x".repeat(230)))
+            .collect();
+        let journal: Vec<JournalEntry> = (0..MAX_JOURNAL_ENTRIES as u64)
+            .map(|i| JournalEntry {
+                seq: i,
+                text: "y".repeat(5_000),
+                ..JournalEntry::default()
+            })
+            .collect();
+        let git = "M src/file.rs\n".repeat(200_000 / 14);
+        let selection = picked(crate::doppel::Rung::Focus, true);
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &journal);
+        c.global_instructions = &globals;
+        c.git = &git;
+        c.selection = Some(&selection);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        assert!(p.chars().count() <= MAX_PROMPT_CHARS);
+        assert!(p.contains(" […]\n"), "the context was cut");
+        assert!(p.contains(&render_this_run(&selection)));
+        assert!(p.contains("- Work: could not tell\n"));
+        assert!(p.contains("\n# Your job\n"));
+    }
+
+    // Lessons in other runs (plan 70, L6).
+
+    /// 2026-12-02, 10:00 UTC.
+    const DEC_2: u64 = 1_796_205_600_000;
+
+    fn taught(id: &str, kind: &str, origin: Origin, n: usize) -> Lesson {
+        Lesson {
+            id: id.into(),
+            text: format!("Lesson {id}"),
+            kind: kind.into(),
+            origin,
+            updated_at_ms: DEC_2,
+            evidence: (0..n as u64).map(crate::doppel::Cited::Prompt).collect(),
+            ..Lesson::default()
+        }
+    }
+
+    #[test]
+    fn look_prompt_shows_lessons_with_their_counts_grouped_by_origin() {
+        assert_eq!(
+            crate::usage::time::local_day_label(i64::try_from(DEC_2).unwrap(), 0),
+            "2026-12-02"
+        );
+        let ledger = Ledger {
+            lessons: vec![
+                taught("c1", "values", Origin::DeveloperClick, 1),
+                taught("h1", "habit", Origin::DeveloperTyped, 3),
+                taught("v1", "values", Origin::DeveloperClick, 4),
+                // Nobody can vouch for it.
+                taught("u1", "habit", Origin::Unknown, 6),
+            ],
+            ..Ledger::default()
+        };
+        let section = lessons_section(&ledger);
+        assert_eq!(
+            section,
+            "\n# What you have learned about this developer\n\
+             How they want work done (from their own words):\n\
+             - [Lh1] Lesson h1 (said 3 times, last on 2026-12-02)\n\
+             What is worth interrupting them for (from how they handled your reports; it says \
+             nothing\nabout what work is worth doing):\n\
+             - [Lv1] Lesson v1 (seen 4 times, last on 2026-12-02)\n\
+             - [Lc1] Lesson c1 (seen once, last on 2026-12-02)\n"
+        );
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(p.contains(&section));
+        assert!(!p.contains("Lesson u1"));
+        assert!(!p.contains("Not confirmed yet"));
+        // Nothing that may be shown: the look says there is none.
+        let none = Ledger {
+            lessons: vec![taught("u1", "habit", Origin::Unknown, 5)],
+            ..Ledger::default()
+        };
+        assert!(lessons_section(&none).is_empty());
+    }
+
+    #[test]
+    fn at_most_ten_lessons_are_shown() {
+        let mut lessons: Vec<Lesson> = (0..14)
+            .map(|i| taught(&format!("c{i:02}"), "habit", Origin::DeveloperTyped, i))
+            .collect();
+        // As borne out as c04, but more recent: shown before it.
+        lessons.push(Lesson {
+            updated_at_ms: DEC_2 + 1,
+            ..taught("k1", "habit", Origin::DeveloperTyped, 4)
+        });
+        let ledger = Ledger {
+            lessons,
+            ..Ledger::default()
+        };
+        let section = lessons_section(&ledger);
+        assert_eq!(
+            section.matches("- [L").count(),
+            crate::doppel::learning::LESSONS_SHOWN
+        );
+        // Those that rest on most first, then the most recent.
+        assert!(section.contains("- [Lc13]") && section.contains("- [Lc05]"));
+        assert!(section.contains("- [Lk1]"));
+        assert!(!section.contains("- [Lc04]") && !section.contains("- [Lc00]"));
+    }
+
+    #[test]
+    fn the_fix_brief_carries_only_typed_habits() {
+        let item = DoppelItem {
+            id: "aa0001".into(),
+            title: "Key the cache by tenant".into(),
+            ..DoppelItem::default()
+        };
+        let ledger = Ledger {
+            lessons: vec![
+                taught("h1", "habit", Origin::DeveloperTyped, 3),
+                Lesson {
+                    updated_at_ms: 0,
+                    ..taught("h2", "habit", Origin::DeveloperTyped, 1)
+                },
+                // From clicks: only about how to tell them.
+                taught("v1", "values", Origin::DeveloperClick, 4),
+                taught("h3", "habit", Origin::DeveloperClick, 4),
+                taught("k1", "habit", Origin::Unknown, 1),
+            ],
+            ..Ledger::default()
+        };
+        let p = build_fix_prompt(&item, &ledger);
+        let section = "\nHow this developer wants work done here (from their own words; follow \
+                       these unless the task\nsays otherwise):\n- [Lh1] Lesson h1 (said 3 times, \
+                       last on 2026-12-02)\n- [Lh2] Lesson h2 (said once)\n";
+        assert!(p.contains(section), "{p}");
+        for hidden in ["Lesson v1", "Lesson h3", "Lesson k1"] {
+            assert!(!p.contains(hidden), "{hidden}");
+        }
+        // Before how every brief ends.
+        assert!(p.find(section).unwrap() < p.find(FIX_CLOSING).unwrap());
+        // No such lessons: the brief is as before.
+        assert!(!build_fix_prompt(&item, &Ledger::default()).contains("wants work done"));
+    }
+
+    #[test]
+    fn track_record_counts_and_lists_what_was_acted_on() {
+        let ledger = Ledger {
+            memory: vec![Reported {
+                id: "m1".into(),
+                title: "Add a webhook timeout".into(),
+                category: "sessions".into(),
+                response: Response::Acted,
+                at_ms: 900,
+                ..Reported::default()
+            }],
+            ..Ledger::default()
+        };
+        let record = track_record(&ledger, 1000, &|_| false);
+        assert!(record.contains(": 1 acted on, 0 turned down or left alone\n"));
+        assert!(
+            record.contains(
+                "What they acted on most recently:\n- [sessions] Add a webhook timeout\n"
+            )
+        );
+        // What it means is the identity's, not the section's.
+        assert!(!record.contains("higher bar") && !record.contains("kind of thing they value"));
+    }
+}

@@ -13,7 +13,7 @@ import type { SearchQuery } from "@codemirror/search";
 /** Stop counting past this many matches. A full walk of a huge file on every
  *  keystroke is the one way this can get expensive; beyond the cap the bar
  *  shows the bare total instead of `n/m` (same convention the terminal's
- *  find box uses when xterm exceeds its highlight threshold). */
+ *  find box uses when no match is selected). */
 export const MATCH_COUNT_CAP = 5000;
 
 /** Wall-clock budget for one counting walk. The cap above bounds matches

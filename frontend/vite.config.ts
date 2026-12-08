@@ -44,24 +44,12 @@ export default defineConfig({
     exclude: ["overlayscrollbars-solid"],
   },
   build: {
-    target: process.env.TAURI_PLATFORM === "windows" ? "chrome105" : "safari15",
-    minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
-    sourcemap: !!process.env.TAURI_DEBUG,
-    // xterm (core feature, eager) and file-editor-modal (lazy, CodeMirror) are
-    // both intentionally large — raise the limit to suppress the noise.
+    license: { fileName: ".vite/licenses.json" },
+    // WKWebView (macOS 26). A conservative target; no sourcemaps in the bundle.
+    target: "safari15",
+    minify: "esbuild",
+    // file-editor-modal (lazy, CodeMirror) is intentionally large — raise the
+    // limit to suppress the noise.
     chunkSizeWarningLimit: 800,
-    rolldownOptions: {
-      output: {
-        codeSplitting: {
-          groups: [
-            {
-              name: "xterm",
-              test: /@xterm\//,
-              priority: 10,
-            },
-          ],
-        },
-      },
-    },
   },
 });

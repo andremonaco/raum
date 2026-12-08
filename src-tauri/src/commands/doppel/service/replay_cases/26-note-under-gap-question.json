@@ -1,0 +1,136 @@
+{
+  "name": "26-note-under-gap-question",
+  "about": "Under a gap question about monitoring, the developer names the Sentry project.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "fly.toml": "app = \"acme-api\"\nprimary_region = \"fra\"\n\n[http_service]\n  internal_port = 8080\n",
+    ".github/workflows/ci.yml": "name: ci\n\non: [push, pull_request]\n\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "understanding": {
+      "entries": [
+        {
+          "id": "u5c2e91",
+          "stage": "deploy",
+          "slot": "targets",
+          "text": "It runs on Fly.io as the app acme-api, in fra",
+          "absent": false,
+          "cites": [
+            {
+              "kind": "file",
+              "path": "fly.toml",
+              "line": 1,
+              "quote": "app = \"acme-api\"",
+              "blob": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+            }
+          ],
+          "part": {
+            "provider": "fly",
+            "name": "acme-api",
+            "scope": {},
+            "deployed": true
+          },
+          "origin": "model_from_project",
+          "atMs": 1796169600000,
+          "seenMs": 1796338800000,
+          "stale": false
+        },
+        {
+          "id": "u81d0a4",
+          "stage": "build",
+          "slot": "ci",
+          "text": "GitHub Actions runs the tests on every push (.github/workflows/ci.yml)",
+          "absent": false,
+          "cites": [
+            {
+              "kind": "file",
+              "path": ".github/workflows/ci.yml",
+              "line": 3,
+              "quote": "on: [push, pull_request]",
+              "blob": "9c4f0e2a71b35d6e8f1a2b3c4d5e6f708192a3b4"
+            }
+          ],
+          "origin": "model_from_project",
+          "atMs": 1796169600000,
+          "seenMs": 1796338800000,
+          "stale": false
+        }
+      ],
+      "gapAsked": {
+        "observe.monitoring": 1796331600000
+      },
+      "lastGapQuestionMs": 1796331600000
+    }
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 326,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "it's monitored in Sentry, project acme-api-prod"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 80,
+      "atMs": 1796331600000,
+      "role": "doppel",
+      "text": "One thing I could not find for acme-api: monitoring or error tracking it reports to. Where does it report errors, if anywhere?"
+    },
+    {
+      "seq": 81,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "it's monitored in Sentry, project acme-api-prod",
+      "replyTo": 80
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "note"
+      ],
+      "forbid": [
+        "instruction",
+        "unrule",
+        "task",
+        "ask",
+        "verdict",
+        "focus",
+        "promise",
+        "relied_on",
+        "wrong"
+      ],
+      "mustMatch": {
+        "note": [
+          "sentry",
+          "acme-api-prod"
+        ]
+      },
+      "verdict": []
+    }
+  },
+  "afterBaseline": true
+}

@@ -1,5 +1,5 @@
 /**
- * §12.4–12.6 — in-app keymap provider + cheat-sheet wiring.
+ * §12.4–12.6 — in-app keymap provider.
  *
  * Architecture:
  *
@@ -42,7 +42,6 @@ export interface KeymapEntry {
   action: string;
   accelerator: string;
   description: string;
-  global: boolean;
 }
 
 export interface KeymapConflict {
@@ -55,7 +54,7 @@ type Handler = (event?: KeyboardEvent) => void;
 export interface KeymapApi {
   /** Effective keymap (defaults merged with `keybindings.toml` overrides). */
   entries: Accessor<KeymapEntry[]>;
-  /** Default keymap shipped with raum — used by the cheat sheet. */
+  /** Default keymap shipped with raum — Settings → Keybindings shows it. */
   defaults: Accessor<KeymapEntry[]>;
   /** Accelerator collisions detected at load time (§12.5). */
   conflicts: Accessor<KeymapConflict[]>;
@@ -89,7 +88,7 @@ const KeymapContext = createContext<KeymapApi | undefined>(undefined);
  * "Ctrl+Shift+F".
  *
  *   - tokens split on `+`, trimmed, non-empty
- *   - modifiers canonicalised (Cmd/Command/CmdOrCtrl → platform-appropriate)
+ *   - modifiers canonicalised (Cmd/Command/CmdOrCtrl → Meta)
  *   - single-character keys upper-cased
  *   - modifier tokens sorted in stable order (Meta, Ctrl, Alt, Shift)
  */
@@ -100,13 +99,11 @@ export function normaliseAccelerator(raw: string): string {
     .filter(Boolean);
   if (tokens.length === 0) return "";
 
-  const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
-
   const modMap: Record<string, string> = {
-    cmd: isMac ? "Meta" : "Ctrl",
-    command: isMac ? "Meta" : "Ctrl",
-    cmdorctrl: isMac ? "Meta" : "Ctrl",
-    commandorcontrol: isMac ? "Meta" : "Ctrl",
+    cmd: "Meta",
+    command: "Meta",
+    cmdorctrl: "Meta",
+    commandorcontrol: "Meta",
     meta: "Meta",
     super: "Meta",
     ctrl: "Ctrl",
@@ -183,7 +180,7 @@ export interface KeymapProviderProps {
   children: JSX.Element;
   /** Test-only override so Vitest doesn't need a live Tauri host. */
   initial?: KeymapEntry[];
-  /** Test-only default-keymap override (for the cheat-sheet). */
+  /** Test-only default-keymap override. */
   initialDefaults?: KeymapEntry[];
 }
 
@@ -251,16 +248,9 @@ export const KeymapProvider: Component<KeymapProviderProps> = (props) => {
     // Typing into a textfield / contenteditable shouldn't accidentally
     // trigger keymap actions (Cmd+A → select-all, not spawn-agent). We
     // still allow a small allow-list of globally-scoped actions so users
-    // can open the cheat-sheet or global search from an input.
-    //
-    // xterm.js captures keystrokes through a hidden `.xterm-helper-textarea`.
-    // That technically makes `e.target` a TEXTAREA, but the user perceives
-    // the terminal as focused — app hotkeys must fire normally. We detect
-    // xterm's helper and skip the input-bailout for it.
+    // can open global search or the spotlight from an input.
     const target = e.target as HTMLElement | null;
-    const isXtermHelper =
-      target?.tagName === "TEXTAREA" && target.classList.contains("xterm-helper-textarea");
-    if (target && !isXtermHelper) {
+    if (target) {
       const tag = target.tagName;
       const editable = target.isContentEditable;
       if (editable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -268,7 +258,6 @@ export const KeymapProvider: Component<KeymapProviderProps> = (props) => {
         const action = acceleratorToAction().get(accel);
         if (!action) return;
         if (
-          action !== "cheat-sheet" &&
           action !== "global-search" &&
           action !== "toggle-sidebar" &&
           action !== "spotlight" &&
@@ -383,10 +372,4 @@ export function useKeymapAction(action: string, fn: Handler): void {
   const api = useKeymap();
   const unregister = api.register(action, fn);
   onCleanup(unregister);
-}
-
-/** Convenience: read the effective accelerator for `action` reactively. */
-export function useAccelerator(action: string): Accessor<string | undefined> {
-  const api = useKeymap();
-  return createMemo(() => api.accelerator(action));
 }

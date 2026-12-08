@@ -300,25 +300,22 @@ command = \"bar\"
 
     #[test]
     fn refuses_to_operate_on_unreadable_file() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = tempdir().unwrap();
-            let path = dir.path().join("config.toml");
-            std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
-            // 0o000 → unreadable by anyone, even the owner on many kernels.
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            // Operation must surface the underlying io error instead of
-            // silently overwriting.
-            let err = apply_managed_block(&path, "notify = [\"/bin/true\"]");
-            // Best-effort restore so the tempdir drop can clean up.
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-            assert!(
-                err.is_err(),
-                "expected unreadable file to error, got ok: {:?}",
-                std::fs::read_to_string(&path)
-            );
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
+        // 0o000 → unreadable by anyone, even the owner on many kernels.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Operation must surface the underlying io error instead of
+        // silently overwriting.
+        let err = apply_managed_block(&path, "notify = [\"/bin/true\"]");
+        // Best-effort restore so the tempdir drop can clean up.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
+        assert!(
+            err.is_err(),
+            "expected unreadable file to error, got ok: {:?}",
+            std::fs::read_to_string(&path)
+        );
     }
 
     #[test]

@@ -1,22 +1,11 @@
-import {
-  notificationBundleId,
-  notificationDevMode,
-  permissionState,
-} from "../../lib/notificationCenter";
+import { notificationDevMode, permissionState } from "../../lib/notificationCenter";
 import type { ScanReport } from "../../stores/harnessStatusStore";
 
 import type { WorktreePresetKey } from "./types";
 import { WORKTREE_PRESETS } from "./constants";
 
-export function linuxNotificationServiceUnavailable(): boolean {
-  return (
-    notificationBundleId() === "org.freedesktop.Notifications" && permissionState() === "denied"
-  );
-}
-
 export function notificationReadinessLabel(): string {
   if (notificationDevMode()) return "Use bundled app";
-  if (linuxNotificationServiceUnavailable()) return "Service unavailable";
   const state = permissionState();
   if (state === "granted") return "Working";
   if (state === "denied") return "OS permission denied";

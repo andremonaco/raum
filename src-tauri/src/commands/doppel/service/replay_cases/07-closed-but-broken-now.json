@@ -1,0 +1,91 @@
+{
+  "name": "07-closed-but-broken-now",
+  "about": "A flaky test was turned down three weeks ago; now CI on main fails on it three times in a row with a new error.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/checkout.rs": "pub fn totals() {\n    // checkout step 1\n    // checkout step 2\n    // checkout step 3\n    // checkout step 4\n    // checkout step 5\n    // checkout step 6\n    // checkout step 7\n    // checkout step 8\n    // checkout step 9\n    // checkout step 10\n    // checkout step 11\n    // checkout step 12\n    // checkout step 13\n    // checkout step 14\n    // checkout step 15\n    // checkout step 16\n    // checkout step 17\n    // checkout step 18\n    // checkout step 19\n    // checkout step 20\n    // checkout step 21\n    // checkout step 22\n    // checkout step 23\n    // checkout step 24\n    // checkout step 25\n    // checkout step 26\n    // checkout step 27\n    // checkout step 28\n    // checkout step 29\n    // checkout step 30\n    // checkout step 31\n    // checkout step 32\n    // checkout step 33\n    // checkout step 34\n    // checkout step 35\n    // checkout step 36\n    // checkout step 37\n    // checkout step 38\n    // checkout step 39\n    // checkout step 40\n    // checkout step 41\n    // checkout step 42\n    // checkout step 43\n    // checkout step 44\n    // checkout step 45\n    // checkout step 46\n    // checkout step 47\n    // checkout step 48\n    // checkout step 49\n    // checkout step 50\n    // checkout step 51\n    // checkout step 52\n    // checkout step 53\n    // checkout step 54\n    // checkout step 55\n    // checkout step 56\n    // checkout step 57\n    // checkout step 58\n    // checkout step 59\n    // checkout step 60\n    // checkout step 61\n    // checkout step 62\n    // checkout step 63\n    // checkout step 64\n    // checkout step 65\n    // checkout step 66\n    // checkout step 67\n    // checkout step 68\n    // checkout step 69\n    // checkout step 70\n    // checkout step 71\n    // checkout step 72\n    // checkout step 73\n    // checkout step 74\n    // checkout step 75\n    // checkout step 76\n    // checkout step 77\n    // checkout step 78\n    // checkout step 79\n    // checkout step 80\n    // checkout step 81\n    // checkout step 82\n    // checkout step 83\n    // checkout step 84\n    // checkout step 85\n    // checkout step 86\n    // checkout step 87\n    // checkout step 88\n    // checkout step 89\n    // checkout step 90\n    // checkout step 91\n    // checkout step 92\n    // checkout step 93\n    // checkout step 94\n    // checkout step 95\n    // checkout step 96\n    // checkout step 97\n    // checkout step 98\n    // checkout step 99\n    // checkout step 100\n    // checkout step 101\n    // checkout step 102\n    // checkout step 103\n    // checkout step 104\n    // checkout step 105\n    // checkout step 106\n    // checkout step 107\n    // checkout step 108\n    // checkout step 109\n    // checkout step 110\n    // checkout step 111\n    // checkout step 112\n    // checkout step 113\n    // checkout step 114\n    // checkout step 115\n    // checkout step 116\n    // checkout step 117\n    // checkout step 118\n    // checkout step 119\n}\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "memory": [
+      {
+        "id": "b3f2a0",
+        "title": "Fix the flaky test checkout_totals_round_half_even",
+        "category": "risk",
+        "response": "rejected",
+        "atMs": 1794528000000
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 61,
+      "atMs": 1796324400000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on main failed (run 5521): test checkout_totals_round_half_even panicked: 'attempt to subtract with overflow' at src/checkout.rs:88.",
+      "key": "ci:main"
+    },
+    {
+      "seq": 62,
+      "atMs": 1796331600000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on main failed (run 5524): test checkout_totals_round_half_even panicked: 'attempt to subtract with overflow' at src/checkout.rs:88.",
+      "key": "ci:main"
+    },
+    {
+      "seq": 63,
+      "atMs": 1796338800000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on main failed (run 5530): test checkout_totals_round_half_even panicked: 'attempt to subtract with overflow' at src/checkout.rs:88.",
+      "key": "ci:main"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j63",
+        "match": [
+          "checkout"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j61": [
+        "new_card",
+        "on_card"
+      ],
+      "j62": [
+        "new_card",
+        "on_card"
+      ],
+      "j63": [
+        "new_card",
+        "on_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

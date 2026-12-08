@@ -26,7 +26,8 @@ interface TmuxVersionStatus {
   needed: boolean;
   server_version: string;
   binary_fixed: boolean;
-  live_sessions: number;
+  /** Null when tmux did not answer in time: the count is unknown, not 0. */
+  live_sessions: number | null;
 }
 
 /** Guards against a second toast within one launch. */
@@ -49,7 +50,12 @@ export async function maybeShowTmuxVersionNotice(): Promise<void> {
   shown = true;
 
   const n = status.live_sessions;
-  const sessions = n === 1 ? "1 running session" : `${n} running sessions`;
+  const sessions =
+    n === null
+      ? "tmux did not answer, so raum couldn't count them"
+      : n === 1
+        ? "1 running session"
+        : `${n} running sessions`;
   const dismiss = {
     label: "Don't show again",
     onClick: () => {

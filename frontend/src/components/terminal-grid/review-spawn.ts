@@ -1,11 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 
+import { type AgentKind } from "../../lib/agentKind";
 import {
   clearTabReviewPending,
   runtimeLayoutStore,
+  setActiveTabId,
+  spawnReviewerPane,
   tabPendingReviewOf,
 } from "../../stores/runtimeLayoutStore";
-import { currentGeneration, setReviewPickerPending } from "./review-picker-store";
+import {
+  clearReviewPicker,
+  currentGeneration,
+  setReviewPickerPending,
+  type PendingReviewPicker,
+} from "./review-picker-store";
 import { type ReviewSpawnPayload } from "./types";
 
 export type { ReviewSpawnPayload } from "./types";
@@ -17,63 +25,96 @@ export function activeSessionForCell(cellId: string): string | undefined {
 }
 
 /**
- * Cross-harness review: kick off a review when the user drops the source
- * pane onto a sibling pane. Resolves the active sessions, asks the backend
- * to render the brief, then **opens the model picker** anchored to the
- * target pane. Confirmation in the picker spawns the reviewer pane (via
- * `<ReviewPickerOverlay>` calling `spawnReviewerPane`); cancellation drops
- * the review entirely without leaving artefacts.
- *
- * The source pane is left untouched — it only contributes its harness
- * *kind* (so the reviewer is the same flavour the user dragged); its
- * session keeps running in its slot.
- *
- * `<TerminalPane>` ultimately spawns the new harness because the new pane's
- * tab has no `sessionId` and carries `initialPrompt` (the brief) plus the
- * picker's `modelOverride`. After spawn, `consumeReviewSpawn` fires
- * `record_review_link` so both panes show as linked.
+ * The session a review of pane `cellId` reviews — its tab `tabId`, by default
+ * the active one — or null when there is nothing to review: the pane is a
+ * shell (or empty) or the tab has no session yet.
  */
-export async function startReviewFromDrop(
-  sourceCellId: string,
-  targetCellId: string,
-): Promise<void> {
-  const reviewerSessionId = activeSessionForCell(sourceCellId);
-  const reviewedSessionId = activeSessionForCell(targetCellId);
-  if (!reviewerSessionId || !reviewedSessionId) {
-    console.warn("[review] missing session id on source or target cell", {
-      sourceCellId,
-      targetCellId,
-    });
-    return;
+export function reviewTarget(
+  cellId: string,
+  tabId?: string,
+): { sessionId: string; kind: AgentKind } | null {
+  const pane = runtimeLayoutStore.panes[cellId];
+  if (!pane || pane.kind === "shell" || pane.kind === "empty") return null;
+  const tab = pane.tabs.find((t) => t.id === (tabId ?? pane.activeTabId));
+  if (!tab?.sessionId) return null;
+  return { sessionId: tab.sessionId, kind: pane.kind };
+}
+
+/**
+ * Start a cross-harness review of the session in pane `cellId` (tab `tabId`,
+ * else the active tab): open the review picker over that pane. A tab that is
+ * not the active one becomes active, so the pane shows what is reviewed. The
+ * picker chooses the reviewer's harness and model; confirming it calls
+ * `spawnReview`, which spawns the reviewer as a new pane next to this one.
+ * Returns false, opening nothing, when there is nothing to review.
+ */
+export function startReview(cellId: string, tabId?: string): boolean {
+  const target = reviewTarget(cellId, tabId);
+  if (!target) return false;
+  if (tabId !== undefined && runtimeLayoutStore.panes[cellId]?.activeTabId !== tabId) {
+    setActiveTabId(cellId, tabId);
   }
-  if (reviewerSessionId === reviewedSessionId) return;
+  setReviewPickerPending({
+    cellId,
+    reviewedSessionId: target.sessionId,
+    reviewedKind: target.kind,
+  });
+  return true;
+}
 
-  // Snapshot the picker-store generation BEFORE the IPC. If the user
-  // dismisses the picker (Cancel / Escape / outside-click) while
-  // `prepare_review` is in flight, `clearReviewPicker` bumps the
-  // counter; we must NOT then turn around and resurrect the picker
-  // when our stale response lands. Same guard catches the case where
-  // a second drop supersedes ours mid-flight.
-  const myGen = currentGeneration();
+/** What the picker chose for the reviewer. No `modelOverride`: the harness's
+ *  default configuration. */
+export interface ReviewerChoice {
+  kind: AgentKind;
+  modelOverride?: { model: string; effort?: string };
+}
 
-  let payload: ReviewSpawnPayload;
+/**
+ * Spawn the reviewer `picker` asked for. The backend renders the brief for the
+ * reviewed session (`prepare_review`: the session log and what changed in its
+ * worktree), then a new reviewer pane splits off next to the reviewed one
+ * (`spawnReviewerPane`), in the reviewed session's project and worktree. Its
+ * tab carries the brief, the chosen model and `pendingReviewOf`, so
+ * `consumeReviewSpawn` links reviewer and reviewed once the reviewer has
+ * spawned. Closes the picker.
+ *
+ * Resolves to an error message when the brief could not be prepared (the
+ * picker stays open), else null. A picker dismissed or replaced while the
+ * brief was being prepared spawns nothing.
+ */
+export async function spawnReview(
+  picker: PendingReviewPicker,
+  choice: ReviewerChoice,
+): Promise<string | null> {
+  const generation = currentGeneration();
+  let brief: ReviewSpawnPayload;
   try {
-    payload = await invoke<ReviewSpawnPayload>("prepare_review", {
-      args: { reviewerSessionId, reviewedSessionId },
+    brief = await invoke<ReviewSpawnPayload>("prepare_review", {
+      args: { reviewedSessionId: picker.reviewedSessionId, reviewerKind: choice.kind },
     });
   } catch (e) {
     console.warn("[review] prepare_review failed", e);
-    return;
+    return typeof e === "string" && e !== "" ? e : "Could not prepare the review.";
   }
-  if (myGen !== currentGeneration()) {
+  if (generation !== currentGeneration()) {
     console.debug("[review] dropping stale prepare_review response (picker dismissed)");
-    return;
+    return null;
   }
-  if (!runtimeLayoutStore.panes[targetCellId]) {
-    console.warn("[review] target pane went away before picker could show");
-    return;
+  if (!runtimeLayoutStore.panes[picker.cellId]) {
+    console.warn("[review] reviewed pane went away before the reviewer could spawn");
+    clearReviewPicker();
+    return null;
   }
-  setReviewPickerPending({ targetCellId, payload });
+  spawnReviewerPane(picker.cellId, {
+    kind: choice.kind,
+    projectSlug: brief.projectSlug,
+    worktreeId: brief.worktreeId ?? undefined,
+    initialPrompt: brief.initialPrompt,
+    reviewedSessionId: picker.reviewedSessionId,
+    modelOverride: choice.modelOverride,
+  });
+  clearReviewPicker();
+  return null;
 }
 
 /**

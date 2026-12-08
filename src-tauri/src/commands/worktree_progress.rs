@@ -22,15 +22,13 @@
 use serde::Serialize;
 use tauri::ipc::Channel;
 
-/// Lifecycle of a single named step inside a streamed operation.
+/// Lifecycle of a single named step inside a streamed operation, as the
+/// backend reports it. Steps it has not reached yet are `"pending"` on the
+/// frontend, which seeds them from its step template; the backend never
+/// sends that.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepStatus {
-    /// Initial state for steps the backend hasn't reached yet. The Rust side
-    /// never emits `Pending` — the FE seeds it from the step template — but
-    /// it's part of the wire enum so the FE can use the same type.
-    #[allow(dead_code)]
-    Pending,
     Running,
     Completed,
     Skipped,

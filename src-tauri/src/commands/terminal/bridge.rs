@@ -1,16 +1,15 @@
-//! PTY bridge + pane-death monitor + pane-context watcher. The shared
-//! "open a tmux client and start streaming" plumbing used by both
-//! `terminal_spawn` and `terminal_reattach`.
+//! tmux client bridge + pane-death monitor + pane-context watcher. The shared
+//! "open a control-mode tmux client and start streaming" plumbing used by
+//! both `terminal_spawn` and `terminal_reattach`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use raum_core::AgentKind;
 use raum_core::harness::codex::{Osc9Parser, classify_osc9_payload};
 use raum_core::harness::{NotificationKind, Reliability};
-use raum_tmux::{PaneSnapshot, TerminalBridge, TmuxManager, attach_via_control, attach_via_pty};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use raum_tmux::{ControlBridgeHandle, TmuxError, TmuxManager, attach_lead_via_control};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -24,10 +23,7 @@ use super::entry::{
     emit_terminal_session_upserted, shutdown_removed_entry,
 };
 use super::helpers::{SessionActivityMap, now_unix_secs};
-use super::{
-    PANE_CONTEXT_DEBOUNCE_MS, PANE_CONTEXT_IDLE_REFRESH_MS, SNAPSHOT_REPLAY_CHUNK_BYTES,
-    XTERM_SCROLLBACK,
-};
+use super::{PANE_CONTEXT_DEBOUNCE_MS, PANE_CONTEXT_IDLE_REFRESH_MS};
 
 pub(super) fn forward_codex_osc9_event(
     session_id: &str,
@@ -122,67 +118,61 @@ pub(super) fn spawn_pane_context_monitor<R: Runtime>(
     (dirty_tx, task)
 }
 
-pub(super) fn build_snapshot_replay(snapshot: PaneSnapshot) -> Vec<u8> {
-    let mut replay = snapshot.normal;
-    if let Some(alternate) = snapshot.alternate {
-        // Restore the durable normal history first, then switch xterm into the
-        // alternate buffer and paint the visible TUI frame. The live tmux
-        // client that attaches immediately afterwards will redraw the current
-        // screen again, but writing this first preserves the normal buffer for
-        // history browsing while keeping the user-facing pane on the live TUI.
-        replay.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
-        replay.extend(alternate);
-    }
-    replay
+/// How long a reattach waits for a routed session's new native terminal to
+/// report its size (a parked pane being shown again) before it opens at the
+/// size it was given instead.
+const NATIVE_SIZE_WAIT: Duration = Duration::from_millis(250);
+
+/// The size a bridge for `session_id` opens at: the native terminal's last
+/// reported size while the native grid draws the session, else the caller's
+/// size. Opening at the caller's guess would resize tmux to it, and the seed
+/// would size it back — a wrong-size frame between. `None` (no terminal size,
+/// none given: a pane that was never laid out): tmux keeps the size it has.
+pub(super) fn bridge_open_size(session_id: &str, size: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    crate::native_term::bridge_size(session_id)
+        .map(|(c, r)| super::helpers::clamp_pty_dims(u32::from(c), u32::from(r)))
+        .or(size)
 }
 
-pub(super) fn send_snapshot_replay_chunks(
-    on_data: &Channel<InvokeResponseBody>,
-    session_id: &str,
-    replay: Vec<u8>,
-) -> bool {
-    if replay.is_empty() {
-        return true;
-    }
-    for chunk in replay.chunks(SNAPSHOT_REPLAY_CHUNK_BYTES) {
-        if on_data
-            .send(InvokeResponseBody::Raw(chunk.to_vec()))
-            .is_err()
-        {
-            tracing::warn!(
-                session_id = %session_id,
-                "terminal_reattach: snapshot replay dropped (channel closed)"
-            );
-            return false;
-        }
-    }
-    true
+/// The native terminal's size for `session_id` (see [`bridge_open_size`]),
+/// waiting up to [`NATIVE_SIZE_WAIT`] when the grid routes the session but
+/// its terminal has not reported a size yet. `None`: the caller's size
+/// applies.
+pub(super) async fn native_open_size(session_id: &str) -> Option<(u16, u16)> {
+    crate::native_term::bridge_size_soon(session_id, NATIVE_SIZE_WAIT)
+        .await
+        .map(|(c, r)| super::helpers::clamp_pty_dims(u32::from(c), u32::from(r)))
 }
 
-/// Open a PTY-attached `tmux attach-session` client and spawn the
-/// pane-death monitor. Does NOT touch [`super::registry::TerminalRegistry`] —
+/// Open a control-mode `tmux -C attach-session` client (see
+/// [`raum_tmux::control`]). Does NOT touch [`super::registry::TerminalRegistry`] —
 /// the caller decides whether the returned handles become a fresh entry
 /// (insert) or replace the live fields of an existing one
 /// ([`super::registry::TerminalRegistry::replace_bridge`]). Shared between
 /// [`super::spawn::terminal_spawn`] and [`super::reattach::terminal_reattach`].
+///
+/// Every chunk the client delivers stamps the session's activity, feeds
+/// Codex's OSC 9 parser and the pane-context watcher, reports
+/// `output-activity` to the web, and goes to the session's native terminal
+/// while the grid draws it — and nowhere else.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_bridge_and_monitor<R: Runtime>(
     app: AppHandle<R>,
     tmux: Arc<TmuxManager>,
     session_id: String,
     kind: AgentKind,
-    on_data: Channel<InvokeResponseBody>,
-    cols: u16,
-    rows: u16,
+    size: Option<(u16, u16)>,
     session_activity: SessionActivityMap,
     channel_event_tx: Option<mpsc::Sender<raum_hooks::HookEvent>>,
     pane_context_dirty_tx: Option<tokio::sync::mpsc::Sender<()>>,
-) -> Result<(TerminalBridge, Arc<AtomicBool>), String> {
+) -> Result<(ControlBridgeHandle, Arc<AtomicBool>), String> {
+    // A session the native grid draws opens at its native terminal's size;
+    // the seed this bridge queues (`native_term::slot`) still resizes tmux
+    // to that terminal, as a safety net.
+    let size = bridge_open_size(&session_id, size);
     let bridge_output_cancelled = Arc::new(AtomicBool::new(false));
     let output_cancel_for_data = bridge_output_cancelled.clone();
-    let channel_for_data = on_data.clone();
     let data_app = app.clone();
-    let data_session_id_for_lost = session_id.clone();
     let exit_app = app.clone();
     let exit_id = session_id.clone();
     // Resolve the session's activity slot ONCE. The data callback below then
@@ -190,17 +180,20 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
     // clone per output chunk.
     let activity_for_data = session_activity.slot(&session_id);
     let activity_session_id = session_id.clone();
+    // When this bridge last told the web about output (`output-activity`).
+    let activity_reported = AtomicU64::new(0);
+    // A session drawn by the native grid gets its bytes directly (`native_term.rs`).
+    let native_view = crate::native_term::slot(&session_id);
     let mut osc9_parser = (kind == AgentKind::Codex).then(Osc9Parser::new);
     let pane_context_dirty_for_data = pane_context_dirty_tx;
 
-    // Sync the tmux window to the size the PTY is about to open at. With
+    // Sync the tmux window to the size the bridge opens at. With
     // `window-size manual` per session, tmux only resizes on explicit
     // `resize-window`; on reattach (or the first attach for a brand-new
-    // session that we just created with a different `-x -y` than the user's
-    // current xterm) the window can be stale. Fire-and-forget — failures
-    // here just mean we'll see the hatched padding until the next user
-    // resize event corrects it.
-    {
+    // session that we just created with a different `-x -y`) the window can
+    // be stale. Fire-and-forget — the terminal's next size report corrects a
+    // failure. No size known: leave tmux's as it is.
+    if let Some((cols, rows)) = size {
         let tmux_for_sync = tmux.clone();
         let id_for_sync = session_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -208,6 +201,9 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
         })
         .await;
     }
+    // The attach paint's depth (`attach_lead_via_control`): one screen; with no
+    // size known, the visible screen alone.
+    let rows = size.map_or(1, |(_, rows)| rows);
 
     let mgr_for_attach = tmux.clone();
     let id_for_attach = session_id.clone();
@@ -231,27 +227,20 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
             if let Some(tx) = pane_context_dirty_for_data.as_ref() {
                 let _ = tx.try_send(());
             }
-            // Fail-loud send: if the WebView's `Channel<Raw>` is gone
-            // (component unmount, page reload, app shutdown), the
-            // previous `.is_ok()` swallowed the byte and ground on
-            // silently — making "lost output" reports impossible to
-            // diagnose. Now we log + emit `terminal:bridge-lost`
-            // (mirroring the on_exit path) and return false so the
-            // PTY bridge tears down cleanly.
-            if let Err(err) = channel_for_data.send(InvokeResponseBody::Raw(bytes)) {
-                tracing::warn!(
-                    session_id = %data_session_id_for_lost,
-                    error = %err,
-                    "terminal bridge: channel send failed, terminating",
-                );
-                let _ = data_app.emit(
-                    "terminal:bridge-lost",
-                    serde_json::json!({
-                        "sessionId": &data_session_id_for_lost,
-                        "exitCode": serde_json::Value::Null,
-                    }),
-                );
-                return false;
+            // Routed or not: a parked pane's session that prints is busy too
+            // (auto-dock reads this).
+            crate::native_term::report_output_activity(
+                &data_app,
+                &activity_session_id,
+                &activity_reported,
+            );
+            // The native terminal drawing the session gets the bytes. A
+            // session the grid does not draw (parked, its tab closing) has
+            // no terminal: the bytes are dropped, and its terminal is seeded
+            // from tmux when it is drawn again.
+            let native_route = native_view.load(Ordering::Relaxed);
+            if native_route != 0 {
+                crate::native_term::feed(native_route, &bytes);
             }
             true
         });
@@ -267,38 +256,24 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
                 serde_json::json!({ "sessionId": &exit_id, "exitCode": exit_code }),
             );
         });
-        if control_transport_enabled() {
-            attach_via_control(&mgr_for_attach, &id_for_attach, rows, on_data, on_exit)
-                .map(TerminalBridge::Control)
-                .map_err(|e| format!("control attach: {e}"))
-        } else {
-            attach_via_pty(
-                &mgr_for_attach,
-                &id_for_attach,
-                cols,
-                rows,
-                on_data,
-                on_exit,
-            )
-            .map(TerminalBridge::Pty)
-            .map_err(|e| format!("pty attach: {e}"))
-        }
+        // Stream the session's lead pane, never a helper pane a tool split
+        // into raum's window and made active. Unknown (tmux did not answer)
+        // falls back to the active pane; the attach reports what is wrong.
+        let lead = mgr_for_attach.lead_pane(&id_for_attach).ok().flatten();
+        attach_lead_via_control(
+            &mgr_for_attach,
+            &id_for_attach,
+            lead.as_deref(),
+            rows,
+            on_data,
+            on_exit,
+        )
+        .map_err(|e| format!("control attach: {e}"))
     })
     .await
     .map_err(|e| format!("spawn_blocking join: {e}"))??;
 
     Ok((bridge, bridge_output_cancelled))
-}
-
-/// Whether new bridges use the lossless control-mode transport (the
-/// default). `RAUM_TERMINAL_TRANSPORT=pty` reverts to the legacy PTY-wrapped
-/// rendered client — kept as an escape hatch while control mode bakes.
-///
-/// The control transport paints its own initial frame in-band (an
-/// escape-preserving capture replayed before live output), so callers that
-/// would otherwise pre-send a snapshot replay must skip it when this is on.
-pub(super) fn control_transport_enabled() -> bool {
-    std::env::var("RAUM_TERMINAL_TRANSPORT").map_or(true, |v| !v.eq_ignore_ascii_case("pty"))
 }
 
 /// Pane-death monitor: polls tmux every 300 ms for natural process exit so we
@@ -354,27 +329,33 @@ pub(super) fn spawn_pane_death_monitor<R: Runtime>(
                         shutdown_removed_entry(entry, false);
                     }
                     cleanup_harness_session(&state, &session_id);
-                    if let Err(e) = raum_core::snapshot_store::delete_for_session(&session_id) {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %e,
-                            "terminal monitor: failed to delete terminal snapshot"
-                        );
-                    }
+                    super::kill::delete_snapshot(&session_id).await;
                     emit_terminal_session_removed(&app, &session_id);
                     emit_agent_session_removed(&app, &session_id);
                     break;
                 }
                 Ok(Ok(None)) => { /* pane still alive — keep polling */ }
-                _ => break, // session killed externally (terminal_kill) or I/O error
+                // tmux did not answer in time, or could not even be started
+                // (fork/exec failed under process pressure): nothing is known
+                // about the pane, so keep watching it rather than give it up
+                // — a monitor that leaves never reports the pane's exit.
+                Ok(Err(e)) if monitor_keeps_watching(&e) => {}
+                _ => break, // session killed externally (terminal_kill)
             }
         }
     })
 }
 
+/// Whether a failed pane-death probe leaves the pane's state unknown (the
+/// monitor keeps polling) rather than saying the session is gone (it stops):
+/// a timeout, or a tmux client that could not be run at all.
+pub(super) fn monitor_keeps_watching(error: &TmuxError) -> bool {
+    error.is_timeout() || matches!(error, TmuxError::Io(_))
+}
+
 /// `terminal_spawn` path: open a bridge + monitor and insert a fresh
 /// entry into the registry. See [`open_bridge_and_monitor`] for the
-/// shared pty/monitor setup.
+/// shared bridge setup.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn attach_pipeline<R: Runtime>(
     app: AppHandle<R>,
@@ -384,9 +365,7 @@ pub(super) async fn attach_pipeline<R: Runtime>(
     project_slug: Option<String>,
     worktree_id: Option<String>,
     tmux: Arc<TmuxManager>,
-    on_data: Channel<InvokeResponseBody>,
-    cols: u16,
-    rows: u16,
+    size: Option<(u16, u16)>,
     start_monitor: bool,
 ) -> Result<(), String> {
     let app_handle = app.clone();
@@ -402,9 +381,7 @@ pub(super) async fn attach_pipeline<R: Runtime>(
         tmux.clone(),
         session_id.clone(),
         kind,
-        on_data,
-        cols,
-        rows,
+        size,
         state.session_activity.clone(),
         state.channel_event_tx.lock().ok().and_then(|g| g.clone()),
         pane_context_dirty_tx,
@@ -428,8 +405,6 @@ pub(super) async fn attach_pipeline<R: Runtime>(
         bridge_output_cancelled,
         monitor_task,
         context_task,
-        last_cols: cols,
-        last_rows: rows,
     };
     let item = entry.list_item();
 
@@ -442,12 +417,7 @@ pub(super) async fn attach_pipeline<R: Runtime>(
     }
     emit_terminal_session_upserted(&app_handle, &item);
 
-    tracing::info!(
-        session_id = %session_id,
-        cols, rows,
-        xterm_scrollback = XTERM_SCROLLBACK,
-        "attach_pipeline: pty bridge ready"
-    );
+    tracing::info!(session_id = %session_id, ?size, "attach_pipeline: bridge ready");
 
     Ok(())
 }

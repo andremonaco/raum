@@ -169,7 +169,7 @@ export function buildGenericCodeMirrorTheme(raum: RaumTheme): Extension {
     settings: {
       background: raum.chrome.terminalBackground,
       foreground: raum.chrome.foreground,
-      caret: raum.xterm.cursor ?? raum.chrome.foreground,
+      caret: raum.terminal.cursor ?? raum.chrome.foreground,
       selection: raum.chrome.muted,
       selectionMatch: raum.chrome.muted,
       lineHighlight: raum.chrome.card,

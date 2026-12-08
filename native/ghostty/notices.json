@@ -1,0 +1,259 @@
+{
+  "_comment": [
+    "What native/ghostty/notices.py may put into THIRD-PARTY-NOTICES, and where each licence text comes from.",
+    "The script decides what ships from the build itself (every path the library compiles, every archive member, every embedded resource) and fails on anything this file does not claim.",
+    "root: ghostty | spm | zig | package:<name in a build.zig.zon>. match: path prefixes inside the Ghostty tree (longest wins).",
+    "licence_files: paths inside the root, all required. committed: texts the pinned sources lack, kept in licenses/, checked by git blob sha; anchor pins them to the source version they belong to.",
+    "data: shipped only if its files are embedded in libghostty.a. shipped=false: referenced by the build but not in the binary; the script checks that claim."
+  ],
+  "raum": {
+    "source": "https://github.com/andremonaco/raum",
+    "licence": "MIT"
+  },
+  "resource_dirs": ["src/font/res", "src/terminal/res"],
+  "components": [
+    {
+      "id": "ghostty",
+      "title": "Ghostty",
+      "spdx": "MIT",
+      "root": "ghostty",
+      "match": ["src/", "pkg/", "include/", "build.zig"],
+      "members": ["libghostty_zcu.o"],
+      "embedded_files": ["src/terminal/res/rgb.txt"],
+      "licence_files": ["LICENSE"],
+      "used_for": "the terminal emulator (libghostty): VT parser, terminal state, Metal renderer, font handling",
+      "note": "Includes the X11 colour-name list (src/terminal/res/rgb.txt) as data."
+    },
+    {
+      "id": "libghostty-spm",
+      "title": "libghostty-spm (GhosttyKit, GhosttyTerminal)",
+      "spdx": "MIT",
+      "root": "spm",
+      "members": ["libcxx-verbose-abort-compat.o"],
+      "licence_files": [
+        "LICENSE",
+        "Sources/GhosttyTerminal/Resources/Ghostty/shell-integration/bash/LICENSE-bash-preexec.md"
+      ],
+      "used_for": "the patch stack and build scripts for Ghostty, the Swift layer (GhosttyKit, GhosttyTerminal) and its resource bundle GhosttyKit_GhosttyTerminal.bundle (shell integration, terminfo, bash-preexec)"
+    },
+    {
+      "id": "zig",
+      "title": "Zig standard library and compiler-rt",
+      "spdx": "MIT",
+      "root": "zig",
+      "members": ["compiler_rt.o"],
+      "licence_files": ["LICENSE"],
+      "used_for": "Zig's standard library and compiler runtime, compiled into libghostty"
+    },
+    {
+      "id": "simdutf",
+      "title": "simdutf 5.2.8",
+      "spdx": "MIT (dual-licensed MIT OR Apache-2.0; used under MIT)",
+      "root": "ghostty",
+      "match": ["pkg/simdutf/vendor/"],
+      "committed": [
+        {
+          "file": "licenses/simdutf-LICENSE-MIT",
+          "blob": "74c8302ba92830e170dfae35957468edd2e25271",
+          "from": "https://github.com/simdutf/simdutf/blob/1c3c809681c86d6d59cb05d0fc61400484624b6e/LICENSE-MIT (tag v5.2.8)"
+        }
+      ],
+      "anchor": {"file": "pkg/simdutf/vendor/simdutf.h", "blob": "d37bd2c7db5be8dd065ec9be5345cf0a43d93b1a"},
+      "used_for": "fast UTF-8/UTF-16 validation and conversion (vendored in Ghostty)",
+      "note": "Ghostty vendors the amalgamated simdutf 5.2.8 without its licence file; the text comes from that release's repository."
+    },
+    {
+      "id": "glad",
+      "title": "glad (OpenGL loader headers)",
+      "spdx": "n/a",
+      "root": "ghostty",
+      "match": ["vendor/glad/"],
+      "shipped": false,
+      "reason": "only an include path of Ghostty's OpenGL package; no glad source is compiled, and the macOS build renders with Metal"
+    },
+    {
+      "id": "spleen",
+      "title": "Spleen 8x16 bitmap font",
+      "spdx": "BSD-2-Clause",
+      "root": "ghostty",
+      "data": true,
+      "embedded_files": ["src/font/res/spleen-8x16.pcf", "src/font/res/spleen-8x16.bdf", "src/font/res/spleen-8x16.otb"],
+      "licence_files": ["src/font/res/BSD-2-Clause.txt"],
+      "used_for": "a bitmap font embedded in libghostty"
+    },
+    {
+      "id": "freetype",
+      "title": "FreeType",
+      "spdx": "FTL (FreeType is dual-licensed FTL OR GPL-2.0-or-later; used under the FTL)",
+      "root": "package:freetype",
+      "licence_files": ["LICENSE.TXT", "docs/FTL.TXT", "src/bdf/README", "src/pcf/README"],
+      "credit": {
+        "file": "include/freetype/freetype.h",
+        "regex": "Copyright \\(C\\) \\d{4}-(\\d{4})",
+        "text": "Portions of this software are copyright © {year} The FreeType Project (www.freetype.org). All rights reserved."
+      },
+      "used_for": "font rasterisation and font file parsing"
+    },
+    {
+      "id": "libpng",
+      "title": "libpng",
+      "spdx": "Libpng-2.0",
+      "root": "package:libpng",
+      "licence_files": ["LICENSE"],
+      "used_for": "PNG decoding for FreeType (colour glyphs)"
+    },
+    {
+      "id": "zlib",
+      "title": "zlib",
+      "spdx": "Zlib",
+      "root": "package:zlib",
+      "licence_files": ["LICENSE"],
+      "used_for": "compression, as used by FreeType and libpng"
+    },
+    {
+      "id": "oniguruma",
+      "title": "Oniguruma",
+      "spdx": "BSD-2-Clause",
+      "root": "package:oniguruma",
+      "licence_files": ["COPYING"],
+      "used_for": "regular expressions (link detection)"
+    },
+    {
+      "id": "highway",
+      "title": "Highway",
+      "spdx": "BSD-3-Clause (dual-licensed Apache-2.0 OR BSD-3-Clause; used under BSD-3-Clause)",
+      "root": "package:highway",
+      "licence_files": ["LICENSE-BSD3"],
+      "used_for": "portable SIMD for Ghostty's text processing"
+    },
+    {
+      "id": "utfcpp",
+      "title": "UTF8-CPP",
+      "spdx": "BSL-1.0",
+      "root": "package:utfcpp",
+      "licence_files": ["LICENSE"],
+      "used_for": "UTF-8 helpers (header-only C++)"
+    },
+    {
+      "id": "wuffs",
+      "title": "Wuffs",
+      "spdx": "MIT (dual-licensed MIT and Apache-2.0; used under MIT)",
+      "root": "package:wuffs",
+      "licence_files": ["LICENSE", "LICENSE-MIT"],
+      "used_for": "image decoding for the kitty graphics protocol"
+    },
+    {
+      "id": "pixels",
+      "title": "pixels (test images)",
+      "spdx": "CC0-1.0",
+      "root": "package:pixels",
+      "data": true,
+      "shipped": false,
+      "reason": "Wuffs' test images, passed to the compile as modules but embedded only by tests; none of their bytes are in libghostty.a (checked on every build)"
+    },
+    {
+      "id": "libxev",
+      "title": "libxev",
+      "spdx": "MIT",
+      "root": "package:libxev",
+      "licence_files": ["LICENSE"],
+      "used_for": "Ghostty's event loop"
+    },
+    {
+      "id": "zig_objc",
+      "title": "zig-objc",
+      "spdx": "MIT",
+      "root": "package:zig_objc",
+      "licence_files": ["LICENSE"],
+      "used_for": "the Objective-C runtime bindings Ghostty uses on macOS"
+    },
+    {
+      "id": "uucode",
+      "title": "uucode (with Unicode Character Database tables)",
+      "spdx": "MIT AND Unicode-3.0",
+      "root": "package:uucode",
+      "licence_files": ["LICENSE", "LICENSE.md"],
+      "licence_files_any": true,
+      "committed": [
+        {
+          "file": "licenses/uucode-LICENSE_unicode",
+          "blob": "de5a378198720a3b4ad23bb635cc0c3aae3bc853",
+          "from": "https://github.com/jacobsandlund/uucode/blob/54d650cf37948552f0c3d8168903e5e8a16901b8/licenses/LICENSE_unicode (tag v0.2.0)"
+        },
+        {
+          "file": "licenses/uucode-LICENSE_Bjoern_Hoehrmann",
+          "blob": "40465d2d8cc6ad7928a6a1eeb048405cb2bca140",
+          "from": "https://github.com/jacobsandlund/uucode/blob/54d650cf37948552f0c3d8168903e5e8a16901b8/licenses/LICENSE_Bjoern_Hoehrmann (tag v0.2.0)"
+        }
+      ],
+      "anchor": {"file": "LICENSE.md", "blob": "8849c0dc94684f52727ea86d984da31e10d22e39"},
+      "used_for": "Unicode properties (grapheme breaking, widths) and the tables generated from the Unicode Character Database",
+      "note": "uucode's packaged sources leave out its licenses/ directory, which LICENSE.md refers to; those two texts come from the v0.2.0 tag."
+    },
+    {
+      "id": "z2d",
+      "title": "z2d",
+      "spdx": "MPL-2.0",
+      "root": "package:z2d",
+      "committed": [
+        {
+          "file": "licenses/z2d-LICENSE",
+          "blob": "634043c5444c00c7cab80f0d84df57e87548b68e",
+          "from": "https://github.com/vancluever/z2d/blob/v0.10.0/LICENSE"
+        },
+        {
+          "file": "licenses/z2d-COPYING",
+          "blob": "570135f7c18cc45c5a666d9370e4277c25ab08bc",
+          "from": "https://github.com/vancluever/z2d/blob/v0.10.0/COPYING"
+        }
+      ],
+      "anchor": {"file": "src/z2d.zig", "blob": "426f5a187a5371e94d40299699875498e3a8c44e"},
+      "used_for": "2D rasterisation of box-drawing and other sprite glyphs",
+      "note": "Source Code Form: https://github.com/vancluever/z2d at tag v0.10.0. The packaged sources carry only the MPL-2.0 SPDX headers; the licence files come from that tag."
+    },
+    {
+      "id": "vaxis",
+      "title": "libvaxis",
+      "spdx": "MIT",
+      "root": "package:vaxis",
+      "licence_files": ["LICENSE"],
+      "used_for": "terminal UI helpers used by Ghostty's built-in CLI actions"
+    },
+    {
+      "id": "zf",
+      "title": "zf",
+      "spdx": "MIT",
+      "root": "package:zf",
+      "licence_files": ["LICENSE"],
+      "used_for": "fuzzy matching used by Ghostty's built-in CLI actions"
+    },
+    {
+      "id": "zigimg",
+      "title": "zigimg",
+      "spdx": "MIT",
+      "root": "package:zigimg",
+      "licence_files": ["LICENSE"],
+      "used_for": "image helpers (a dependency of libvaxis)"
+    },
+    {
+      "id": "nerd_fonts_symbols_only",
+      "title": "Nerd Fonts Symbols Only 3.4.0",
+      "spdx": "MIT",
+      "root": "package:nerd_fonts_symbols_only",
+      "data": true,
+      "licence_files": ["LICENSE"],
+      "used_for": "the symbol font embedded in libghostty as a fallback for icon glyphs",
+      "note": "The glyphs come from icon sets the Nerd Fonts project lists with their own licences (https://github.com/ryanoasis/nerd-fonts)."
+    },
+    {
+      "id": "jetbrains_mono",
+      "title": "JetBrains Mono",
+      "spdx": "OFL-1.1",
+      "root": "package:jetbrains_mono",
+      "data": true,
+      "licence_files": ["OFL.txt"],
+      "raumterm_fonts": ["JetBrainsMono-*.woff2", "JetBrainsMono-*.ttf"],
+      "used_for": "Ghostty's built-in default font (the variable fonts, embedded in libghostty) and the font of the terminal grid's chrome (RaumTerm_RaumTerm.bundle)"
+    }
+  ]
+}

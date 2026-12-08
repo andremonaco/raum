@@ -30,7 +30,8 @@ pub async fn terminal_pane_context(
     Ok(res.unwrap_or_default().into())
 }
 
-/// Older scrollback for the on-demand history load (see
+/// The `lines` history rows above a session's screen plus the screen, for
+/// the web's text features (`terminalTextSource.ts`; see
 /// `TmuxManager::capture_pane_history`). `None` while the pane is alt-screen.
 #[tauri::command]
 pub async fn terminal_capture_history(

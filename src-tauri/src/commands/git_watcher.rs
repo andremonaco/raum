@@ -1,17 +1,35 @@
 //! Per-project `.git/HEAD` + index watcher. Emits `worktree-branches-changed`
 //! on HEAD touches so the UI refreshes branch badges without polling, and
 //! forwards both HEAD and index touches to the worktree status service so
-//! commits/stages typed into a pane terminal refresh the sidebar promptly.
+//! commits/stages typed into a pane terminal refresh the sidebar promptly. A
+//! HEAD touch is a branch switch, so it also asks the GitHub PR service to
+//! re-read once: the pull-request chip must not keep showing the old branch's
+//! pull request until the next poll.
 //!
-//! It also watches `<root>/.git/refs/remotes/origin/` and `packed-refs`. A push
-//! from a pane rewrites the remote-tracking ref, which is the cheapest possible
-//! "I just pushed" signal — no GitHub round trip — and it nudges the PR service
-//! so the pull-request chip jumps into its hot tick instead of waiting up to
-//! five minutes for the next poll.
+//! It also watches the remote-tracking refs under `<root>/.git/refs/remotes/`
+//! and `packed-refs`. A push from a pane rewrites the remote-tracking ref,
+//! which is the cheapest possible "I just pushed" signal — no GitHub round
+//! trip — and it nudges the PR service so the pull-request chip jumps into its
+//! hot tick instead of waiting up to five minutes for the next poll. The same
+//! pulse reaches the status service as a `RemoteRefs` refresh, because
+//! ahead/behind (from `git status --branch`) move with every push and fetch.
+//! Only `origin` pulses; another remote's refs are ignored. A repo that has
+//! never fetched has no `refs/remotes/` yet: then `refs/` is watched so the
+//! first push or fetch, which creates it, still pulses, and every remote pulse
+//! re-syncs the watch set so the next one is watched in place.
+//!
+//! And it watches `<root>/.git/worktrees/` itself: an entry appearing or
+//! vanishing there is a worktree created or removed by *anything* — the
+//! `raum worktree create` CLI an agent runs in a pane (a separate process, so
+//! the in-app `worktree_create` rescan never happens), or a plain
+//! `git worktree add`. That pulse re-syncs the watch set and emits
+//! `worktree-branches-changed` so the sidebar lists the worktree right away.
 //!
 //! Watches `<root>/.git/` (main project) plus every
-//! `<root>/.git/worktrees/*/` (linked worktrees) non-recursively, filtering
-//! notify events by filename to only pulse on HEAD or `index` touches
+//! `<root>/.git/worktrees/*/` (linked worktrees) non-recursively — only
+//! `refs/remotes/` is recursive, since slashed branch names nest there (see
+//! [`discover_watch_dirs`]) — filtering notify events by filename to only
+//! pulse on HEAD or `index` touches
 //! (`index.lock` is deliberately ignored — it churns while git is *working*;
 //! the rename onto `index` is the done signal). We watch the *directory*
 //! rather than the HEAD file itself because git rewrites HEAD with an atomic
@@ -40,7 +58,7 @@
 //! emitted ~80 identical WARNs/min and never recovered without an app
 //! restart.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +71,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::notify_watch::{ErrorRateMap, HealthState, SUPERVISOR_TICK, emit_rate_limited_error};
+use crate::commands::worktree::{RefreshCause, StatusPulse};
 use crate::state::AppHandleState;
 
 /// Git checkout writes multiple files (HEAD, index, packed-refs) in quick
@@ -60,26 +79,33 @@ use crate::state::AppHandleState;
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// What a filtered notify event touched. `Head` identifies a branch switch
-/// (emits `worktree-branches-changed` + status pulse); `Index` is a
-/// commit/stage/reset from any git client (status pulse only); `Remote` is a
-/// remote-tracking ref move, i.e. a push or fetch (PR-service pulse only —
-/// nothing local changed, so the working-tree status is unaffected).
+/// (emits `worktree-branches-changed` + status pulse + PR re-read); `Index` is
+/// a commit/stage/reset from any git client (status pulse only); `Remote` is a
+/// remote-tracking ref move, i.e. a push or fetch (PR push pulse, a
+/// `RemoteRefs` status pulse — nothing local changed, but ahead/behind did —
+/// and a watch-set rescan, since the first one creates `refs/remotes/`);
+/// `Worktrees` is a linked worktree added or removed (watch-set rescan +
+/// `worktree-branches-changed`, which makes the frontend re-list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PulseKind {
     Head,
     Index,
     Remote,
+    Worktrees,
 }
 
-/// Holds the current `RecommendedWatcher` plus the dirs it's watching, so
-/// the supervisor can swap the watcher out without disturbing anything
-/// else. `root` lives here too so rebuilds and rescans share one source of
-/// truth.
+/// Holds the current `RecommendedWatcher` plus the dirs it's watching (each
+/// with the mode it is watched in), so the supervisor can swap the watcher out
+/// without disturbing anything else. `root` lives here too so rebuilds and
+/// rescans share one source of truth.
 struct Inner {
     watcher: RecommendedWatcher,
-    watched: HashSet<PathBuf>,
+    watched: WatchSet,
     root: PathBuf,
 }
+
+/// Every watched dir and its mode — see [`discover_watch_dirs`].
+type WatchSet = HashMap<PathBuf, RecursiveMode>;
 
 pub struct GitHeadWatcher {
     /// Aborted in `Drop`. Declared first so it's dropped first — the
@@ -112,15 +138,15 @@ impl GitHeadWatcher {
     /// failures are logged and skipped so a missing worktree HEAD never
     /// blocks startup.
     ///
-    /// `status_pulse`: optional sender into the worktree status service
-    /// (payload: this watcher's slug). Both HEAD and index touches forward
-    /// there after the debounce; `None` (service bootstrap failed) degrades
-    /// to branch-badge events only.
+    /// `status_pulse`: optional sender into the worktree status service. HEAD
+    /// and index touches forward there after the debounce as `WatcherPulse`,
+    /// remote-ref moves as `RemoteRefs`; `None` (service bootstrap failed)
+    /// degrades to branch-badge and PR events only.
     pub fn start<R: Runtime>(
         slug: String,
         root: &Path,
         app: AppHandle<R>,
-        status_pulse: Option<mpsc::UnboundedSender<String>>,
+        status_pulse: Option<mpsc::UnboundedSender<StatusPulse>>,
     ) -> notify::Result<Self> {
         let (pulse_tx, mut pulse_rx) = mpsc::unbounded_channel::<PulseKind>();
         let error_state = Arc::new(Mutex::new(ErrorRateMap::default()));
@@ -143,14 +169,19 @@ impl GitHeadWatcher {
         // Debounce + emit task. Coalesce a burst of git activity (HEAD,
         // index, packed-refs touched in rapid succession during a
         // checkout) into a single frontend event per switch. HEAD touches
-        // emit the branch event; both kinds forward one status pulse.
+        // emit the branch event; every burst but a pure worktree-set change
+        // forwards one status pulse.
         let emit_slug = slug.clone();
         let emit_app = app.clone();
+        // Weak: the watcher's callback owns a `pulse_tx` clone, so a strong
+        // `inner` here would keep the channel — and this task — alive forever.
+        let emit_inner = Arc::downgrade(&inner);
         tauri::async_runtime::spawn(async move {
             while let Some(first) = pulse_rx.recv().await {
                 let mut saw_head = first == PulseKind::Head;
-                let mut saw_local = first != PulseKind::Remote;
+                let mut saw_local = matches!(first, PulseKind::Head | PulseKind::Index);
                 let mut saw_remote = first == PulseKind::Remote;
+                let mut saw_worktrees = first == PulseKind::Worktrees;
                 let deadline = tokio::time::Instant::now() + DEBOUNCE;
                 loop {
                     tokio::select! {
@@ -158,8 +189,9 @@ impl GitHeadWatcher {
                             match maybe {
                                 Some(kind) => {
                                     saw_head |= kind == PulseKind::Head;
-                                    saw_local |= kind != PulseKind::Remote;
+                                    saw_local |= matches!(kind, PulseKind::Head | PulseKind::Index);
                                     saw_remote |= kind == PulseKind::Remote;
+                                    saw_worktrees |= kind == PulseKind::Worktrees;
                                 }
                                 None => return,
                             }
@@ -167,21 +199,42 @@ impl GitHeadWatcher {
                         () = tokio::time::sleep_until(deadline) => break,
                     }
                 }
-                if saw_head {
+                // A worktree appeared or vanished outside the app, or a remote
+                // ref moved (the first push/fetch creates `refs/remotes/`): re-sync
+                // the watch set before telling anyone, so a HEAD or ref written
+                // after this point is still caught. A rescan whose layout is
+                // unchanged touches no watch, so the common push costs a few
+                // `stat`s.
+                if (saw_worktrees || saw_remote)
+                    && let Some(inner) = emit_inner.upgrade()
+                {
+                    rescan_inner(&inner, None);
+                }
+                if saw_head || saw_worktrees {
                     if let Err(e) =
                         emit_app.emit("worktree-branches-changed", json!({ "slug": emit_slug }))
                     {
                         warn!(slug = %emit_slug, error = %e, "worktree-branches-changed emit failed");
                     }
                 }
-                // Only local writes can change a working tree's status; a push
-                // that moved a remote-tracking ref must not respawn every
-                // `git status` in the project.
-                if saw_local && let Some(tx) = &status_pulse {
-                    let _ = tx.send(emit_slug.clone());
+                // A local write may have changed anything, stashes included; a
+                // remote-ref move only shifted ahead/behind. One pulse per
+                // burst — the local one covers ahead/behind too.
+                let cause = if saw_local {
+                    Some(RefreshCause::WatcherPulse)
+                } else if saw_remote {
+                    Some(RefreshCause::RemoteRefs)
+                } else {
+                    None
+                };
+                if let (Some(cause), Some(tx)) = (cause, &status_pulse) {
+                    let _ = tx.send(StatusPulse {
+                        slug: emit_slug.clone(),
+                        cause,
+                    });
                 }
-                if saw_remote {
-                    github_remote_pulse(&emit_app, &emit_slug);
+                if saw_remote || saw_head {
+                    github_pr_pulse(&emit_app, &emit_slug, saw_remote, saw_head);
                 }
             }
         });
@@ -211,43 +264,62 @@ impl GitHeadWatcher {
     /// after `worktree_create` / `worktree_remove` so newly-added worktree
     /// HEADs are watched and stale ones are dropped.
     pub fn rescan(&self, root: &Path) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(error = %e, "git_watcher: rescan: inner mutex poisoned");
-                return;
-            }
-        };
-        // Update the canonical root so the supervisor's rebuild path uses
-        // the same source of truth as rescan.
-        inner.root = root.to_path_buf();
+        rescan_inner(&self.inner, Some(root));
+    }
+}
 
-        let fresh = discover_watch_dirs(root);
-        let to_add: Vec<PathBuf> = fresh
-            .iter()
-            .filter(|p| !inner.watched.contains(*p))
-            .cloned()
-            .collect();
-        for path in to_add {
-            match inner.watcher.watch(&path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    debug!(path = %path.display(), "git_watcher: added watch");
-                    inner.watched.insert(path);
-                }
-                Err(e) => {
-                    warn!(path = %path.display(), error = %e, "git_watcher: watch failed");
-                }
-            }
+/// Re-sync `inner`'s watch set against the on-disk layout. `root`: a new
+/// canonical root to adopt (the command path), or `None` to keep the stored
+/// one (the watcher's own worktree-added/removed pulse).
+fn rescan_inner(inner: &Mutex<Inner>, root: Option<&Path>) {
+    let mut inner = match inner.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            warn!(error = %e, "git_watcher: rescan: inner mutex poisoned");
+            return;
         }
-        let stale: Vec<PathBuf> = inner
-            .watched
-            .iter()
-            .filter(|p| !fresh.contains(*p))
-            .cloned()
-            .collect();
-        for path in stale {
-            let _ = inner.watcher.unwatch(&path);
-            inner.watched.remove(&path);
+    };
+    // Update the canonical root so the supervisor's rebuild path uses
+    // the same source of truth as rescan.
+    if let Some(root) = root {
+        inner.root = root.to_path_buf();
+    }
+
+    // A path counts as watched only in the mode it should be watched in: a
+    // mode change unwatches it as stale, then re-adds it in the new mode.
+    let fresh = discover_watch_dirs(&inner.root);
+    let stale: Vec<PathBuf> = inner
+        .watched
+        .iter()
+        .filter(|(p, mode)| fresh.get(*p) != Some(*mode))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for path in stale {
+        let _ = inner.watcher.unwatch(&path);
+        inner.watched.remove(&path);
+    }
+    let to_add: Vec<(PathBuf, RecursiveMode)> = fresh
+        .into_iter()
+        .filter(|(p, _)| !inner.watched.contains_key(p))
+        .collect();
+    for (path, mode) in to_add {
+        if watch_dir(&mut inner.watcher, &path, mode) {
+            inner.watched.insert(path, mode);
+        }
+    }
+}
+
+/// Watch one dir, logging the outcome. A failure is skipped, never fatal: a
+/// missing worktree dir must not block the rest of the watch set.
+fn watch_dir(watcher: &mut RecommendedWatcher, path: &Path, mode: RecursiveMode) -> bool {
+    match watcher.watch(path, mode) {
+        Ok(()) => {
+            debug!(path = %path.display(), ?mode, "git_watcher: added watch");
+            true
+        }
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "git_watcher: watch failed");
+            false
         }
     }
 }
@@ -314,17 +386,18 @@ fn retain_only<V>(watchers: &mut HashMap<String, V>, keep: Option<&str>) -> bool
 }
 
 /// Build a `RecommendedWatcher` and watch every dir from
-/// `discover_watch_dirs(root)`. The closure classifies HEAD/index touches
-/// into pulses for the debounce task, updates `health` for the supervisor,
-/// and routes errors through the rate-limited reporter. Used by both initial
-/// start and the supervisor's rebuild path so the two paths can't drift.
+/// `discover_watch_dirs(root)`, each in its own mode. The closure classifies
+/// HEAD/index/remote-ref/worktree-set touches into pulses for the debounce
+/// task, updates `health` for the supervisor, and routes errors through the
+/// rate-limited reporter. Used by both initial start and the supervisor's
+/// rebuild path so the two paths can't drift.
 fn build_watcher(
     slug: String,
     root: &Path,
     pulse_tx: mpsc::UnboundedSender<PulseKind>,
     error_state: Arc<Mutex<ErrorRateMap>>,
     health: Arc<Mutex<HealthState>>,
-) -> notify::Result<(RecommendedWatcher, HashSet<PathBuf>)> {
+) -> notify::Result<(RecommendedWatcher, WatchSet)> {
     let cb_slug = slug;
     let cb_pulse = pulse_tx;
     let cb_error = error_state;
@@ -346,6 +419,8 @@ fn build_watcher(
                         let _ = cb_pulse.send(PulseKind::Index);
                     } else if event_touches_remote_ref(&ev) {
                         let _ = cb_pulse.send(PulseKind::Remote);
+                    } else if event_touches_worktree_set(&ev) {
+                        let _ = cb_pulse.send(PulseKind::Worktrees);
                     }
                 }
             }
@@ -357,16 +432,10 @@ fn build_watcher(
             }
         })?;
 
-    let mut watched = HashSet::new();
-    for path in discover_watch_dirs(root) {
-        match watcher.watch(&path, RecursiveMode::NonRecursive) {
-            Ok(()) => {
-                debug!(path = %path.display(), "git_watcher: added watch");
-                watched.insert(path);
-            }
-            Err(e) => {
-                warn!(path = %path.display(), error = %e, "git_watcher: watch failed");
-            }
+    let mut watched = WatchSet::new();
+    for (path, mode) in discover_watch_dirs(root) {
+        if watch_dir(&mut watcher, &path, mode) {
+            watched.insert(path, mode);
         }
     }
     Ok((watcher, watched))
@@ -449,31 +518,70 @@ async fn supervise_watcher(
     }
 }
 
-/// Collect every directory the watcher cares about — the main `<root>/.git/`
-/// plus `<root>/.git/worktrees/<id>/` for each linked worktree (both keyed on
-/// having a `HEAD`, so a never-initialised worktree doesn't pollute the set),
-/// plus `<root>/.git/refs/remotes/origin/` when it exists. The remote dir is
-/// re-checked on every rescan and rebuild, so a repo that gains an `origin`
-/// while raum is running starts pulsing without a restart.
-fn discover_watch_dirs(root: &Path) -> HashSet<PathBuf> {
-    let mut dirs = HashSet::new();
+/// Collect every directory the watcher cares about, with the mode to watch it
+/// in — the main `<root>/.git/` (keyed on having a `HEAD`), `<root>/.git/worktrees/`
+/// itself (entries appearing/vanishing = worktrees added/removed) plus
+/// `<root>/.git/worktrees/<id>/` for each linked worktree, plus the
+/// remote-tracking refs. A linked worktree's dir is watched even before its
+/// `HEAD` exists: `git worktree add` creates the dir first, and a rescan
+/// landing in that gap must still catch the HEAD write.
+///
+/// Everything is watched non-recursively except `refs/remotes/`: a branch
+/// named `feat/x` lives at `refs/remotes/origin/feat/x`, and notify's FSEvents
+/// backend drops every event whose parent is not the watched dir itself for a
+/// non-recursive watch, so a push of a slashed branch would pulse nothing.
+/// Watching `refs/remotes/` rather than `refs/remotes/origin/` also sees
+/// `origin/` itself appear (first fetch, or after `git pack-refs` pruned it).
+/// When `refs/remotes/` does not exist yet (a remote added but never
+/// fetched), `refs/` is watched non-recursively instead — never recursively,
+/// so local branch churn under `refs/heads/` stays out of the callback — and
+/// `refs/remotes/` appearing there is itself a remote pulse, whose rescan
+/// swaps in the recursive watch.
+fn discover_watch_dirs(root: &Path) -> WatchSet {
+    let mut dirs = WatchSet::new();
     let git_dir = resolve_git_dir(root);
     if git_dir.join("HEAD").is_file() {
-        dirs.insert(git_dir.clone());
+        dirs.insert(git_dir.clone(), RecursiveMode::NonRecursive);
     }
-    let origin_refs = git_dir.join("refs").join("remotes").join("origin");
-    if origin_refs.is_dir() {
-        dirs.insert(origin_refs);
+    let refs = git_dir.join("refs");
+    let remotes = refs.join("remotes");
+    if remotes.is_dir() {
+        dirs.insert(remotes, RecursiveMode::Recursive);
+    } else if refs.is_dir() {
+        dirs.insert(refs, RecursiveMode::NonRecursive);
     }
-    if let Ok(entries) = std::fs::read_dir(git_dir.join("worktrees")) {
+    let worktrees = git_dir.join("worktrees");
+    if let Ok(entries) = std::fs::read_dir(&worktrees) {
+        dirs.insert(worktrees, RecursiveMode::NonRecursive);
         for entry in entries.flatten() {
             let dir = entry.path();
-            if dir.join("HEAD").is_file() {
-                dirs.insert(dir);
+            if dir.is_dir() {
+                dirs.insert(dir, RecursiveMode::NonRecursive);
             }
         }
     }
     dirs
+}
+
+/// True for `refs/remotes/` itself and anything below it. Remote-tracking refs
+/// are named after remote branches, so a file there can be called `HEAD`
+/// (`origin/HEAD`), `index` or `worktrees`; only [`event_touches_remote_ref`]
+/// may classify such a path.
+fn in_remote_refs(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.ends_with("/refs/remotes") || s.contains("/refs/remotes/")
+}
+
+/// True when the event is an entry appearing in or vanishing from
+/// `.git/worktrees/` — a linked worktree added or removed — or that directory
+/// itself being created (first worktree) or deleted (last one pruned). Files
+/// *inside* a worktree's git dir don't match; HEAD and index there are
+/// classified before this is consulted.
+fn event_touches_worktree_set(ev: &notify::Event) -> bool {
+    ev.paths.iter().any(|p| {
+        let is_worktrees = |d: &Path| d.file_name().is_some_and(|n| n == "worktrees");
+        !in_remote_refs(p) && (is_worktrees(p) || p.parent().is_some_and(is_worktrees))
+    })
 }
 
 /// True when any of the event's paths points at a file named `HEAD`. Dir
@@ -482,7 +590,7 @@ fn discover_watch_dirs(root: &Path) -> HashSet<PathBuf> {
 fn event_touches_head(ev: &notify::Event) -> bool {
     ev.paths
         .iter()
-        .any(|p| p.file_name().is_some_and(|n| n == "HEAD"))
+        .any(|p| !in_remote_refs(p) && p.file_name().is_some_and(|n| n == "HEAD"))
 }
 
 /// True when any of the event's paths points at a file named exactly
@@ -493,24 +601,35 @@ fn event_touches_head(ev: &notify::Event) -> bool {
 fn event_touches_index(ev: &notify::Event) -> bool {
     ev.paths
         .iter()
-        .any(|p| p.file_name().is_some_and(|n| n == "index"))
+        .any(|p| !in_remote_refs(p) && p.file_name().is_some_and(|n| n == "index"))
 }
 
-/// True when the event touched a remote-tracking ref: either a loose ref
+/// True when the event touched an `origin` remote-tracking ref: a loose ref
 /// under `refs/remotes/origin/` (including the nested dirs a branch name with
-/// a slash creates) or the `packed-refs` file a fetch rewrites wholesale.
+/// a slash creates), the `origin/` dir itself, `refs/remotes/` appearing or
+/// vanishing (the first fetch/push creates it, and only its creation is
+/// visible from the `refs/` fallback watch), or the `packed-refs` file a
+/// fetch rewrites wholesale. Another remote's refs (`upstream/…`, or
+/// `origin-fork/…`) do not match.
 fn event_touches_remote_ref(ev: &notify::Event) -> bool {
     ev.paths.iter().any(|p| {
+        let s = p.to_string_lossy();
         p.file_name().is_some_and(|n| n == "packed-refs")
-            || p.to_string_lossy().contains("/refs/remotes/origin")
+            || s.ends_with("/refs/remotes")
+            || s.ends_with("/refs/remotes/origin")
+            || s.contains("/refs/remotes/origin/")
     })
 }
 
-/// Forward a push/fetch pulse to the GitHub PR service so every subscribed
+/// Tell the GitHub PR service what a debounced burst saw, so every subscribed
 /// worktree of this project re-reads its pull request now rather than on its
-/// next tick. A no-op when the service never started or the project's root
-/// can't be resolved.
-fn github_remote_pulse<R: Runtime>(app: &AppHandle<R>, slug: &str) {
+/// next tick. `pushed` (a remote-tracking ref moved) is a push: re-read, then
+/// follow the pull request while CI reacts. `switched` (a HEAD touch) is a
+/// branch switch: re-read once, so the chip stops showing the old branch's
+/// pull request. Both share one root resolution. A no-op when the service
+/// never started; an unresolvable root falls open to every subscribed path
+/// (see `GithubPrService::trigger_project`).
+fn github_pr_pulse<R: Runtime>(app: &AppHandle<R>, slug: &str, pushed: bool, switched: bool) {
     use tauri::Manager;
 
     let Some(state) = app.try_state::<AppHandleState>() else {
@@ -525,7 +644,12 @@ fn github_remote_pulse<R: Runtime>(app: &AppHandle<R>, slug: &str) {
         .ok()
         .and_then(|store| store.read_project(slug).ok().flatten())
         .and_then(|project| crate::commands::worktree::main_repo_root(&project.root_path));
-    svc.trigger_project(root.as_deref());
+    if pushed {
+        svc.trigger_project(root.as_deref());
+    }
+    if switched {
+        svc.branch_changed(root.as_deref());
+    }
 }
 
 /// Resolve `<root>/.git` to its actual directory. A plain `.git` directory is
@@ -572,16 +696,26 @@ mod tests {
         .unwrap();
 
         let dirs = discover_watch_dirs(root);
-        assert_eq!(dirs.len(), 3);
-        assert!(dirs.contains(&git));
-        assert!(dirs.contains(&git.join("worktrees/feat-a")));
-        assert!(dirs.contains(&git.join("worktrees/feat-b")));
+        assert_eq!(dirs.len(), 4);
+        for dir in [
+            git.clone(),
+            git.join("worktrees"),
+            git.join("worktrees/feat-a"),
+            git.join("worktrees/feat-b"),
+        ] {
+            assert_eq!(
+                dirs.get(&dir),
+                Some(&RecursiveMode::NonRecursive),
+                "{dir:?}"
+            );
+        }
     }
 
     #[test]
-    fn discover_watch_dirs_skips_worktree_without_head() {
-        // `git worktree add` briefly creates the dir before writing HEAD; we
-        // should not return a dir that lacks a HEAD file yet.
+    fn discover_watch_dirs_watches_worktree_before_its_head_exists() {
+        // `git worktree add` briefly creates the dir before writing HEAD; a
+        // rescan landing in that gap must watch the dir so the HEAD write
+        // still pulses.
         let dir = tempdir().unwrap();
         let root = dir.path();
         let git = root.join(".git");
@@ -589,8 +723,28 @@ mod tests {
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let dirs = discover_watch_dirs(root);
-        assert_eq!(dirs.len(), 1);
-        assert!(dirs.contains(&git));
+        assert_eq!(dirs.len(), 3);
+        assert!(dirs.contains_key(&git));
+        assert!(dirs.contains_key(&git.join("worktrees")));
+        assert!(dirs.contains_key(&git.join("worktrees/half-done")));
+    }
+
+    #[test]
+    fn worktree_set_events_match_entries_not_their_contents() {
+        let ev = |path: &str| {
+            notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(PathBuf::from(path))
+        };
+        // A worktree added/removed, and the first/last one (the dir itself).
+        assert!(event_touches_worktree_set(&ev(
+            "/repo/.git/worktrees/feat-a"
+        )));
+        assert!(event_touches_worktree_set(&ev("/repo/.git/worktrees")));
+        // Churn inside a worktree's git dir is not a membership change.
+        assert!(!event_touches_worktree_set(&ev(
+            "/repo/.git/worktrees/feat-a/index.lock"
+        )));
+        assert!(!event_touches_worktree_set(&ev("/repo/.git/ORIG_HEAD")));
     }
 
     #[test]
@@ -638,17 +792,215 @@ mod tests {
         assert!(!event_touches_remote_ref(&local));
     }
 
+    /// Everything the `refs/remotes/` watch (or its `refs/` fallback) can
+    /// report: only `origin` is a push, and a remote branch named like a git
+    /// file never passes for HEAD, index, or a worktree change.
     #[test]
-    fn discover_watch_dirs_includes_origin_refs_when_present() {
+    fn remote_refs_tree_is_classified_by_remote_not_file_name() {
+        let ev = |path: &str| {
+            notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(PathBuf::from(path))
+        };
+        let only_remote = |path: &str| {
+            let e = ev(path);
+            event_touches_remote_ref(&e)
+                && !event_touches_head(&e)
+                && !event_touches_index(&e)
+                && !event_touches_worktree_set(&e)
+        };
+        let nothing = |path: &str| {
+            let e = ev(path);
+            !event_touches_remote_ref(&e)
+                && !event_touches_head(&e)
+                && !event_touches_index(&e)
+                && !event_touches_worktree_set(&e)
+        };
+        // The first fetch/push creates these, seen from the fallback watch.
+        assert!(only_remote("/repo/.git/refs/remotes"));
+        assert!(only_remote("/repo/.git/refs/remotes/origin"));
+        assert!(only_remote("/repo/.git/refs/remotes/origin/HEAD"));
+        assert!(only_remote("/repo/.git/refs/remotes/origin/index"));
+        assert!(only_remote("/repo/.git/refs/remotes/origin/worktrees"));
+        // Other remotes, and a remote whose name merely starts with "origin".
+        assert!(nothing("/repo/.git/refs/remotes/upstream/HEAD"));
+        assert!(nothing("/repo/.git/refs/remotes/upstream/index"));
+        assert!(nothing("/repo/.git/refs/remotes/upstream/worktrees"));
+        assert!(nothing("/repo/.git/refs/remotes/origin-fork/main"));
+        // The rest of `refs/`'s direct children, seen from the fallback watch.
+        assert!(nothing("/repo/.git/refs/heads"));
+        assert!(nothing("/repo/.git/refs/tags"));
+        assert!(nothing("/repo/.git/refs/stash"));
+    }
+
+    /// `refs/remotes/` is the one recursive watch: `feat/x` nests a dir deep,
+    /// and a non-recursive FSEvents watch drops events below the watched
+    /// dir's direct children. `refs/` itself is not watched then.
+    #[test]
+    fn discover_watch_dirs_watches_remote_refs_recursively() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let git = root.join(".git");
         std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let dirs = discover_watch_dirs(root);
         assert_eq!(dirs.len(), 2);
-        assert!(dirs.contains(&git.join("refs/remotes/origin")));
+        assert_eq!(
+            dirs.get(&git.join("refs/remotes")),
+            Some(&RecursiveMode::Recursive)
+        );
+        assert_eq!(dirs.get(&git), Some(&RecursiveMode::NonRecursive));
+    }
+
+    /// Never fetched: no `refs/remotes/`, so `refs/` is watched — shallowly —
+    /// to see it appear.
+    #[test]
+    fn discover_watch_dirs_falls_back_to_refs_without_remotes() {
+        let dir = repo_with_head();
+        let git = dir.path().join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+
+        let dirs = discover_watch_dirs(dir.path());
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(
+            dirs.get(&git.join("refs")),
+            Some(&RecursiveMode::NonRecursive)
+        );
+    }
+
+    /// Rescans keep each dir in its discovered mode, a dir watched in the
+    /// wrong mode is re-watched, and the `refs/` fallback gives way to
+    /// `refs/remotes/` once that exists.
+    #[test]
+    fn rescan_watches_each_dir_in_its_mode() {
+        let dir = repo_with_head();
+        let git = dir.path().join(".git");
+        let refs = git.join("refs");
+        let remotes = refs.join("remotes");
+        std::fs::create_dir_all(refs.join("heads")).unwrap();
+        let inner = empty_inner(dir.path());
+
+        rescan_inner(&inner, None);
+        assert_eq!(
+            inner.lock().unwrap().watched.get(&refs),
+            Some(&RecursiveMode::NonRecursive)
+        );
+
+        std::fs::create_dir_all(&remotes).unwrap();
+        {
+            let mut g = inner.lock().unwrap();
+            assert!(watch_dir(
+                &mut g.watcher,
+                &remotes,
+                RecursiveMode::NonRecursive
+            ));
+            g.watched
+                .insert(remotes.clone(), RecursiveMode::NonRecursive);
+        }
+
+        rescan_inner(&inner, None);
+
+        let watched = inner.lock().unwrap().watched.clone();
+        assert_eq!(watched, discover_watch_dirs(dir.path()));
+        assert_eq!(watched.get(&remotes), Some(&RecursiveMode::Recursive));
+        assert!(!watched.contains_key(&refs));
+    }
+
+    /// A live watcher over `root`, through the same path `start` uses.
+    fn live_watcher(
+        root: &Path,
+    ) -> (
+        RecommendedWatcher,
+        WatchSet,
+        mpsc::UnboundedReceiver<PulseKind>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (watcher, watched) = build_watcher(
+            "alpha".into(),
+            root,
+            tx,
+            Arc::new(Mutex::new(ErrorRateMap::default())),
+            Arc::new(Mutex::new(HealthState::default())),
+        )
+        .unwrap();
+        (watcher, watched, rx)
+    }
+
+    /// Let the stream settle, then forget anything it reported so far, so only
+    /// a write after this can satisfy the next assertion.
+    async fn settle(rx: &mut mpsc::UnboundedReceiver<PulseKind>) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// Wait (bounded) for a `Remote` pulse; `false` when none arrives.
+    async fn remote_pulse(rx: &mut mpsc::UnboundedReceiver<PulseKind>) -> bool {
+        let pulsed = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(kind) = rx.recv().await {
+                if kind == PulseKind::Remote {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        matches!(pulsed, Ok(true))
+    }
+
+    /// End to end through the real FSEvents stream: a push of a branch with a
+    /// slash writes a ref two levels below the origin dir, and that must reach
+    /// the debounce task as a `Remote` pulse.
+    #[tokio::test]
+    async fn push_of_a_slashed_branch_pulses_remote() {
+        let dir = repo_with_head();
+        let remotes = dir.path().join(".git/refs/remotes");
+        std::fs::create_dir_all(remotes.join("origin/feat")).unwrap();
+        let (_watcher, watched, mut rx) = live_watcher(dir.path());
+        assert_eq!(watched.get(&remotes), Some(&RecursiveMode::Recursive));
+
+        settle(&mut rx).await;
+        std::fs::write(remotes.join("origin/feat/x"), "0123456789abcdef\n").unwrap();
+        assert!(remote_pulse(&mut rx).await, "push of origin/feat/x");
+    }
+
+    /// A repo that has never fetched has no `refs/remotes/`. The first push —
+    /// of a slashed branch, so the whole `remotes/origin/feat/` chain appears
+    /// at once — must still pulse, and after the rescan the debounce task runs
+    /// on every `Remote` burst, later pushes must pulse too.
+    #[tokio::test]
+    async fn first_push_without_remote_refs_dir_pulses_and_so_do_later_ones() {
+        let dir = repo_with_head();
+        let refs = dir.path().join(".git/refs");
+        std::fs::create_dir_all(refs.join("heads")).unwrap();
+        std::fs::create_dir_all(refs.join("tags")).unwrap();
+        let remotes = refs.join("remotes");
+        let (watcher, watched, mut rx) = live_watcher(dir.path());
+        assert!(!watched.contains_key(&remotes));
+        let inner = Mutex::new(Inner {
+            watcher,
+            watched,
+            root: dir.path().to_path_buf(),
+        });
+
+        settle(&mut rx).await;
+        std::fs::create_dir_all(remotes.join("origin/feat")).unwrap();
+        std::fs::write(remotes.join("origin/feat/x"), "0123456789abcdef\n").unwrap();
+        assert!(
+            remote_pulse(&mut rx).await,
+            "first push, creating refs/remotes"
+        );
+
+        // What the debounce task does after a burst with a `Remote` pulse.
+        rescan_inner(&inner, None);
+        assert_eq!(
+            inner.lock().unwrap().watched.get(&remotes),
+            Some(&RecursiveMode::Recursive)
+        );
+
+        settle(&mut rx).await;
+        std::fs::write(remotes.join("origin/feat/y"), "0123456789abcdef\n").unwrap();
+        assert!(remote_pulse(&mut rx).await, "later push of origin/feat/y");
     }
 
     #[test]
@@ -703,7 +1055,7 @@ mod tests {
         let watcher = notify::recommended_watcher(|_res| {}).unwrap();
         Arc::new(Mutex::new(Inner {
             watcher,
-            watched: HashSet::new(),
+            watched: WatchSet::new(),
             root: root.to_path_buf(),
         }))
     }

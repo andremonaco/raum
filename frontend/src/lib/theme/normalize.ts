@@ -2,7 +2,7 @@
  * Normalize a raw VSCode color theme JSON into a {@link RaumTheme}.
  *
  * The normalizer's job is to produce a *complete* {@link ChromePalette} +
- * {@link XtermPalette} from a (potentially sparse) VSCode theme. Real-world
+ * {@link TerminalPalette} from a (potentially sparse) VSCode theme. Real-world
  * themes omit big chunks of the workbench color set — e.g. Catppuccin Mocha
  * omits `terminal.background`, Solarized omits `sideBar.*`, GitHub Light
  * omits half the panel tokens — so every read goes through a fallback chain
@@ -16,13 +16,16 @@
 
 import { parse as parseJsonc } from "jsonc-parser";
 
-import type { ChromePalette, RawThemeJson, RaumTheme, ThemeKind, XtermPalette } from "./types";
+import type { ChromePalette, RawThemeJson, RaumTheme, ThemeKind, TerminalPalette } from "./types";
 
 // ---------------------------------------------------------------------------
 // Per-`type` fallback baselines
 // ---------------------------------------------------------------------------
 
-const DARK_BASELINE: ChromePalette = {
+/** A palette without the edges, which come from the text color (`edge`). */
+type Baseline = Omit<ChromePalette, "border" | "borderSubtle" | "borderStrong">;
+
+const DARK_BASELINE: Baseline = {
   background: "#0b0b0d",
   foreground: "#e6e6e6",
   card: "#16161a",
@@ -38,7 +41,6 @@ const DARK_BASELINE: ChromePalette = {
   accent: "#27272a",
   accentForeground: "#e6e6e6",
   destructive: "#ef4444",
-  border: "#ffffff1a",
   input: "#ffffff26",
   ring: "#71717a",
   terminalBackground: "#0b0b0d",
@@ -49,8 +51,6 @@ const DARK_BASELINE: ChromePalette = {
   panelForeground: "#e6e6e6",
   foregroundSubtle: "color-mix(in oklab, #e6e6e6 65%, transparent)",
   foregroundDim: "color-mix(in oklab, #e6e6e6 45%, transparent)",
-  borderSubtle: "color-mix(in oklab, #e6e6e6 8%, transparent)",
-  borderStrong: "color-mix(in oklab, #e6e6e6 22%, transparent)",
   success: "#22c55e",
   warning: "#eab308",
   info: "#38bdf8",
@@ -66,7 +66,7 @@ const DARK_BASELINE: ChromePalette = {
     "0 24px 64px -12px rgb(0 0 0 / 0.65), 0 0 0 1px color-mix(in oklab, #e6e6e6 8%, transparent)",
 };
 
-const LIGHT_BASELINE: ChromePalette = {
+const LIGHT_BASELINE: Baseline = {
   background: "#ffffff",
   foreground: "#1f2328",
   card: "#f6f8fa",
@@ -82,7 +82,6 @@ const LIGHT_BASELINE: ChromePalette = {
   accent: "#eaeef2",
   accentForeground: "#1f2328",
   destructive: "#cf222e",
-  border: "#0000001a",
   input: "#00000026",
   ring: "#0969da",
   terminalBackground: "#ffffff",
@@ -93,8 +92,6 @@ const LIGHT_BASELINE: ChromePalette = {
   panelForeground: "#1f2328",
   foregroundSubtle: "color-mix(in oklab, #1f2328 65%, transparent)",
   foregroundDim: "color-mix(in oklab, #1f2328 45%, transparent)",
-  borderSubtle: "color-mix(in oklab, #1f2328 8%, transparent)",
-  borderStrong: "color-mix(in oklab, #1f2328 22%, transparent)",
   success: "#16a34a",
   warning: "#b45309",
   info: "#0284c7",
@@ -113,7 +110,7 @@ const LIGHT_BASELINE: ChromePalette = {
 /** Standard ANSI-16 dark palette, modeled on VSCode's Dark+ defaults. */
 const DARK_ANSI: Required<
   Pick<
-    XtermPalette,
+    TerminalPalette,
     | "black"
     | "red"
     | "green"
@@ -181,6 +178,19 @@ function pick(colors: Record<string, string>, keys: readonly string[], fallback:
     if (typeof v === "string" && v.length > 0) return v;
   }
   return fallback;
+}
+
+/**
+ * An edge in the theme's own text color at `percent` strength. raum lays its
+ * surfaces straight on one canvas, where a VSCode border (made to sit
+ * between VSCode's own panels) is often invisible (Tokyo Night, GitHub Dark,
+ * raum Mist), transparent (Rosé Pine) or an accent (Dracula's purple, every
+ * `focusBorder`); a text-color mix reads the same on every theme. The
+ * weights are the default dark theme's: its `panel.border` is its text at
+ * 12 %.
+ */
+function edge(foreground: string, percent: number): string {
+  return `color-mix(in oklab, ${foreground} ${percent}%, transparent)`;
 }
 
 /** Coerce VSCode `hc-dark`/`hc-light` to the closest dark/light variant. */
@@ -282,11 +292,7 @@ export function normalizeTheme(
       ["errorForeground", "editorError.foreground", "notificationsErrorIcon.foreground"],
       baseline.destructive,
     ),
-    border: pick(
-      colors,
-      ["panel.border", "sideBar.border", "tab.border", "contrastBorder"],
-      baseline.border,
-    ),
+    border: edge(editorFg, 12),
     input: pick(colors, ["input.background", "editorWidget.background"], baseline.input),
     ring: pick(
       colors,
@@ -326,17 +332,9 @@ export function normalizeTheme(
       baseline.foregroundDim,
     ),
 
-    // Border weights
-    borderSubtle: pick(
-      colors,
-      ["widget.border", "editorWidget.border", "input.border"],
-      baseline.borderSubtle,
-    ),
-    borderStrong: pick(
-      colors,
-      ["focusBorder", "contrastActiveBorder", "tab.activeBorder"],
-      baseline.borderStrong,
-    ),
+    // Border weights (`edge`)
+    borderSubtle: edge(editorFg, 8),
+    borderStrong: edge(editorFg, 22),
 
     // Feedback / state
     success: pick(
@@ -382,7 +380,7 @@ export function normalizeTheme(
     shadowLg: baseline.shadowLg,
   };
 
-  const xterm: XtermPalette = {
+  const terminal: TerminalPalette = {
     background: chrome.terminalBackground,
     foreground: chrome.terminalForeground,
     cursor: pick(
@@ -397,7 +395,6 @@ export function normalizeTheme(
       chrome.muted,
     ),
     selectionForeground: colors["terminal.selectionForeground"],
-    selectionInactiveBackground: colors["terminal.inactiveSelectionBackground"],
     black: pick(colors, ["terminal.ansiBlack"], ansi.black),
     red: pick(colors, ["terminal.ansiRed"], ansi.red),
     green: pick(colors, ["terminal.ansiGreen"], ansi.green),
@@ -422,7 +419,7 @@ export function normalizeTheme(
     type,
     sourceVersion: meta.sourceVersion,
     chrome,
-    xterm,
+    terminal,
     rawColors: colors,
     tokenColors: raw.tokenColors ?? [],
   };

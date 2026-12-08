@@ -1,33 +1,44 @@
 import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 
 import { type Rect } from "../../lib/layoutTree";
-import { dropTargetPaneId } from "../../lib/fileDrop";
-import { ROOT_TARGET, dragState } from "../../lib/paneDnD";
+import { enteringPaneIds } from "../../lib/paneMotion";
 import {
   sameSurfaceDescriptor,
   type TerminalSurfaceDescriptor,
 } from "../../lib/terminalSurfaceProjection";
-import { getPresentationPolicy } from "../../lib/rendererScheduler";
-import { activateView, crossProjectViewMode } from "../../lib/viewActivation";
+import { claimPaneFocus, isNativeBodySession, setSessionParked } from "../../lib/nativeGrid";
 import {
   LAYOUT_UNIT,
   focusedPaneId,
   maxAnimTargetId,
   removeCellTab,
   runtimeLayoutStore,
-  setActiveTabId,
-  setFocusedPaneId,
   setTabSessionId,
   toggleMaximize,
 } from "../../stores/runtimeLayoutStore";
-import { activeProjectSlug } from "../../stores/projectStore";
-import { agentStore, isAcknowledgedReactive, markAcknowledged } from "../../stores/agentStore";
 import { TerminalPane } from "../terminal-pane";
 import { AutoLabelBinder } from "./auto-label-binder";
 import { consumeReviewSpawn } from "./review-spawn";
+import { consumeRunSpawn, consumeRunSpawnFailure } from "../../lib/suggestedCommands";
 import { rectStyle, requestTerminalKill } from "./utils";
 
-// ---- TerminalSurfaceLayer: one persistent terminal per tab/session --------
+/**
+ * How long a pane may stay hidden before it is parked: its tab goes out to the
+ * native grid with `nativeBody: false`, so the grid destroys the native
+ * terminal, scrollback and all, and the backend drops the session's output
+ * instead of routing it. The bridge keeps running (activity, snapshots and
+ * `output-activity` still see every chunk), and tmux remains the source of
+ * truth: shown again, the session is routed again and the backend seeds the
+ * recreated terminal from tmux (`native_term.rs`). The pane's `TerminalPane`
+ * stays mounted throughout, so nothing reattaches. Agent and shell panes
+ * alike.
+ *
+ * Long enough that flipping between a couple of views keeps the terminal (no
+ * re-seed), short enough that a backgrounded project stops costing anything.
+ */
+export const PARK_HIDDEN_AFTER_MS = 30_000;
+
+// ---- TerminalSurfaceLayer: one pane per tab/session, parked when hidden ------
 
 export const TerminalSurfaceLayer: Component<{ surfaces: TerminalSurfaceDescriptor[] }> = (
   props,
@@ -92,68 +103,69 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
   const isActive = createMemo(
     () => visible() && isActiveTab() && focusedPaneId() === props.surface.cellId,
   );
-  // True when this surface owns the pane currently being dragged. The
-  // `.surface-dragging-source` CSS rule then translates it with the same
-  // `--drag-dx`/`--drag-dy` the chrome uses, so the live terminal rides
-  // alongside its chrome card while the rest of the grid reflows underneath.
-  const isDragSource = createMemo(
-    () => !!props.surface.cellId && props.surface.cellId === dragState()?.sourceId,
-  );
-  // Mirror the chrome's `is-snapped` toggle so the surface reads the same
-  // `--snap-*` transform as its chrome card while the magnetic snap is
-  // engaged. Without this, the terminal pixels would keep tracking the
-  // cursor while the chrome docked onto the target — visible mismatch.
-  const isSnappedSource = createMemo(() => {
-    if (!isDragSource()) return false;
-    const s = dragState();
-    return s?.snapped === true && s.targetId !== null && s.targetId !== ROOT_TARGET;
-  });
-  // Mirror the chrome's edge-snap dock so the live terminal pixels click into
-  // the landing slot alongside their card.
-  const isEdgeSnappedSource = createMemo(() => {
-    if (!isDragSource()) return false;
-    const s = dragState();
-    return (
-      !!s && s.armed && !s.snapped && s.zone !== null && s.zone !== "center" && s.targetId !== null
-    );
-  });
-  const fileDropActive = createMemo(
-    () => props.surface.kind !== "shell" && dropTargetPaneId() === props.surface.key,
-  );
-  // Mirrors `LeafFrame`'s `pane-unread-completed` so the green ring is
-  // robust to states where the chrome layer is translated/hidden (drag,
-  // maximize animation). The CSS rule targets `.leaf-frame.pane-unread-completed`
-  // which both chrome and surface frames share via their `.leaf-frame` class.
-  const isUnreadCompleted = createMemo(() => {
-    const sid = props.surface.sessionId;
-    if (!sid) return false;
-    const state = agentStore.sessions[sid]?.state;
-    if (state !== "completed" && state !== "errored") return false;
-    return !isAcknowledgedReactive(sid);
-  });
-  // Mirrors LeafFrame's `.pane-max-anim-target` so the surface stays painted
-  // while every other surface is hidden during a maximize/restore — without
-  // the mirror the chrome would animate alone and the live xterm pixels
-  // would either snap or be covered by sibling chrome above the layer.
+  // The pane being maximized or restored (`.pane-max-anim-target`) stays
+  // painted while the other surfaces recede, so its overlays move with the
+  // native pane.
   const isMaxAnimTarget = createMemo(
     () => !!props.surface.cellId && maxAnimTargetId() === props.surface.cellId,
   );
-  // Under `warm-residency` a hidden host is taken out of layout entirely:
-  // `visibility: hidden` still lays out and still lets xterm paint into its
-  // canvases, which is exactly the hidden work task 4.3 removes. Two
-  // transitions must keep their current presentation until the gesture ends,
-  // because both animate a surface the projection has already stopped calling
-  // visible: the drag source (it rides `--drag-dx/dy` and must stay painted
-  // under the cursor) and the maximize animation target. Siblings of a
-  // maximized pane are unaffected — the projector keeps them `visible` and CSS
-  // covers them by z-index, so they never reach this branch.
-  const hiddenByDisplay = createMemo(
-    () =>
-      !visible() &&
-      getPresentationPolicy() === "warm-residency" &&
-      !isDragSource() &&
-      !isMaxAnimTarget(),
+  // Layout motion gate. A surface glides to a new rect (in lockstep with its
+  // native frame — `.surface-motion` in styles.css) only once it has been on
+  // screen for a painted frame. One that is just now being shown (tab switch,
+  // project switch, spotlight) still carries the rect it was parked at, and
+  // must land on its new one directly rather than fly across the grid.
+  const [motionReady, setMotionReady] = createSignal(false);
+  createEffect(() => {
+    if (!visible()) {
+      setMotionReady(false);
+      return;
+    }
+    // Two frames: the first commits the shown rect, the second guarantees it
+    // was painted there before a transition can start from it.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setMotionReady(true));
+    });
+    onCleanup(() => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    });
+  });
+  const isEntering = createMemo(
+    () => !!props.surface.cellId && enteringPaneIds().has(props.surface.cellId),
   );
+  // A hidden host is taken out of layout entirely: under `visibility: hidden`
+  // it would still lay out. The maximize animation target keeps its
+  // presentation until the animation ends, because it animates a surface the
+  // projection has already stopped calling visible. Siblings of a maximized
+  // pane are unaffected — the projector keeps them `visible` and CSS covers
+  // them by z-index, so they never reach this branch.
+  const hiddenByDisplay = createMemo(() => !visible() && !isMaxAnimTarget());
+  // Parking — see `PARK_HIDDEN_AFTER_MS`. The deadline runs while the pane
+  // is hidden with a session; showing it ends the parking.
+  const [parked, setParked] = createSignal(false);
+  const mustStayDrawn = createMemo(() => visible() || isMaxAnimTarget());
+  createEffect(() => {
+    if (mustStayDrawn()) {
+      setParked(false);
+      return;
+    }
+    if (!props.surface.sessionId) return;
+    const timer = setTimeout(() => setParked(true), PARK_HIDDEN_AFTER_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
+  // Parking releases the native terminal (`nativeBody: false`).
+  createEffect(() => {
+    const sessionId = props.surface.sessionId;
+    if (!parked() || !sessionId) return;
+    setSessionParked(sessionId, true);
+    onCleanup(() => setSessionParked(sessionId, false));
+  });
+
+  // The native grid (`lib/nativeGrid.ts`) draws this session's terminal: the
+  // pane paints no sheet of its own under it (styles.css).
+  const nativeBody = createMemo(() => isNativeBodySession(props.surface.sessionId));
+
   const style = createMemo<Record<string, string>>(() => {
     // The last known rect is kept either way: show must not have to wait for a
     // geometry round-trip to know where the pane goes.
@@ -161,9 +173,7 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     const style: Record<string, string> = {
       ...rectStyle(r),
       visibility: visible() ? "visible" : "hidden",
-      // Ghost surface must pass pointer events through so destination panes
-      // remain hit-testable during the drag.
-      "pointer-events": visible() && !isDragSource() ? "auto" : "none",
+      "pointer-events": visible() ? "auto" : "none",
     };
     // Dropped from the object (not set to `block`) when it no longer applies:
     // Solid removes keys that leave the style object, and the frame's own CSS
@@ -173,37 +183,23 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
   });
 
   function claimFocus(): void {
-    const { cellId, tabId, sessionId } = props.surface;
+    const { cellId, tabId, sessionId, projectSlug } = props.surface;
     if (!cellId) return;
-    const slug = props.surface.projectSlug ?? activeProjectSlug();
-    if (slug && crossProjectViewMode() === null) {
-      // Same batch/generation path as every other entry point. Scope is
-      // omitted: clicking a pane never changes the sidebar selection.
-      activateView({ projectSlug: slug, cellId, tabId, source: "mouse" });
-    } else {
-      // Project-less shell pane, or a pane projected by the cross-project
-      // spotlight: neither may switch the active project or re-resolve the
-      // cell against a scope it is not in — just take focus.
-      if (tabId) setActiveTabId(cellId, tabId);
-      setFocusedPaneId(cellId);
-    }
-    // Acknowledge unread completion on this surface's session so the
-    // green pane chrome clears even when the click lands inside an
-    // already-focused pane — the focus signal stays equal in that
-    // case, so the paneFocusAcknowledger effect won't re-run.
-    if (sessionId) {
-      const state = agentStore.sessions[sessionId]?.state;
-      if (state === "completed" || state === "errored") {
-        markAcknowledged(sessionId);
-      }
-    }
+    // Shared with the native grid's `focus` event so both take the same path:
+    // the activation helper (same batch/generation as every other entry
+    // point), or plain focus for a project-less shell or a pane projected by
+    // the cross-project spotlight, then acknowledge an unread completion.
+    claimPaneFocus({ cellId, tabId, sessionId, projectSlug });
   }
 
+  // A double-click on the pane's body toggles maximize, as one on a native
+  // body does. Only the bare body counts: the pane's web overlays (find box,
+  // exit overlay, menu, jump button) sit beside it.
   function onSurfaceDoubleClick(e: MouseEvent): void {
     const { cellId } = props.surface;
     if (!cellId) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("input")) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target?.closest("[data-terminal-host]")) return;
     e.stopPropagation();
     e.preventDefault();
     toggleMaximize(cellId);
@@ -219,19 +215,15 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     <div
       class="leaf-frame terminal-surface-frame flex min-h-0 min-w-0 flex-col"
       classList={{
+        "surface-focused": focusedPaneId() === props.surface.cellId,
         "pane-maximized": props.surface.maximized,
         "pane-max-anim-target": isMaxAnimTarget(),
-        "surface-dragging-source": isDragSource(),
-        "is-snapped": isSnappedSource(),
-        "is-edge-snapped": isEdgeSnappedSource(),
-        "pane-unread-completed": isUnreadCompleted(),
-        "file-drop-target": fileDropActive(),
+        "pane-entering": isEntering(),
+        "surface-motion": motionReady(),
       }}
-      data-surface-key={props.surface.key}
       data-pane-id={props.surface.key}
       data-cell-id={props.surface.cellId}
       data-session-id={props.surface.sessionId ?? ""}
-      data-dragging={isDragSource() ? "true" : "false"}
       style={style()}
       onFocusIn={claimFocus}
       onClick={claimFocus}
@@ -247,7 +239,7 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
           sessionId={props.surface.sessionId}
         />
       </Show>
-      <div class="terminal-surface-body">
+      <div class="terminal-surface-body" data-native-term={nativeBody() ? "1" : undefined}>
         <TerminalPane
           surfaceKey={props.surface.key}
           kind={props.surface.kind}
@@ -256,11 +248,14 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
           worktreeId={props.surface.worktreeId}
           cellId={props.surface.cellId}
           tabId={props.surface.tabId}
-          borderColor="transparent"
           visible={visible()}
           active={isActive()}
           initialPrompt={props.surface.initialPrompt}
+          promptAuthor={props.surface.promptAuthor}
           modelOverride={props.surface.modelOverride}
+          onSpawnError={(error) =>
+            consumeRunSpawnFailure(props.surface.cellId, props.surface.tabId, error)
+          }
           recoverableAfterReboot={props.surface.recoverableAfterReboot}
           onSpawned={(sessionId) => {
             if (props.surface.cellId && props.surface.tabId) {
@@ -269,6 +264,9 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
               // pane, link the new session to the reviewed one and clear the
               // pending fields so re-spawn paths don't re-link.
               consumeReviewSpawn(props.surface.cellId, props.surface.tabId, sessionId);
+              // Run suggested commands: a shell opened to run an agent's
+              // command types it once its shell is up.
+              consumeRunSpawn(props.surface.cellId, props.surface.tabId, sessionId);
             }
           }}
           onRequestClose={() => {

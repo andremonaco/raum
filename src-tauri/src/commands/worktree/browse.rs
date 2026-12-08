@@ -2,11 +2,9 @@
 //! per call (the tree lazy-expands), plain `read_dir` — the browser shows
 //! what's on disk, including gitignored files like `.env` that users
 //! regularly want to open. `.git` (dir *or* file — linked worktrees carry a
-//! `.git` pointer file) and OS noise are always hidden.
-//!
-//! `project_list_dir` is deliberately not reused: it's keyed by project slug
-//! and rooted at the project root, while worktrees regularly live *outside*
-//! the root (sibling-group path strategy).
+//! `.git` pointer file) and OS noise are always hidden. Keyed by worktree
+//! path, not project slug: worktrees regularly live *outside* the project
+//! root (sibling-group path strategy).
 //!
 //! Future refinement: dim gitignored entries via a lazy
 //! `git check-ignore --stdin -z` pass.

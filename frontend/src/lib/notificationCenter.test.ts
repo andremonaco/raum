@@ -43,6 +43,7 @@ import {
   __handleGithubPrTransitionForTests,
   __handleNotificationEventForTests,
   __handlePermissionExpiredForTests,
+  __handlePermissionResolvedForTests,
   __handleSessionRemovedForTests,
   __resetNotificationCenterForTests,
   __setWindowFocusedForTests,
@@ -51,10 +52,12 @@ import {
   ensureNotificationPermission,
   pendingPermissionCount,
   pendingPermissionForSession,
+  pendingRequestForSession,
   startNotificationCenter,
   syncDockBadge,
 } from "./notificationCenter";
 import { githubAttention } from "./githubAttention";
+import { closeDoppelInbox, doppelInbox } from "./doppel";
 import type { DeploymentEnv, PrTransitionKind, PullRequest } from "./githubTypes";
 import { __resetProjectStoreForTests, upsertProject } from "../stores/projectStore";
 import { __resetTerminalStoreForTests, upsertTerminal } from "../stores/terminalStore";
@@ -183,11 +186,84 @@ describe("notification center", () => {
     const calls = sendCalls();
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
-      title: "◆ raum · Codex",
-      body: "cargo test",
+      title: "◆ raum",
+      body: "Codex wants to run a command\ncargo test",
       sessionId: "codex-1",
       requestId: "req-codex-1",
     });
+  });
+
+  it("words a plan to approve and leaves Allow / Deny off its banner", async () => {
+    seedProject("raum", "raum", "◆");
+    seedSession("claude-plan", "claude-code", "raum");
+    await __handleNotificationEventForTests({
+      harness: "claude-code",
+      event: "PermissionRequest",
+      session_id: "claude-plan",
+      request_id: "req-plan",
+      permission_key: "req-plan",
+      payload: {
+        tool_name: "ExitPlanMode",
+        tool_input: { plan: "# Plan: smarter notifications\n\n## Context" },
+      },
+    });
+    const calls = sendCalls();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      title: "◆ raum",
+      body: "Claude wants to exit plan mode\nPlan: smarter notifications",
+      sessionId: "claude-plan",
+      requestId: null,
+    });
+    // Still counted as waiting on the user, just not answerable from raum.
+    expect(pendingPermissionCount()).toBe(1);
+  });
+
+  it("words a question and leaves Allow / Deny off its banner", async () => {
+    seedSession("claude-ask", "claude-code", "raum");
+    await __handleNotificationEventForTests({
+      harness: "claude-code",
+      event: "PermissionRequest",
+      session_id: "claude-ask",
+      request_id: "req-ask",
+      permission_key: "req-ask",
+      payload: {
+        tool_name: "AskUserQuestion",
+        tool_input: { questions: [{ question: "Which layout?", header: "Layout", options: [] }] },
+      },
+    });
+    expect(sendCalls()[0]).toMatchObject({
+      body: "Claude has a question\nWhich layout?",
+      requestId: null,
+    });
+  });
+
+  it("shows what a session waits on even without a reply token", async () => {
+    await __handleNotificationEventForTests({
+      harness: "opencode",
+      event: "Notification",
+      source: "opencode-sse",
+      session_id: "s-question",
+      permission_key: "question:s-question",
+      payload: { questions: [{ question: "Deploy to staging?", header: "Deploy" }] },
+    });
+    expect(pendingPermissionForSession("s-question")).toBeUndefined();
+    expect(pendingRequestForSession("s-question")).toMatchObject({
+      permissionKey: "question:s-question",
+      requestId: null,
+    });
+    expect(sendCalls()[0]).toMatchObject({ body: "OpenCode has a question\nDeploy to staging?" });
+
+    // A replyable request outranks it: that is what Allow / Deny answer.
+    await __handleNotificationEventForTests({
+      harness: "opencode",
+      event: "PermissionRequest",
+      session_id: "s-question",
+      request_id: "per_1",
+      permission_key: "per_1",
+      payload: { permission: "bash", metadata: { command: "ls" } },
+    });
+    expect(pendingRequestForSession("s-question")?.permissionKey).toBe("per_1");
   });
 
   it("exposes the replyable pending request for the rail", async () => {
@@ -484,6 +560,54 @@ describe("notification center", () => {
     expect(clearCalls()).toEqual([{ sessionId: "s-exp", kinds: ["needs_input"] }]);
   });
 
+  it("shows only the live request after an earlier one was answered elsewhere", async () => {
+    // Request A is answered outside the webview (harness TUI, OS banner
+    // action); the backend reports it. The next request must be the one the
+    // session offers — not A's stale Allow/Deny ahead of it.
+    for (const rid of ["req-old", "req-new"]) {
+      await __handleNotificationEventForTests({
+        harness: "claude-code",
+        event: "PermissionRequest",
+        session_id: "s-seq",
+        request_id: rid,
+        permission_key: rid,
+        payload: null,
+      });
+      if (rid === "req-old") {
+        expect(pendingPermissionForSession("s-seq")?.requestId).toBe("req-old");
+        __handlePermissionResolvedForTests({ session_id: "s-seq", permission_key: "req-old" });
+        expect(pendingPermissionForSession("s-seq")).toBeUndefined();
+      }
+    }
+    expect(pendingPermissionCount()).toBe(1);
+    expect(pendingPermissionForSession("s-seq")?.requestId).toBe("req-new");
+  });
+
+  it("a screen-read prompt stands in only until the harness reports the request", async () => {
+    const screen = {
+      harness: "claude-code" as const,
+      event: "PermissionRequest",
+      session_id: "s-scr",
+      request_id: null,
+      permission_key: "screen:s-scr",
+      payload: { tool_name: "Prompt", tool_input: { description: "Do you want to proceed?" } },
+    };
+    const hook = { ...screen, request_id: "req-h", permission_key: "req-h", payload: null };
+
+    await __handleNotificationEventForTests(screen);
+    expect(pendingPermissionCount()).toBe(1);
+    // Nothing to reply to: the rail offers focus only.
+    expect(pendingPermissionForSession("s-scr")).toBeUndefined();
+
+    await __handleNotificationEventForTests(hook);
+    expect(pendingPermissionCount()).toBe(1);
+    expect(pendingPermissionForSession("s-scr")?.requestId).toBe("req-h");
+
+    // And the other way round: the screen adds nothing to a known request.
+    await __handleNotificationEventForTests(screen);
+    expect(pendingPermissionCount()).toBe(1);
+  });
+
   it("clears pending permissions when the session is removed", async () => {
     await __handleNotificationEventForTests({
       harness: "codex",
@@ -670,6 +794,13 @@ describe("notification center", () => {
 
     handler!({ payload: { sessionId: "click-target" } });
     expect(seen).toEqual(["click-target"]);
+
+    // A doppel banner names a project: it opens the chat on that project
+    // and focuses no session.
+    handler!({ payload: { sessionId: "doppel:alpha" } });
+    expect(seen).toEqual(["click-target"]);
+    expect(doppelInbox().open).toBe(true);
+    closeDoppelInbox();
 
     window.removeEventListener("terminal-focus-requested", dom);
     dispose();

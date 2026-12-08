@@ -1,44 +1,35 @@
 /**
  * Bottom dock.
  *
- * Always-mounted strip at the bottom of the terminal grid. Houses:
+ * A strip at the bottom of the terminal grid that only exists while it has
+ * something to show — with no chips it renders nothing and the grid takes the
+ * full height. Houses a horizontally-scrolling row of chips:
  *
- *   • Sort pills (Working / Recent / Attention) — reorders the chip list.
- *     The selection persists to localStorage so it survives a reload.
- *   • Layout actions (Equalize / Tile / Compact) — grid-wide fix-ups that
- *     dispatch to runtimeLayoutStore mutations. Equalize preserves the
- *     topology and just snaps dividers to even ratios; Tile rebuilds the
- *     tree as a near-square grid; Compact flattens redundant splits.
- *     Disabled when the tree has fewer than two panes.
- *   • A horizontally-scrolling row of chips for every minimized pane. Each
- *     chip shows the harness icon, a live state badge, the output snippet
- *     captured at minimize-time, and a relative timestamp. Click restores
- *     the pane into the grid.
- *
- * Sort pills + layout actions sit in a pinned left cluster so they stay
- * visible regardless of how many minimized chips are in the scrolling row.
+ *   • one per minimized pane — harness icon, a live state badge, the output
+ *     snippet captured at minimize-time, and a relative timestamp. Click
+ *     restores the pane into the grid.
+ *   • one per orphaned session of the active project, or of no project (a
+ *     tmux session with no pane, its program running or exited), so it stays
+ *     reachable until restored or killed.
  */
 
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
-import { leafIds as treeLeafIds } from "../lib/layoutTree";
 import { kindDisplayLabel, type AgentKind } from "../lib/agentKind";
 import { listTerminals } from "../lib/terminalRegistry";
 import { activateView } from "../lib/viewActivation";
 import {
   adoptOrphanSession,
-  compactTree,
-  equalizeAllRatios,
   minimizedPaneIds,
   runtimeLayoutStore,
   setFocusedPaneId,
-  tileAll,
+  placedSessionIds,
 } from "../stores/runtimeLayoutStore";
 import type { PaneContent, RuntimeCell } from "../stores/runtimeLayoutStore";
 import { agentStore } from "../stores/agentStore";
 import type { AgentState, Reliability } from "../stores/agentStore";
-import { activeProjectSlug } from "../stores/projectStore";
+import { activeProjectSlug, projectBySlug, projectStore } from "../stores/projectStore";
 import {
   clearTerminalClosing,
   closingTerminalIds,
@@ -46,60 +37,9 @@ import {
   terminalStore,
   type TerminalRecord,
 } from "../stores/terminalStore";
-import {
-  AlertCircleIcon,
-  CheckIcon,
-  ClockIcon,
-  CompactIcon,
-  GridEqualIcon,
-  GridTileIcon,
-  HARNESS_ICONS,
-  LoaderIcon,
-} from "./icons";
-import { Button } from "./ui/button";
+import { AlertCircleIcon, CheckIcon, HARNESS_ICONS, LoaderIcon } from "./icons";
+import { DoppelSessionMark, doppelAttribution, doppelItemForSessions } from "./doppel-session-mark";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
-
-// ── Filter mode persisted across reloads ─────────────────────────────────────
-//
-// Each icon in the Filter group narrows the minimized chip list to chips
-// whose agent is in a matching state. `null` means "show everything, sorted
-// by working priority" — the default on first launch.
-
-export type DockFilterMode = "awaiting" | "recent" | "working";
-
-const DOCK_FILTER_KEY = "raum:dock-filter";
-
-function loadInitialFilter(): DockFilterMode | null {
-  try {
-    const v = localStorage.getItem(DOCK_FILTER_KEY);
-    if (v === "awaiting" || v === "recent" || v === "working") return v;
-  } catch {
-    /* non-browser / blocked storage */
-  }
-  return null;
-}
-
-const [dockFilterMode, setDockFilterMode] = createSignal<DockFilterMode | null>(
-  loadInitialFilter(),
-);
-
-export { dockFilterMode };
-
-/**
- * Toggle a filter icon. Clicking the active filter clears it (mode → null),
- * so the same icon acts as both "on" and "off". Persisted to localStorage so
- * the choice survives a reload.
- */
-export function toggleFilterMode(mode: DockFilterMode): void {
-  const next = dockFilterMode() === mode ? null : mode;
-  setDockFilterMode(next);
-  try {
-    if (next === null) localStorage.removeItem(DOCK_FILTER_KEY);
-    else localStorage.setItem(DOCK_FILTER_KEY, next);
-  } catch {
-    /* ignore — the signal still drives the UI for this session */
-  }
-}
 
 // ── Relative timestamp helpers ────────────────────────────────────────────────
 
@@ -119,14 +59,6 @@ function workingPriority(state: AgentState | null): number {
   if (state === "waiting") return 1;
   if (state === "errored") return 2;
   return 3; // idle / completed / null
-}
-
-/** Attention-first — things that need the human surface left. */
-function attentionPriority(state: AgentState | null): number {
-  if (state === "waiting") return 0;
-  if (state === "errored") return 1;
-  if (state === "working") return 2;
-  return 3;
 }
 
 // ── Cell-level state (resolved across all tabs of the cell) ──────────────────
@@ -184,12 +116,22 @@ export interface DockProps {
 /**
  * Pure derivation of orphan terminal sessions for a given project. An "orphan"
  * is a backend-known tmux session that:
- *   • belongs to the active project
- *   • is **alive** (not flagged `dead` by the rehydrate path)
+ *   • belongs to the active project, or to no project at all — the boot
+ *     reconciler adopts a `raum-*` session that lost its `sessions.toml` row
+ *     without one, and such a session shows in every project's dock (as its
+ *     pane, once restored, shows in every project's grid), so it is always
+ *     reachable and closable. A session of a project raum does not know (a
+ *     removed project, a hand-edited config; `knownProjectSlugs`, once the
+ *     project list has loaded) counts as one of no project
  *   • is **not** owned by any persisted layout tab or live layout terminal
+ *   • is not being closed
  *
- * Dead sessions are excluded: dead-pane recovery still happens via the
- * in-pane Recover overlay if the pane is mounted.
+ * A `dead` session (its program exited, the tmux session still there) is an
+ * orphan like any other: every live tmux session must stay visible and
+ * closable. Its chip says it exited, or that it can be resumed when it is a
+ * reboot ghost whose harness resumes its conversation
+ * (`recoverable_after_reboot`); placing it shows the pane's exit overlay
+ * (Recover / Relaunch / Close) or resumes it.
  *
  * Pulled out of the component so unit tests exercise it without rendering.
  */
@@ -199,8 +141,8 @@ export function selectOrphanRecords(
   byId: Readonly<Record<string, TerminalRecord>>,
   mountedLayoutSessionIds: ReadonlySet<string> = new Set(),
   closingSessionIds: ReadonlySet<string> = new Set(),
+  knownProjectSlugs?: ReadonlySet<string>,
 ): TerminalRecord[] {
-  if (!slug) return [];
   const inLayout = new Set<string>(mountedLayoutSessionIds);
   for (const c of cells) {
     for (const t of c.tabs) {
@@ -209,8 +151,11 @@ export function selectOrphanRecords(
   }
   const out: TerminalRecord[] = [];
   for (const r of Object.values(byId)) {
-    if (r.dead) continue;
-    if (r.project_slug !== slug) continue;
+    const ownProject =
+      r.project_slug && (!knownProjectSlugs || knownProjectSlugs.has(r.project_slug))
+        ? r.project_slug
+        : null;
+    if (ownProject && ownProject !== slug) continue;
     if (inLayout.has(r.session_id)) continue;
     if (closingSessionIds.has(r.session_id)) continue;
     out.push(r);
@@ -238,42 +183,16 @@ export const Dock: Component<DockProps> = (props) => {
     // The caller hands us only the off-tree minimized panes; defensively
     // re-filter here so a stale prop snapshot never resurrects a chip after
     // its pane was restored or removed.
-    let list = props.minimizedPanes.filter((p) => ids.has(p.id)).slice();
-    const mode = dockFilterMode();
-
-    // Filter first, then apply the mode-specific ordering. When no filter is
-    // active the list keeps its original working-priority order so the most
-    // interesting chips sit left — matching the pre-filter behaviour.
-    if (mode === "awaiting") {
-      list = list.filter((c) => resolvedCellState(c) === "waiting");
-      list.sort(
-        (a, b) => attentionPriority(resolvedCellState(a)) - attentionPriority(resolvedCellState(b)),
-      );
-      return list;
-    }
-    if (mode === "working") {
-      list = list.filter((c) => resolvedCellState(c) === "working");
-      list.sort(
-        (a, b) => workingPriority(resolvedCellState(a)) - workingPriority(resolvedCellState(b)),
-      );
-      return list;
-    }
-    if (mode === "recent") {
-      // "Recent" is a sort + cap, not a state filter — show the most recent
-      // 9 chips regardless of state so the user can jump back to whatever
-      // they touched last.
-      list.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0));
-      return list.slice(0, 9);
-    }
-
+    const list = props.minimizedPanes.filter((p) => ids.has(p.id)).slice();
+    // "What's actively moving" floats left.
     return list.sort(
       (a, b) => workingPriority(resolvedCellState(a)) - workingPriority(resolvedCellState(b)),
     );
   });
 
-  // Orphan terminal sessions for the active project. Filter pills intentionally
-  // don't apply: a live tmux session that fell out of the layout should always
-  // stay reachable until the user restores or kills it.
+  // Orphan terminal sessions for the active project, and those of no project.
+  // A tmux session that fell out of the layout should always stay reachable
+  // until the user restores or kills it.
   const orphanRecords = createMemo<TerminalRecord[]>(() => {
     const slug = activeProjectSlug();
     const mountedLayoutSessionIds = new Set<string>();
@@ -281,32 +200,49 @@ export const Dock: Component<DockProps> = (props) => {
       if (terminal.paneId.startsWith("orphan:")) continue;
       if (terminal.sessionId) mountedLayoutSessionIds.add(terminal.sessionId);
     }
+    // A layout pane whose surface is not mounted (a minimized pane that left
+    // the tree, say) is not in the registry while its session stays in the
+    // layout. The registry alone would then call that session an orphan and
+    // show a second, "Recovered" chip next to the pane's own. Every session
+    // bound to a tab of a layout pane has a home, mounted or not.
+    for (const sessionId of placedSessionIds()) mountedLayoutSessionIds.add(sessionId);
     return selectOrphanRecords(
       slug,
       runtimeLayoutStore.cells,
       terminalStore.byId,
       mountedLayoutSessionIds,
       closingTerminalIds(),
+      projectStore.loaded ? new Set(projectBySlug().keys()) : undefined,
     );
   });
 
+  // Sessions doppel started run in the background with no pane, so they
+  // are orphans too — but not survivors of a restart. They sit with the
+  // other chips, attributed; only the rest are grouped as "Recovered".
+  const doppelOrphans = createMemo(() =>
+    orphanRecords().filter((r) => doppelItemForSessions([r.session_id])),
+  );
+  const recoveredOrphans = createMemo(() =>
+    orphanRecords().filter((r) => !doppelItemForSessions([r.session_id])),
+  );
+
   return (
-    <div class="flex h-8 shrink-0 items-center bg-background" aria-label="Dock">
-      <div class="flex shrink-0 items-center gap-2 px-2">
-        <FilterGroup />
-        <SortGroup />
-      </div>
-      <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pr-0.5">
+    <Show when={minimizedCells().length > 0 || orphanRecords().length > 0}>
+      <div
+        class="flex h-8 min-w-0 shrink-0 items-center gap-1.5 overflow-x-auto bg-canvas px-2"
+        aria-label="Dock"
+      >
         <For each={minimizedCells()}>
           {(cell) => <DockChip cell={cell} tick={tick()} onRestore={props.onRestore} />}
         </For>
-        <Show when={orphanRecords().length > 0}>
+        <For each={doppelOrphans()}>{(record) => <OrphanChip record={record} />}</For>
+        <Show when={recoveredOrphans().length > 0}>
           {/* Set the recovered survivors visually apart from deliberately
-              minimized chips: a thin divider (only when minimized chips
+              minimized chips: a thin divider (only when other chips
               precede them) plus a small "Recovered" group label so the run of
               dashed-warning chips reads as "these came back after a restart",
               not "you stashed these here". */}
-          <Show when={minimizedCells().length > 0}>
+          <Show when={minimizedCells().length + doppelOrphans().length > 0}>
             <span class="h-4 w-px shrink-0 bg-border" aria-hidden />
           </Show>
           <span
@@ -316,137 +252,9 @@ export const Dock: Component<DockProps> = (props) => {
             Recovered
           </span>
         </Show>
-        <For each={orphanRecords()}>{(record) => <OrphanChip record={record} />}</For>
+        <For each={recoveredOrphans()}>{(record) => <OrphanChip record={record} />}</For>
       </div>
-    </div>
-  );
-};
-
-// ── Filter icons ─────────────────────────────────────────────────────────────
-
-interface FilterConfig {
-  mode: DockFilterMode;
-  title: string;
-  icon: typeof AlertCircleIcon;
-}
-
-const FILTERS: FilterConfig[] = [
-  { mode: "awaiting", title: "Show only waiting (project)", icon: AlertCircleIcon },
-  { mode: "recent", title: "Show 9 most recent (project)", icon: ClockIcon },
-  { mode: "working", title: "Show only working (project)", icon: LoaderIcon },
-];
-
-const FilterGroup: Component = () => {
-  return (
-    <div class="flex shrink-0 items-center gap-1" aria-label="Filter chips">
-      <span class="text-[10px] uppercase tracking-wide text-foreground-subtle">Filter</span>
-      <div class="flex items-center gap-0.5" role="group">
-        <For each={FILTERS}>
-          {(f) => {
-            const active = () => dockFilterMode() === f.mode;
-            const Icon = f.icon;
-            return (
-              <Tooltip>
-                <TooltipTrigger
-                  as="button"
-                  type="button"
-                  aria-pressed={active()}
-                  class="focus-ring flex h-6 w-6 items-center justify-center rounded transition-colors"
-                  classList={{
-                    "bg-active text-foreground": active(),
-                    "text-foreground-subtle hover:text-foreground hover:bg-hover": !active(),
-                  }}
-                  onClick={() => toggleFilterMode(f.mode)}
-                >
-                  <Icon class="size-3" />
-                </TooltipTrigger>
-                <TooltipPortal>
-                  <TooltipContent>{f.title}</TooltipContent>
-                </TooltipPortal>
-              </Tooltip>
-            );
-          }}
-        </For>
-      </div>
-    </div>
-  );
-};
-
-// ── Sort / layout actions (grid fix-up buttons) ──────────────────────────────
-
-const SortGroup: Component = () => {
-  return (
-    <div class="flex shrink-0 items-center gap-1" aria-label="Sort layout">
-      <span class="text-[10px] uppercase tracking-wide text-foreground-subtle">Sort</span>
-      <LayoutActions />
-    </div>
-  );
-};
-
-const LayoutActions: Component = () => {
-  const leafCount = createMemo(() => treeLeafIds(runtimeLayoutStore.tree).length);
-  const disabled = () => leafCount() < 2;
-
-  return (
-    <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label="Grid layout actions">
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => equalizeAllRatios()}
-          aria-label="Equalize"
-          disabled={disabled()}
-        >
-          <GridEqualIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Equalize
-            <span class="ml-1 opacity-70">keep layout, even out pane sizes</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => tileAll()}
-          aria-label="Tile grid"
-          disabled={disabled()}
-        >
-          <GridTileIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Tile grid
-            <span class="ml-1 opacity-70">rebuild as a near-square grid</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => compactTree()}
-          aria-label="Compact"
-          disabled={disabled()}
-        >
-          <CompactIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Compact
-            <span class="ml-1 opacity-70">flatten redundant splits</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-    </div>
+    </Show>
   );
 };
 
@@ -478,6 +286,9 @@ const DockChip: Component<DockChipProps> = (props) => {
   };
 
   const label = () => props.cell.title ?? props.cell.kind;
+  const doppelItem = createMemo(() =>
+    doppelItemForSessions(props.cell.tabs.map((t) => t.sessionId)),
+  );
 
   const tabCount = () => props.cell.tabs.length;
 
@@ -501,6 +312,7 @@ const DockChip: Component<DockChipProps> = (props) => {
         title={`Restore ${label()}`}
       >
         <Icon />
+        <DoppelSessionMark item={doppelItem()} />
         <DockStateIndicator state={state()} reliability={reliability()} />
         <Show when={snippet()}>
           <span class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle">
@@ -531,6 +343,9 @@ const DockChip: Component<DockChipProps> = (props) => {
               {tooltipSnippet()}
             </div>
           </Show>
+          <Show when={doppelItem()}>
+            {(item) => <p class="text-[9px] text-foreground-subtle">{doppelAttribution(item())}</p>}
+          </Show>
           <Show when={timestamp()}>
             <p class="text-[9px] text-foreground-dim">{timestamp()}</p>
           </Show>
@@ -543,19 +358,21 @@ const DockChip: Component<DockChipProps> = (props) => {
 
 // ── OrphanChip ───────────────────────────────────────────────────────────────
 //
-// Renders an alive project session that exists on the tmux socket but
-// isn't mounted in any cell of the current runtime layout. Two affordances:
+// Renders a session (of the active project, or of none) that exists on the
+// tmux socket but isn't mounted in any cell of the current runtime layout.
+// Two affordances:
 //
 //   • Click body  → recover into the grid via `adoptOrphanSession`.
 //                   `<TerminalPane>` reattaches via `terminal_reattach` on
-//                   mount.
+//                   mount (a dead session's pane then shows its exit
+//                   overlay, a reboot ghost resumes its harness).
 //   • Click ×     → permanently kill the session via `terminal_kill`. The
 //                   backend's `terminal-session-removed` event flows
 //                   through `subscribeTerminalEvents` and the chip drops
 //                   on its own — no local optimistic state.
 //
-// Dead sessions are filtered out upstream (`selectOrphanRecords`), so this
-// component never has to handle the `dead` branch.
+// A dead session (its program exited) says so on the chip instead of a state:
+// "resumable" for a reboot ghost that placing resumes, else "exited".
 
 function shortSessionId(id: string): string {
   // Session ids look like `claude-code-1714235692-12`. Trim to a 6-char
@@ -583,14 +400,21 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
 
   const state = () => agentStore.sessions[props.record.session_id]?.state ?? null;
   const reliability = () => agentStore.sessions[props.record.session_id]?.reliability ?? null;
+  const exited = (): boolean => props.record.dead === true;
+  const deadLabel = (): string =>
+    props.record.recoverable_after_reboot === true ? "resumable" : "exited";
+  const doppelItem = createMemo(() => doppelItemForSessions([props.record.session_id]));
 
   const onAdopt = (): void => {
-    const {
-      session_id: sessionId,
-      kind,
-      project_slug: slug,
-      worktree_id: worktreeId,
-    } = props.record;
+    const { session_id: sessionId, kind, project_slug: ownSlug } = props.record;
+    // A session of a project raum does not know (removed, hand-edited) is
+    // listed as one of no project (`selectOrphanRecords`), and is placed as
+    // one: a pane bound to that project would be pruned out of every view,
+    // and, counting as placed, out of the dock too — a live session nobody
+    // could see or close.
+    const known = !!ownSlug && (!projectStore.loaded || projectBySlug().has(ownSlug));
+    const slug = known ? ownSlug : null;
+    const worktreeId = known ? props.record.worktree_id : null;
     const newPaneId = adoptOrphanSession({
       sessionId,
       kind,
@@ -667,7 +491,11 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
         // Dashed, warning-tinted ring marks these as recovered survivors, not
         // chips the user deliberately minimized (those carry a solid surface
         // and no border). Keep the same height/radius so the strip stays tidy.
-        class="group flex h-6 max-w-56 shrink-0 items-center rounded-md border border-dashed border-warning/50 bg-surface-raised text-[10px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+        // A session doppel started is no survivor: it gets the plain chip and
+        // its attribution instead.
+        class="group flex h-6 max-w-56 shrink-0 items-center rounded-md bg-surface-raised text-[10px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+        classList={{ "border border-dashed border-warning/50": !doppelItem() }}
+        data-testid="dock-orphan-chip"
       >
         <button
           type="button"
@@ -676,7 +504,13 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           title="Restore to grid"
         >
           <Icon />
-          <DockStateIndicator state={state()} reliability={reliability()} />
+          <DoppelSessionMark item={doppelItem()} />
+          <Show
+            when={exited()}
+            fallback={<DockStateIndicator state={state()} reliability={reliability()} />}
+          >
+            <span class="shrink-0 text-[9px] text-foreground-dim">{deadLabel()}</span>
+          </Show>
           <span class="min-w-0 truncate text-[10px]">{orphanLabel(props.record)}</span>
         </button>
         <Show
@@ -710,10 +544,18 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           <div class="flex min-w-0 items-center gap-1.5">
             <Icon />
             <span class="min-w-0 flex-1 truncate font-medium">
-              {orphanLabel(props.record)} — recovered, not in grid
+              {orphanLabel(props.record)} — {doppelItem() ? "in the background" : "recovered"}, not
+              in grid
             </span>
-            <DockStateLabel state={state()} />
+            <Show when={exited()} fallback={<DockStateLabel state={state()} />}>
+              <span class="ml-auto text-[9px] uppercase tracking-wide text-foreground-subtle">
+                {deadLabel()}
+              </span>
+            </Show>
           </div>
+          <Show when={doppelItem()}>
+            {(item) => <p class="text-[9px] text-foreground-subtle">{doppelAttribution(item())}</p>}
+          </Show>
           <p class="text-[9px] text-foreground-dim">
             Click to restore into the grid; × then confirm to kill
           </p>

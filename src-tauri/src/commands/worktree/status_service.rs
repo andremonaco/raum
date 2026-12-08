@@ -18,16 +18,32 @@
 //!   index touches (commits/stages typed into a pane terminal land here).
 //!   Scoped to the paths belonging to the project that pulsed, so a background
 //!   project's commit doesn't recompute the active project's rows.
+//! * **RemoteRefs** — the same watcher forwards remote-tracking ref moves (a
+//!   push or fetch), scoped the same way. Nothing in the working tree changed,
+//!   but ahead/behind come from `git status --branch` and would otherwise stay
+//!   stale until the fallback tick.
+//! * **FsEdit** — the per-worktree working-tree watcher (`super::fs_watcher`)
+//!   saw a file change that no git command made.
 //! * **Focus** — window regains focus.
-//! * **Fallback** — a slow 15 s tick that catches silent file edits by
-//!   agents/editors. Skipped while the window is unfocused, so a backgrounded
-//!   app spawns zero git processes.
+//! * **Fallback** — a slow 15 s tick that catches edits no watcher saw.
+//!   Skipped while the window is unfocused, so an idle backgrounded app spawns
+//!   no git process on its own.
 //!
-//! Triggers are debounced 200 ms (bursts coalesce into one recompute) and a
-//! `worktree-status-changed` event is emitted **only when the computed
+//! Every trigger is debounced 200 ms (bursts coalesce into one recompute), and
+//! recomputes of one path are *paced*: the next one starts no sooner than a
+//! gap after the previous one ended. While focused the gap is twice the last
+//! compute's duration, kept between [`DEBOUNCE`] and [`PACE_CEILING`], so a
+//! slow repo under a stream of agent edits is not hammered with back-to-back
+//! `git status --untracked-files=all` runs. While unfocused it is at least
+//! [`UNFOCUSED_GAP`]: the window may still be visible on a second monitor, so
+//! status slows down rather than stopping. A trigger inside the gap is held,
+//! not dropped — it is served when the gap elapses. `Mutation` and `Focus`
+//! are interactive and skip the pacing (debounce only).
+//!
+//! A `worktree-status-changed` event is emitted **only when the computed
 //! status differs** from the cached one — Solid stores never churn on
 //! no-op recomputes. The stash count is cached with a 30 s TTL (it needs a
-//! third subprocess) and force-recounted on watcher pulses, where a stash
+//! third subprocess) and force-recounted on HEAD/index pulses, where a stash
 //! push/pop is most likely to have happened.
 
 use std::collections::{HashMap, HashSet};
@@ -41,15 +57,24 @@ use tauri::Emitter;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::fs_watcher::WorktreeFsWatcher;
+use super::fs_watcher::{BrowseDirs, FilterHandle, WorktreeFsWatcher};
 use super::status::compute_status;
 use super::types::WorktreeStatus;
 use crate::state::AppHandleState;
 
 /// Trigger bursts (a `git checkout` touches HEAD, index, and refs in quick
 /// succession; the watcher already debounces 150 ms on top) coalesce within
-/// this window into a single recompute.
+/// this window, counted from a burst's first trigger, into a single
+/// recompute. Also the smallest pacing gap between two recomputes of a path.
 const DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// Upper bound of the focused pacing gap (twice the last compute's duration):
+/// even a very slow repo refreshes at least this often while edits keep
+/// coming.
+const PACE_CEILING: Duration = Duration::from_secs(2);
+
+/// Smallest pacing gap while the main window is unfocused.
+const UNFOCUSED_GAP: Duration = Duration::from_secs(5);
 
 /// Slow fallback tick per subscribed path. Catches working-tree edits that
 /// no trigger sees (agents writing files in a pane). Deliberately long —
@@ -60,16 +85,35 @@ const FALLBACK_POLL: Duration = Duration::from_secs(15);
 /// recounts (`git stash list` is the only third subprocess left).
 const STASH_TTL: Duration = Duration::from_secs(30);
 
-/// Why a recompute was requested. Only distinction that matters today:
-/// `WatcherPulse` forces a stash recount. `FsEdit` (a working-tree file change
-/// seen by the per-worktree fs watcher) behaves like `Mutation` — no stash
-/// recount, just a debounced recompute.
+/// Why a recompute was requested.
+///
+/// * `Mutation` and `Focus` are interactive (a sidebar click, the user coming
+///   back to the window): debounced, never paced.
+/// * `WatcherPulse` (HEAD or index touched) also forces a stash recount.
+/// * `RemoteRefs` (a push or fetch moved a remote-tracking ref) and `FsEdit`
+///   (a working-tree file change) are plain paced recomputes; a remote-ref
+///   move only shifts ahead/behind, so it does not recount stashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshCause {
     Mutation,
     WatcherPulse,
+    RemoteRefs,
     Focus,
     FsEdit,
+}
+
+impl RefreshCause {
+    fn is_interactive(self) -> bool {
+        matches!(self, Self::Mutation | Self::Focus)
+    }
+}
+
+/// A `.git` watcher pulse: the project that pulsed and why. The service fans
+/// it out to that project's subscribed paths only.
+#[derive(Debug, Clone)]
+pub struct StatusPulse {
+    pub slug: String,
+    pub cause: RefreshCause,
 }
 
 /// Payload of the `worktree-status-changed` event.
@@ -94,9 +138,8 @@ struct WatchEntry {
     /// `FsEdit` so raw edits (no git command) refresh promptly instead of
     /// waiting for the fallback poll. Attached asynchronously after the entry is
     /// inserted (see `set_subscriptions` phase 2); `None` until then or if the
-    /// watcher failed to start. Held only for its `Drop` (stops watching when
-    /// the entry is unsubscribed) — never read, hence the allow.
-    #[allow(dead_code)]
+    /// watcher failed to start. Dropping it stops the watch (the entry was
+    /// unsubscribed).
     fs_watcher: Option<WorktreeFsWatcher>,
 }
 
@@ -105,12 +148,18 @@ struct ServiceInner {
     app: tauri::AppHandle,
     /// Keyed by absolute worktree path.
     entries: Mutex<HashMap<String, WatchEntry>>,
-    /// Sender handed to every `GitHeadWatcher` (payload: project slug). One
-    /// drain task fans pulses out to all subscribed paths.
-    pulse_tx: mpsc::UnboundedSender<String>,
-    /// Main-window focus state. Fallback ticks skip recomputes while
-    /// unfocused; the focus-gain trigger covers the catch-up.
+    /// Sender handed to every `GitHeadWatcher`. One drain task fans pulses
+    /// out to the pulsing project's subscribed paths.
+    pulse_tx: mpsc::UnboundedSender<StatusPulse>,
+    /// Main-window focus state. Fallback ticks skip recomputes and pacing
+    /// slows to [`UNFOCUSED_GAP`] while unfocused; the focus-gain trigger
+    /// covers the catch-up.
     focused: AtomicBool,
+    /// Per worktree path: the directories a file browser has loaded (see
+    /// [`BrowseDirs`]). Kept apart from `entries` because the browser's set
+    /// has to survive a path being unsubscribed and subscribed again; an entry
+    /// goes once it is empty and no watcher holds it (see [`browse_dirs`]).
+    browse: Mutex<HashMap<String, Arc<BrowseDirs>>>,
 }
 
 /// Cheap-to-clone handle stored on [`AppHandleState`]. Constructed once in
@@ -122,12 +171,13 @@ pub struct WorktreeStatusService {
 
 impl WorktreeStatusService {
     pub fn new(app: tauri::AppHandle) -> Self {
-        let (pulse_tx, mut pulse_rx) = mpsc::unbounded_channel::<String>();
+        let (pulse_tx, mut pulse_rx) = mpsc::unbounded_channel::<StatusPulse>();
         let inner = Arc::new(ServiceInner {
             app,
             entries: Mutex::new(HashMap::new()),
             pulse_tx,
             focused: AtomicBool::new(true),
+            browse: Mutex::new(HashMap::new()),
         });
         // Drain watcher pulses → nudge the pulsing project's paths only.
         // Only the active project has a `GitHeadWatcher` today, but a stale
@@ -135,17 +185,17 @@ impl WorktreeStatusService {
         // respawn `git diff`/`git status` for rows the pulse doesn't own.
         let drain_inner = inner.clone();
         tauri::async_runtime::spawn(async move {
-            while let Some(slug) = pulse_rx.recv().await {
-                debug!(slug = %slug, "status_service: watcher pulse");
-                let root = project_root_for(&drain_inner.app, &slug);
-                trigger_scoped(&drain_inner, root.as_deref());
+            while let Some(pulse) = pulse_rx.recv().await {
+                debug!(slug = %pulse.slug, cause = ?pulse.cause, "status_service: watcher pulse");
+                let root = project_root_for(&drain_inner.app, &pulse.slug);
+                trigger_scoped(&drain_inner, root.as_deref(), pulse.cause);
             }
         });
         Self { inner }
     }
 
-    /// Sender for `GitHeadWatcher` status pulses (payload: project slug).
-    pub fn pulse_sender(&self) -> mpsc::UnboundedSender<String> {
+    /// Sender for `GitHeadWatcher` status pulses.
+    pub fn pulse_sender(&self) -> mpsc::UnboundedSender<StatusPulse> {
         self.inner.pulse_tx.clone()
     }
 
@@ -228,10 +278,9 @@ impl WorktreeStatusService {
         }
 
         // Phase 2 (off the lock AND off the command thread): build each
-        // working-tree watcher and attach it. On Linux this walks the tree and
-        // registers inotify watches, which can take a while — doing it here
-        // keeps the status hot path and the (synchronous) subscribe command
-        // responsive. A path unsubscribed mid-build simply drops the watcher.
+        // working-tree watcher and attach it. Doing it here keeps the status
+        // hot path and the (synchronous) subscribe command responsive while
+        // notify sets up the FSEvents stream. A path unsubscribed mid-build simply drops the watcher.
         let inner = self.inner.clone();
         tauri::async_runtime::spawn(async move {
             for (path, trigger_tx) in to_start {
@@ -240,8 +289,11 @@ impl WorktreeStatusService {
                 let attach_tx = trigger_tx.clone();
                 let build_path = path.clone();
                 let app = inner.app.clone();
+                let Some(browse) = browse_dirs(&inner, &path) else {
+                    return;
+                };
                 let built = tokio::task::spawn_blocking(move || {
-                    WorktreeFsWatcher::start(PathBuf::from(&build_path), trigger_tx, app)
+                    WorktreeFsWatcher::start(PathBuf::from(&build_path), trigger_tx, app, browse)
                 })
                 .await;
                 let watcher = match built {
@@ -271,7 +323,38 @@ impl WorktreeStatusService {
                     _ => drop(watcher),
                 }
             }
+            // A path joined the set, so a worktree may have been created
+            // inside one that is already watched: have every watcher re-read
+            // which nested worktrees it leaves out. File reads, so off the
+            // lock and off the async threads.
+            let handles: Vec<FilterHandle> = match inner.entries.lock() {
+                Ok(entries) => entries
+                    .values()
+                    .filter_map(|entry| entry.fs_watcher.as_ref())
+                    .map(WorktreeFsWatcher::filter_handle)
+                    .collect(),
+                Err(_) => return,
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                for handle in handles {
+                    handle.refresh();
+                }
+            })
+            .await;
         });
+    }
+
+    /// The directories a file browser has loaded for the worktree at `path`
+    /// (root-relative, `""` is the root); an empty list means no browser is
+    /// open. Only changes directly inside one of them are sent to the webview
+    /// as `worktree-fs-changed`.
+    pub fn set_browse_dirs(&self, path: &str, dirs: Vec<String>) {
+        // The set is shared with the path's running watcher, so it is emptied
+        // in place, never replaced; `browse_dirs` drops it from the map once
+        // it is empty and no watcher holds it.
+        if let Some(browse) = browse_dirs(&self.inner, path) {
+            browse.set(dirs);
+        }
     }
 
     /// Debounced refresh nudge for one path. No-op when the path isn't
@@ -291,13 +374,24 @@ impl WorktreeStatusService {
     }
 
     /// Record main-window focus. Gaining focus triggers a catch-up recompute
-    /// across all subscribed paths; losing it pauses the fallback ticks.
+    /// across all subscribed paths; losing it pauses the fallback ticks and
+    /// slows the pacing.
     pub fn set_focused(&self, focused: bool) {
         self.inner.focused.store(focused, Ordering::Relaxed);
         if focused {
             self.trigger_all(RefreshCause::Focus);
         }
     }
+}
+
+/// The browse set of `path`, created empty when there is none yet. `None` only
+/// when the map's mutex is poisoned.
+fn browse_dirs(inner: &ServiceInner, path: &str) -> Option<Arc<BrowseDirs>> {
+    let mut browse = inner.browse.lock().ok()?;
+    // Sets nobody fills (a watcher asked first and no browser ever opened)
+    // go once their watcher is gone.
+    browse.retain(|_, dirs| !dirs.is_empty() || Arc::strong_count(dirs) > 1);
+    Some(browse.entry(path.to_string()).or_default().clone())
 }
 
 fn trigger_all_inner(inner: &Arc<ServiceInner>, cause: RefreshCause) {
@@ -309,12 +403,12 @@ fn trigger_all_inner(inner: &Arc<ServiceInner>, cause: RefreshCause) {
     }
 }
 
-/// `WatcherPulse` fan-out restricted to the paths belonging to `repo_root`.
+/// Watcher-pulse fan-out restricted to the paths belonging to `repo_root`.
 /// Entries whose own root is unknown (resolution failed, or the path is not a
 /// git worktree) always fire — a spurious debounced recompute is far cheaper
 /// than a status that never updates. `repo_root == None` (unknown project)
 /// degrades to the old fan-out.
-fn trigger_scoped(inner: &Arc<ServiceInner>, repo_root: Option<&Path>) {
+fn trigger_scoped(inner: &Arc<ServiceInner>, repo_root: Option<&Path>, cause: RefreshCause) {
     let Ok(entries) = inner.entries.lock() else {
         return;
     };
@@ -324,7 +418,7 @@ fn trigger_scoped(inner: &Arc<ServiceInner>, repo_root: Option<&Path>) {
             _ => true,
         };
         if mine {
-            let _ = entry.trigger_tx.send(RefreshCause::WatcherPulse);
+            let _ = entry.trigger_tx.send(cause);
         }
     }
 }
@@ -372,8 +466,8 @@ fn canonical(p: &Path) -> PathBuf {
 }
 
 /// Per-path watch loop. Seed compute on spawn (always emitted), then
-/// recompute on debounced triggers or the fallback tick, emitting only when
-/// the status actually changed.
+/// recompute once per burst of triggers (or fallback tick), paced by
+/// [`next_burst`], emitting only when the status actually changed.
 fn spawn_watch_task(
     inner: Arc<ServiceInner>,
     path: String,
@@ -383,41 +477,9 @@ fn spawn_watch_task(
         let mut last_status: Option<WorktreeStatus> = None;
         let mut stash_checked_at: Option<Instant> = None;
 
-        recompute_and_emit(
-            &inner,
-            &path,
-            &mut last_status,
-            &mut stash_checked_at,
-            false,
-        )
-        .await;
-
+        let mut started = tokio::time::Instant::now();
+        let mut force_stash = false;
         loop {
-            let mut force_stash = false;
-            tokio::select! {
-                maybe = trigger_rx.recv() => {
-                    let Some(cause) = maybe else { return };
-                    force_stash |= cause == RefreshCause::WatcherPulse;
-                }
-                () = tokio::time::sleep(FALLBACK_POLL) => {
-                    // Backgrounded app: skip — the focus-gain trigger
-                    // catches up the moment status is visible again.
-                    if !inner.focused.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                }
-            }
-            // Drain the burst until DEBOUNCE of quiet.
-            let deadline = tokio::time::Instant::now() + DEBOUNCE;
-            loop {
-                tokio::select! {
-                    maybe = trigger_rx.recv() => {
-                        let Some(cause) = maybe else { return };
-                        force_stash |= cause == RefreshCause::WatcherPulse;
-                    }
-                    () = tokio::time::sleep_until(deadline) => break,
-                }
-            }
             recompute_and_emit(
                 &inner,
                 &path,
@@ -426,8 +488,121 @@ fn spawn_watch_task(
                 force_stash,
             )
             .await;
+            let last = LastCompute::since(started);
+            let Some(burst) = next_burst(&mut trigger_rx, &inner.focused, last).await else {
+                return;
+            };
+            started = tokio::time::Instant::now();
+            force_stash = burst.force_stash;
         }
     })
+}
+
+/// When the previous recompute of a path ended and how long it took — the
+/// input to its pacing gap.
+#[derive(Debug, Clone, Copy)]
+struct LastCompute {
+    ended: tokio::time::Instant,
+    took: Duration,
+}
+
+impl LastCompute {
+    fn since(started: tokio::time::Instant) -> Self {
+        let ended = tokio::time::Instant::now();
+        Self {
+            ended,
+            took: ended - started,
+        }
+    }
+}
+
+/// The triggers absorbed into one recompute.
+#[derive(Debug, Default)]
+struct Burst {
+    /// A HEAD/index pulse arrived: recount stashes regardless of the TTL.
+    force_stash: bool,
+    /// When the burst's first interactive trigger arrived, if any.
+    interactive_at: Option<tokio::time::Instant>,
+}
+
+impl Burst {
+    fn absorb(&mut self, cause: RefreshCause, now: tokio::time::Instant) {
+        self.force_stash |= cause == RefreshCause::WatcherPulse;
+        if cause.is_interactive() && self.interactive_at.is_none() {
+            self.interactive_at = Some(now);
+        }
+    }
+}
+
+/// Quiet time a path must get after a recompute that took `took` before the
+/// next non-interactive one starts: twice that duration, kept between
+/// [`DEBOUNCE`] and [`PACE_CEILING`]; never under [`UNFOCUSED_GAP`] while the
+/// window is unfocused.
+fn pacing_gap(took: Duration, focused: bool) -> Duration {
+    let gap = took.saturating_mul(2).clamp(DEBOUNCE, PACE_CEILING);
+    if focused { gap } else { gap.max(UNFOCUSED_GAP) }
+}
+
+/// When the recompute for a burst may start. `first` is the burst's first
+/// trigger (or fallback tick), `interactive` its first `Mutation`/`Focus`.
+/// A burst always waits out [`DEBOUNCE`] from `first` and, unless it is
+/// interactive, the [`pacing_gap`] after the previous recompute ended. An
+/// interactive trigger caps the wait at its own debounce, so a click never
+/// queues behind the pacing — and never waits longer than it would have
+/// without one.
+fn next_compute_at(
+    first: tokio::time::Instant,
+    interactive: Option<tokio::time::Instant>,
+    last: LastCompute,
+    focused: bool,
+) -> tokio::time::Instant {
+    let paced = (first + DEBOUNCE).max(last.ended + pacing_gap(last.took, focused));
+    match interactive {
+        Some(at) => paced.min(at + DEBOUNCE),
+        None => paced,
+    }
+}
+
+/// Wait for the next recompute of a path: the first trigger (or a fallback
+/// tick while focused), then hold until [`next_compute_at`], absorbing every
+/// trigger that arrives meanwhile — none is lost, they all ride this
+/// recompute. The deadline is re-derived on each trigger, so a focus change or
+/// an interactive trigger mid-wait takes effect at once. `None` once the
+/// trigger channel closed (the path was unsubscribed).
+async fn next_burst(
+    trigger_rx: &mut mpsc::UnboundedReceiver<RefreshCause>,
+    focused: &AtomicBool,
+    last: LastCompute,
+) -> Option<Burst> {
+    let mut burst = Burst::default();
+    let first = loop {
+        tokio::select! {
+            maybe = trigger_rx.recv() => {
+                let now = tokio::time::Instant::now();
+                burst.absorb(maybe?, now);
+                break now;
+            }
+            () = tokio::time::sleep(FALLBACK_POLL) => {
+                // Backgrounded app: skip — the focus-gain trigger catches up
+                // the moment status is visible again.
+                if focused.load(Ordering::Relaxed) {
+                    break tokio::time::Instant::now();
+                }
+            }
+        }
+    };
+    loop {
+        let at = next_compute_at(
+            first,
+            burst.interactive_at,
+            last,
+            focused.load(Ordering::Relaxed),
+        );
+        tokio::select! {
+            maybe = trigger_rx.recv() => burst.absorb(maybe?, tokio::time::Instant::now()),
+            () = tokio::time::sleep_until(at) => return Some(burst),
+        }
+    }
 }
 
 async fn recompute_and_emit(
@@ -444,7 +619,7 @@ async fn recompute_and_emit(
         None
     };
 
-    let status = match compute_status(path.to_string(), cached_stash).await {
+    let status = match compute_status(path, cached_stash).await {
         Ok(s) => s,
         Err(e) => {
             warn!(path = %path, error = %e, "status_service: compute failed");
@@ -501,17 +676,16 @@ pub fn worktree_status_subscribe(
     Ok(())
 }
 
-/// Explicit refresh escape hatch (e.g. after the commit box runs its
-/// command through the PTY).
+/// The file browser's side of the working-tree watcher — see
+/// [`WorktreeStatusService::set_browse_dirs`].
 #[tauri::command]
-pub fn worktree_status_refresh(
+pub fn worktree_fs_browse(
     state: tauri::State<'_, AppHandleState>,
-    paths: Vec<String>,
+    path: String,
+    dirs: Vec<String>,
 ) -> Result<(), String> {
     if let Some(svc) = service_handle(&state) {
-        for path in &paths {
-            svc.trigger(path, RefreshCause::Mutation);
-        }
+        svc.set_browse_dirs(&path, dirs);
     }
     Ok(())
 }
@@ -544,5 +718,147 @@ mod tests {
         assert_eq!(main_repo_root(&sub), None);
         // Not a git dir at all.
         assert_eq!(main_repo_root(tmp.path()), None);
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn last(ended: tokio::time::Instant, took_ms: u64) -> LastCompute {
+        LastCompute {
+            ended,
+            took: ms(took_ms),
+        }
+    }
+
+    #[test]
+    fn pacing_gap_scales_with_compute_time_within_bounds() {
+        // Fast repo: the debounce is the floor.
+        assert_eq!(pacing_gap(ms(30), true), DEBOUNCE);
+        // Slow repo: twice the last compute…
+        assert_eq!(pacing_gap(ms(600), true), ms(1200));
+        // …capped, so status still moves.
+        assert_eq!(pacing_gap(ms(5000), true), PACE_CEILING);
+        // Unfocused: slow floor, whatever the repo.
+        assert_eq!(pacing_gap(ms(30), false), UNFOCUSED_GAP);
+        assert_eq!(pacing_gap(ms(5000), false), UNFOCUSED_GAP);
+    }
+
+    #[test]
+    fn next_compute_at_paces_non_interactive_bursts() {
+        let t0 = tokio::time::Instant::now();
+        // Idle long enough: debounce only.
+        let long_ago = last(t0, 50);
+        let first = t0 + Duration::from_secs(10);
+        assert_eq!(
+            next_compute_at(first, None, long_ago, true),
+            first + DEBOUNCE
+        );
+        // Right after a slow compute: the gap wins over the debounce.
+        assert_eq!(
+            next_compute_at(t0, None, last(t0, 800), true),
+            t0 + ms(1600)
+        );
+        // Unfocused: the slow floor.
+        assert_eq!(
+            next_compute_at(t0, None, last(t0, 50), false),
+            t0 + UNFOCUSED_GAP
+        );
+    }
+
+    #[test]
+    fn next_compute_at_lets_interactive_triggers_skip_pacing() {
+        let t0 = tokio::time::Instant::now();
+        // A click 1 s into an unfocused 5 s wait runs after its own debounce.
+        let click = t0 + Duration::from_secs(1);
+        assert_eq!(
+            next_compute_at(t0, Some(click), last(t0, 50), false),
+            click + DEBOUNCE
+        );
+        // An interactive trigger never makes a burst wait longer.
+        let first = t0 + Duration::from_secs(10);
+        assert_eq!(
+            next_compute_at(first, Some(first + ms(150)), last(t0, 50), true),
+            first + DEBOUNCE
+        );
+    }
+
+    /// A trigger inside the pacing gap is held and served when the gap ends,
+    /// together with any trigger that arrives meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn next_burst_serves_held_triggers_on_the_trailing_edge() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let focused = AtomicBool::new(true);
+        let t0 = tokio::time::Instant::now();
+        tx.send(RefreshCause::FsEdit).unwrap();
+        let late = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ms(500)).await;
+            late.send(RefreshCause::WatcherPulse).unwrap();
+        });
+
+        let burst = next_burst(&mut rx, &focused, last(t0, 1000)).await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - t0, ms(2000));
+        assert!(burst.force_stash, "the held pulse rides this recompute");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing left for a second recompute"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_burst_slows_down_but_keeps_going_while_unfocused() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let focused = AtomicBool::new(false);
+        let t0 = tokio::time::Instant::now();
+        tx.send(RefreshCause::RemoteRefs).unwrap();
+
+        let burst = next_burst(&mut rx, &focused, last(t0, 50)).await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - t0, UNFOCUSED_GAP);
+        assert!(
+            !burst.force_stash,
+            "a remote-ref move does not recount stashes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_burst_cuts_the_wait_for_an_interactive_trigger() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let focused = AtomicBool::new(false);
+        let t0 = tokio::time::Instant::now();
+        tx.send(RefreshCause::FsEdit).unwrap();
+        let click = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            click.send(RefreshCause::Mutation).unwrap();
+        });
+
+        next_burst(&mut rx, &focused, last(t0, 50)).await.unwrap();
+        assert_eq!(
+            tokio::time::Instant::now() - t0,
+            Duration::from_secs(1) + DEBOUNCE
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_burst_fallback_tick_runs_only_while_focused() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<RefreshCause>();
+        let t0 = tokio::time::Instant::now();
+
+        let unfocused = AtomicBool::new(false);
+        let idle = tokio::time::timeout(
+            FALLBACK_POLL * 3,
+            next_burst(&mut rx, &unfocused, last(t0, 50)),
+        )
+        .await;
+        assert!(idle.is_err(), "no trigger, unfocused: no recompute");
+
+        let focused = AtomicBool::new(true);
+        let t1 = tokio::time::Instant::now();
+        next_burst(&mut rx, &focused, last(t1, 50)).await.unwrap();
+        assert_eq!(tokio::time::Instant::now() - t1, FALLBACK_POLL + DEBOUNCE);
+
+        drop(tx);
+        assert!(next_burst(&mut rx, &focused, last(t1, 50)).await.is_none());
     }
 }

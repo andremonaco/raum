@@ -3,8 +3,8 @@
  * VSCode-derived appearance: loads the chosen theme JSON (curated catalog
  * lazy-import or a user-supplied `.json` on disk), normalizes it, applies
  * the chrome CSS vars, persists the choice to the backend `AppearanceConfig`,
- * and notifies subscribers (terminals, the file editor) so they can pick up
- * the new xterm/CodeMirror palettes without remounting.
+ * and notifies subscribers (the native grid, the file editor) so they can
+ * pick up the new terminal/CodeMirror palettes without remounting.
  *
  * Applies immediately in the DOM, persists with a short debounce, and loads
  * from config on boot so appearance changes feel snappy without thrashing
@@ -17,7 +17,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { applyChrome } from "./applyChrome";
 import { normalizeTheme, parseRawTheme } from "./normalize";
 import { THEME_CATALOG, DEFAULT_THEME_ID, type ThemeCatalogEntry } from "../../themes/catalog";
-import type { RaumTheme, RawThemeJson, XtermPalette } from "./types";
+import type { RaumTheme, RawThemeJson, TerminalPalette } from "./types";
 
 // ---------------------------------------------------------------------------
 // Persisted shape — mirrors `AppearanceConfig` in `crates/raum-core/src/config.rs`.
@@ -65,8 +65,8 @@ export function getCurrentTheme(): RaumTheme | null {
   return current;
 }
 
-export function getCurrentXtermTheme(): XtermPalette | null {
-  return current?.xterm ?? null;
+export function getCurrentTerminalPalette(): TerminalPalette | null {
+  return current?.terminal ?? null;
 }
 
 /**
@@ -234,7 +234,7 @@ export function beginThemePreview(): void {
 }
 
 /**
- * Preview a theme without persisting. The chrome, xterm palette, and every
+ * Preview a theme without persisting. The chrome, terminal palette, and every
  * subscriber retint immediately; `setThemeId` / `setCustomThemePath` are NOT
  * called, so the TOML config is untouched. No-op unless
  * {@link beginThemePreview} has been called first.
