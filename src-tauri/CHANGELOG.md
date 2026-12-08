@@ -7,6 +7,215 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24](https://github.com/andremonaco/raum/releases/tag/v0.1.24) - 2026-12-08
+
+### Added
+
+- feat(grid): a dialog's dim fades with its backdrop, and only over the panes
+- feat(brand): centre the mark on the app icon
+- feat(doppel): every run starts from who doppel is
+- feat(doppel): one question before raum pushes a fix
+- feat(doppel): correct a lesson by answering the weekly message
+- feat(doppel): research it starts on its own uses the web, unless switched off
+- feat(doppel): a line merged in two projects is offered for your own files
+- feat(doppel): a weekly shadow run measures whether lessons change decisions
+- feat(doppel): maintain investigates a fix with no confirmed place on its own
+- feat(doppel): investigations doppel starts on its own run without the web
+- feat(doppel): follow DOPPEL.md and .raum.toml instructions only as approved
+- feat(notifications): say what the agent asks for, for every harness
+- feat(grid)!: a run button after each suggested command, in the terminal
+- feat(grid): copy the bare session reference, confirmed on the link button
+- feat(grid): rounded cut-outs for web overlays, and terminals that fade around them
+- feat(doppel): measure whether a line written down helped
+- feat(doppel): price every run, and show doppel's part of the plan window
+- feat(doppel): lessons grouped by origin, and only typed or kept habits in a fix brief
+- feat(doppel): say once a week what it picked up, with Keep and Forget
+- feat(doppel): commit an allowed line in its own worktree and publish it
+- feat(doppel): propose a line for the instruction file the agents read
+- feat(doppel): the briefing says first when raum was closed
+- feat(doppel): catch up at start on what came due while raum was closed
+- feat(doppel): record when doppel ran, and stop its runs when raum quits
+- feat(doppel): raum pushes the commit a review passed
+- feat(doppel): chat actions for the duties doppel works on
+- feat(doppel): a reply on a duty's message decides it
+- feat(doppel): explore toward the project's focus as a duty
+- feat(doppel): reviewers of doppel's fixes cannot publish
+- feat(doppel): fix sessions that cannot publish
+- feat(doppel): the look no longer reads outside text; a separate run does
+- feat(doppel): operate stage observation and Azure error counts
+- feat(doppel): an outside run that can only add, and cards no look can touch
+- feat(doppel): a look's authority comes from what its prompt holds
+- feat(doppel): operate counts errors in the allowed log targets
+- feat(doppel): log targets and their storage
+- feat(doppel): a tidy pass over what has piled up (tidy)
+- feat(doppel): reflect on what the developer did, as a tool-less digest
+- feat(doppel): lessons that cite what the developer did, decided by code
+- feat(doppel): keep the developer's clicks and doppel's own acts as episodes
+- feat(doppel): decline release steps from the chat, never approve them
+- feat(doppel): follow dependency updates that need a decision (maintain)
+- feat(doppel): follow issues waiting for an answer (respond)
+- feat(doppel): release recipes, approved with one click and checked on the next release
+- feat(doppel): paid steps for work kinds, through the picker and the budget
+- feat(doppel): the chat's effects, pages and destinations in the frontend library
+- feat(doppel): notes, corrections and left-out checks from the chat
+- feat(doppel): every run records its estimated cost, the budget counts it, and doppel_week sums the last seven days
+- feat(doppel): a per-day run tally kept 35 days, and an estimate for unpriced runs
+- feat(doppel): every look decides each input, and code refuses an answer that skips one
+- feat(doppel): look prompt v2: identity, "To decide" and a job that decides every input
+- feat(doppel): a look's decisions: inputs, per-run schema and checks
+- feat(doppel): the check question in the chat and a read-only project model in settings
+- feat(doppel): answer, undo, page and resume chat messages
+- feat(doppel): a message is stored, read for changes, committed, then answered
+- feat(doppel): the overview with its one question, what doppel sees per stage, later notes and gap questions
+- feat(doppel): checks built by code from verified parts, asked as one question
+- feat(doppel): the conversation a chat answer is shown, assembled by code
+- feat(doppel): study a project into its model, checked cite by cite, and keep it current
+- feat(doppel): the prompts of a chat message's two runs
+- feat(doppel): chat effects from a message's ingest, with apply, undo and wording
+- feat(doppel): every look reads how the project works, and nothing elective starts before the overview
+- feat(doppel): survey a project's files and check what a study cites
+- feat(doppel): keep the whole conversation and make it searchable
+- feat(doppel): every investigation ends in a decision with an owner
+- feat(doppel): only due work before a project's first overview
+- feat(doppel): a project model of nine stages with cited entries
+- feat(doppel): follow a fix past its merge
+- feat(doppel): follow a check a session left open
+- feat(doppel): show where a project stands and take answers to doppel's question
+- feat(doppel): the project picture and duties in the briefing
+- feat(doppel): pick what is worth doing and tell each look where the project stands
+- feat(doppel): the duty engine and standing failures
+- feat(doppel): a fix first checks its premise and reports its checks
+- feat(doppel): rule 4 asks for cards worth attention, not interruption
+- feat(doppel): an investigated card shows the look the start of its report
+- feat(doppel): closed and remembered reports say how they were taken
+- feat(doppel): the look's thread lines say how long ago each was said
+- feat(doppel): the duty record, what doppel owes
+- feat(doppel): draft a focus from what the developer typed and committed
+- feat(doppel): the inventory pass and the source's own dates on facts
+- feat(doppel): tempo is cadence only; budget share and scouts follow the situation
+- feat(doppel): say what a chat message changed from what was stored
+- feat(doppel): log reads that end are allowed, and no probe reads log lines
+- feat(doppel): reduce log lines to counts and signatures before any model sees them
+- feat(doppel): bind each chat message to what it answers
+- feat(doppel): situation changes the chat can make, with their receipts
+- feat(doppel): only prompts the developer typed count as them working
+- feat(doppel): one ranking picks what doppel works on next
+- feat(doppel): raum records what it types into a pane before it does
+- feat(doppel): the situation of a project as data, with its pure rules
+- feat(doppel): who wrote a prompt is recorded at delivery; thread rows stay small
+- feat(doppel): only what the developer typed counts as them working
+- feat(doppel): facts carry their origin and model runs cannot forget a probe
+- feat(doppel): origins, receipts, reply binding and prompt authors in the store
+- feat(grid): a link button in the pane header that copies the session reference
+- feat(doppel)!: one chat for all projects, off until switched on, with a budget
+- feat(models): discover harness models at launch and name Claude's by version
+- feat(gate): review before the pull request opens; fix review findings
+- feat(settings): expose project and Doppel preferences
+- feat(usage): surface harness budgets and pane usage
+- feat(agent): recover harness state and bind Codex sessions
+- feat(doppel): integrate the preview, inbox, and project watches
+- feat(doppel): add project memory and shared harness contracts
+- feat(terminal): start and recover background harness sessions
+- feat(usage): track harness usage and budgets
+- feat(doppel): add project hydration and activity tracking
+- feat: migrate terminal grid to native Ghostty surfaces
+- feat(doppel): harness contract, backend fixes, briefing and per-project sources
+- feat(doppel): Doppel preview and usage limits
+- feat(terminal): native terminal grid, Wraith renderer, faster startup
+- feat(ui): Doppel companion in the top row and refreshed app icon
+- feat(terminal): move a harness pane into the worktree its agent enters
+- feat: review gate, screen-read agent state, overlay pane design
+
+### Fixed
+
+- fix(doppel): an unset git user.email is said as such, not as a failed git
+- fix(doppel): CI and instruction changes always ask; nothing pushes a fix before its Allow
+- fix(doppel): the docs pass may note where a project runs
+- fix(lint): pass clippy on Rust 1.100
+- fix(doppel): a note the model reworded is kept
+- fix(doppel): a typed "stop flagging X" applies at once, with Undo
+- fix(doppel): a clicked fix starts on any harness again
+- fix(doppel): a lesson's row in Settings is its text and forget, nothing more
+- fix(terminal): programs that ask for the terminal's colours get the theme's
+- perf(usage): read the first week on threads and show the last report at once
+- fix(review): find a Claude Code session started elsewhere by its id
+- fix(harness): a Codex title spinner alone no longer starts a turn
+- fix(doppel): the respond step asks in the plan's words
+- fix(doppel): a step waiting for the budget says so on its duty's line
+- fix(doppel): the Vercel check uses the documented `vercel list`
+- fix(doppel): a study finds a quiet project's Codex sessions behind busy ones
+- fix(doppel): the briefing judges each project's watches on its own
+- fix(doppel): looks resolve only what is over, and only working sessions cover
+- fix(doppel): count reflection and ideas runs as done only when they work
+- fix(doppel): keep learned mutes apart from the developer's instructions
+- fix(doppel): launch prompts start with their claim marker
+- fix(doppel): lessons carry no origin yet; that is the learning plan's
+- fix(tmux): start the tmux server in a directory that cannot be deleted
+- fix(deps): upgrade bundled SQLite and refresh yanked crate
+- fix(terminal): bring parked sessions back instead of replacing them
+
+### Other
+
+- refactor(gate): remove the review gate, the gh wrapper and the raum-ship skill
+- refactor(doppel): prompts say only what is there
+- refactor(doppel): merge lane 3 into the main line
+- refactor(doppel): merge lane 2 into the main line
+- test(doppel): check what code puts into a prompt, not its wording
+- refactor(doppel): drop the look's never-set "already followed" input
+- refactor(doppel): rank picked work by due date, then age
+- refactor(doppel): merge derived decisions and empty sections into lane 2
+- refactor(doppel): one provider table, only for parts code reads
+- refactor(doppel): merge the prompt lane into lane 2
+- refactor(doppel): leave out sections with nothing in them
+- refactor(doppel): no monthly question about what the study could not find
+- refactor(doppel): one store for how a project works
+- refactor(doppel): read what a look did from its ops
+- refactor(doppel): a message no longer leaves a check out or stops an aim
+- refactor(doppel): a lesson is a sentence with its evidence
+- refactor(doppel): the developer's corrections are their own notes
+- refactor(doppel): the model stays current by its files' digest alone
+- refactor(doppel): the study answers a checklist
+- refactor(doppel): review doppel's fixes like any branch
+- refactor(doppel): doppel's instructions in its own files
+- refactor(doppel): pin the whole update step prompt again
+- refactor(doppel): an older row's anchor session loads, ignored
+- refactor(doppel): one card a click works on; the anchor keeps what code reads
+- refactor(doppel): one frame for the work kinds' step and answer
+- refactor(doppel): merge phase 1 into lane 2; drop the unused money cap per duty
+- refactor(doppel): a tidy pass is one read-only run in the project
+- test(doppel): freeze the rules-era prompts as a third replay snapshot
+- docs(doppel): read the guide and the README against the code after phase 1
+- refactor(doppel): drop max_live from the kind specs; respond keeps its cap
+- test(tmux): check the lines across a cut byte for byte
+- refactor(doppel): the look names the CI run that covers a check
+- refactor(doppel): remove the card half of chat verdicts
+- refactor(doppel): park the git-settings snapshot guard in the publisher
+- test(tmux): read a seed cut that falls inside a line as that line
+- refactor(doppel): park the counts line at the end of the weekly message
+- refactor(doppel): park the catch-up list; one alive mark, one sentence
+- refactor(doppel): one gate for a paid duty step
+- refactor(doppel): park release recipes; the CI watch reads the newest release
+- refactor(doppel): never write to the agents' instruction files
+- refactor(doppel): park lines for the developer's own instruction files
+- refactor(doppel): park the weekly shadow run and lesson credit
+- refactor(doppel): a study counts what its passes were shown
+- refactor(doppel): the look is no longer offered know, forget and probe
+- docs(doppel): doppel keeps its own guide; AGENTS.md points there
+- refactor(doppel): remove dead and duplicated code
+- refactor(doppel): one meaning of "outside" for an origin
+- refactor(doppel): one migration 3 instead of seven
+- test(doppel): the replay keeps two snapshots, baseline and current
+- test(doppel): pin what P6.6 left for after A7
+- test(doppel): the cold-start release test, from recorded reads and no model
+- test(doppel): pin the vendor status checks to their documented flags
+- test(doppel): replay snapshot P2.1
+- test(doppel): replay snapshot P3.5, the look's schema with the focus op
+- test(doppel): a replay set and a baseline frozen from 44589c8
+- test(doppel): the held-back test builds facts with the new since_ms
+- chore: update application icon assets
+- chore(deps): upgrade Tauri to 2.12 and clear the cargo-deny advisories
+
+
 ## [0.1.23](https://github.com/andremonaco/raum/releases/tag/v0.1.23) - 2026-09-16
 
 ### Added
