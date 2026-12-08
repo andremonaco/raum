@@ -5,9 +5,9 @@
  *   [sidebar toggle] [raum brand] [companion] [recent project tabs · stack of
  *   the rest · +]                       [settings · shortcuts] [spawn harness]
  *
- * A project tab carries its project's status: counts of sessions that need
- * the user, and for the active project its diffstat bar, a square per deployment
- * environment and its pull requests' numbers (`project-status.tsx`). Every piece explains itself on hover.
+ * A project tab is its sigil and name, plus counts of the sessions that need
+ * the user; each count explains itself on hover. It is the same width
+ * selected or not: nothing shows on the selected tab only.
  * Search has no field here — ⌘F opens the spotlight with its own input.
  */
 
@@ -94,8 +94,7 @@ import { CloseGlyph } from "./terminal-grid/glyphs";
 import { Hint } from "./ui/hint";
 import { Scrollable } from "./ui/scrollable";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
-import { HARNESS_ICONS, PlusIcon, RaumMark } from "./icons";
-import { ProjectDeployMarks, ProjectDiffBar, ProjectPulls } from "./project-status";
+import { HARNESS_ICONS, PlusIcon, RaumLogo } from "./icons";
 import {
   subscribeWorktreeBranchEvents,
   subscribeWorktreeStatusEvents,
@@ -233,10 +232,18 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
     <div
       class="group relative flex h-7 items-stretch rounded-md transition-colors duration-150"
       classList={{
-        "bg-selected": props.active,
+        // The selected tab: the fill plus a neutral hairline, so it stands
+        // out on themes where `--selected` alone is a faint tint.
+        "bg-selected ring-1 ring-inset ring-border-strong": props.active,
         "hover:bg-selected/40": !props.active,
       }}
       data-project-slug={props.project.slug}
+      // One container, like a browser tab: a click anywhere on a tab that is
+      // not selected selects it. Its parts act on their own (color, settings)
+      // only once it is selected.
+      onClick={() => {
+        if (!props.active) props.onSelect();
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenuOpen(true);
@@ -248,19 +255,25 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
           <>
             {/* The color swatch owns its own Popover for quick color changes.
                 Clicking the tab text itself (when active) opens the full settings
-                dialog with color, hydration, and in-repo toggle. */}
-            <Popover open={swatchOpen()} onOpenChange={setSwatchOpen}>
+                dialog with color, hydration, and in-repo toggle. On the
+                selected tab each is its own chip and tints under the pointer,
+                like the pull-request numbers, so it shows what a click lands
+                on; on any other tab both just select it (the container's
+                click), and the tab hovers as one. */}
+            <Popover
+              open={swatchOpen()}
+              onOpenChange={(open) => setSwatchOpen(open && props.active)}
+            >
               <PopoverTrigger
                 as="button"
                 type="button"
-                class="inline-flex select-none items-center pl-2.5 pr-1 font-mono text-[13px] leading-none tabular-nums rounded-l-md transition-opacity"
+                class="ml-1 inline-flex h-5 select-none items-center self-center rounded-[4px] pl-1.5 pr-1 font-mono text-[13px] leading-none tabular-nums transition-[opacity,background-color] duration-150"
                 classList={{
-                  "opacity-100": props.active,
+                  "opacity-100 hover:bg-hover": props.active,
                   "opacity-60 group-hover:opacity-100": !props.active,
                 }}
                 style={{ color: props.project.color }}
                 aria-label={`Project sigil ${props.project.sigil} — click to edit color and sigil`}
-                onClick={(e: MouseEvent) => e.stopPropagation()}
               >
                 {props.project.sigil}
               </PopoverTrigger>
@@ -338,28 +351,21 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
 
             <button
               type="button"
-              class="flex items-center pl-0.5 pr-2 text-xs transition-colors"
+              class="mr-0.5 flex h-5 items-center self-center rounded-[4px] pl-1 pr-1.5 text-xs transition-colors duration-150"
               classList={{
-                "text-foreground font-medium": props.active,
+                "text-foreground font-medium hover:bg-hover": props.active,
                 "text-muted-foreground group-hover:text-foreground": !props.active,
               }}
               onClick={() => {
-                if (props.active) {
-                  setSettingsOpen(true);
-                } else {
-                  props.onSelect();
-                }
+                if (props.active) setSettingsOpen(true);
               }}
             >
               <span class="truncate">{props.project.name || props.project.slug}</span>
             </button>
 
-            {/* The project's status, each piece explained by its tooltip.
-                Siblings of the name button, not children: the marks are
-                buttons of their own. Sessions that need the user are counts
-                (never marks — marks are pipelines); diffstat, deployments and
-                pull requests stream for the active project only. */}
-            <span class="flex items-center gap-2 pr-2.5">
+            {/* Counts of the sessions that need the user, each explained by
+                its tooltip. Siblings of the name button, not children. */}
+            <span class="flex items-center gap-2 pr-1">
               <Show when={waitingForProject() > 0}>
                 <Hint
                   label={`${waitingForProject()} session${waitingForProject() === 1 ? " is" : "s are"} waiting for your input`}
@@ -376,28 +382,24 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
                   {unreadCompletedForProj()}
                 </Hint>
               </Show>
-              <Show when={props.active}>
-                <ProjectDiffBar projectSlug={props.project.slug} />
-                <ProjectDeployMarks projectSlug={props.project.slug} />
-                <ProjectPulls projectSlug={props.project.slug} />
-              </Show>
             </span>
 
-            {/* Shelve the project in "Other projects" while its sessions keep running. */}
-            <Show when={props.active}>
-              <button
-                type="button"
-                aria-label={`Hide ${props.project.name || props.project.slug}`}
-                data-testid={`hide-project-${props.project.slug}`}
-                class="mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onHide();
-                }}
-              >
-                <CloseGlyph />
-              </button>
-            </Show>
+            {/* Shelve the project in "Other projects" while its sessions keep
+                running. Always in the layout, so selecting a tab does not
+                resize it; shown, and clickable, on the selected tab only. */}
+            <button
+              type="button"
+              aria-label={`Hide ${props.project.name || props.project.slug}`}
+              data-testid={`hide-project-${props.project.slug}`}
+              class="mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+              style={{ visibility: props.active ? "visible" : "hidden" }}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onHide();
+              }}
+            >
+              <CloseGlyph />
+            </button>
           </>
         }
       >
@@ -414,11 +416,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
             style={{ color: props.project.color }}
             aria-label={props.project.name || props.project.slug}
             onClick={() => {
-              if (props.active) {
-                setSettingsOpen(true);
-              } else {
-                props.onSelect();
-              }
+              if (props.active) setSettingsOpen(true);
             }}
           >
             {props.project.sigil}
@@ -989,8 +987,13 @@ export const TopRow: Component = () => {
           ref={(el) => (leftSectionRef = el)}
           class="flex items-center gap-1.5 justify-self-start pl-[72px]"
         >
-          <RaumMark
-            class="size-4 shrink-0 cursor-default text-foreground-subtle"
+          {/* The app icon in small: the 3D mark on its tile, as the dock
+              preview in Settings draws it. A click opens Settings. */}
+          <button
+            type="button"
+            aria-label="Settings"
+            class="focus-ring flex size-6 shrink-0 cursor-default items-center justify-center rounded-md border border-border bg-gradient-to-br from-card to-background shadow-sm transition-colors duration-150 hover:border-border-strong"
+            onClick={() => openAppSettings()}
             onContextMenu={(e) => {
               // Right-click the brand logo to open the WebView devtools.
               // Global contextmenu suppressor still owns regular right-clicks
@@ -1003,7 +1006,9 @@ export const TopRow: Component = () => {
                 console.warn("open_devtools invoke failed", err);
               });
             }}
-          />
+          >
+            <RaumLogo class="size-3.5" />
+          </button>
           <button
             type="button"
             aria-label="Toggle sidebar"

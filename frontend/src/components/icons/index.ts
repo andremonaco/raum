@@ -19,7 +19,7 @@ import { LoaderIcon } from "./loader";
 import { OpenCodeIcon } from "./opencode";
 import { PlayIcon } from "./play";
 import { PlusIcon } from "./plus";
-import { RaumLogo, RaumMark } from "./raum-logo";
+import { RaumLogo } from "./raum-logo";
 import { SearchIcon } from "./search";
 import { ShellIcon } from "./shell";
 import { TriangleAlertIcon } from "./triangle-alert";
@@ -47,7 +47,6 @@ export {
   PlayIcon,
   PlusIcon,
   RaumLogo,
-  RaumMark,
   SearchIcon,
   ShellIcon,
   TriangleAlertIcon,

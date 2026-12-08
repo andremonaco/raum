@@ -21,29 +21,3 @@ export const RaumLogo = (props: ComponentProps<"span">) => {
     </span>
   );
 };
-
-/**
- * The flat mark, in the current text colour: the same glyph at the app icon's
- * proportions, without the 3D body. For chrome that sits among line icons (the
- * top row), where the render reads as a foreign object.
- */
-export const RaumMark = (props: ComponentProps<"svg">) => (
-  <svg
-    xmlns="http://www.w3.org/2000/svg"
-    viewBox="0 0 100 100"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="12"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-    aria-hidden="true"
-    {...props}
-  >
-    <g transform="translate(50 50) rotate(10) scale(0.8) translate(-50 -50) translate(100 0) scale(-1 1)">
-      <rect x="6" y="6" width="88" height="88" />
-      <line x1="94" y1="6" x2="6" y2="50" />
-      <line x1="94" y1="6" x2="6" y2="94" />
-      <line x1="94" y1="6" x2="50" y2="94" />
-    </g>
-  </svg>
-);

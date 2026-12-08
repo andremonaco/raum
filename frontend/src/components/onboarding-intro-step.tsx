@@ -15,7 +15,7 @@
 
 import { Component, For, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { HARNESS_ICONS, type HarnessIconKind } from "./icons";
-import { RaumMark } from "./icons/raum-logo";
+import { RaumLogo } from "./icons/raum-logo";
 
 const TOPBAR_HARNESSES: HarnessIconKind[] = ["claude-code", "codex", "opencode"];
 const PANE_HARNESSES: HarnessIconKind[] = ["claude-code", "codex", "opencode", "shell"];
@@ -115,7 +115,7 @@ export const OnboardingIntroStep: Component = () => {
     <div data-testid="onboarding-intro">
       <div class="raum-mock" aria-hidden="true">
         <div class="raum-mock__topbar">
-          <RaumMark class="raum-mock__logo" />
+          <RaumLogo class="raum-mock__logo" />
           <For each={TOPBAR_HARNESSES}>
             {(kind) => {
               const Icon = HARNESS_ICONS[kind];
