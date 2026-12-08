@@ -67,7 +67,11 @@ use crate::state::AppHandleState;
 /// milestone, every install still carrying a pre-0.1.13 tmux server has long
 /// since rebooted. If that turns out to be optimistic, moving this constant is
 /// a deliberate, reviewable act — which is the point.
-pub const REMOVE_AT_VERSION: &str = "0.2.0";
+///
+/// Moved from 0.2.0 on 2026-12-08: 0.2.0 shipped the native terminal grid, and
+/// the release was kept to the code its signed dry run had built. The deletion
+/// is due right after it.
+pub const REMOVE_AT_VERSION: &str = "0.3.0";
 
 /// Whether the one-time restart prompt should be shown.
 #[derive(Debug, Clone, Serialize)]
@@ -221,7 +225,7 @@ mod tests {
     /// Expiry guard for the whole module.
     ///
     /// Migration code is easy to add and easy to forget, and a `TODO: remove
-    /// after 0.2.0` is invisible the day it matters. This makes the deadline
+    /// after 0.3.0` is invisible the day it matters. This makes the deadline
     /// mechanical: the release that bumps `src-tauri/Cargo.toml` to
     /// [`super::REMOVE_AT_VERSION`] or beyond fails here, and the only way to
     /// green the build is to do the deletion listed in the module docs.
