@@ -20,10 +20,10 @@ function renderHandle() {
   return { handle, capture, width, onCommit };
 }
 
-function pointer(handle: HTMLElement, type: string, clientX: number) {
+function pointer(handle: HTMLElement, type: string, clientX: number, buttons = 1) {
   fireEvent(
     handle,
-    Object.assign(new MouseEvent(type, { bubbles: true, clientX }), { pointerId: 1 }),
+    Object.assign(new MouseEvent(type, { bubbles: true, clientX, buttons }), { pointerId: 1 }),
   );
 }
 
@@ -41,6 +41,21 @@ describe("sidebar resize handle", () => {
     pointer(handle, "lostpointercapture", 250);
     expect(width()).toBe(240);
     expect(onCommit).toHaveBeenCalledExactlyOnceWith(240);
+  });
+
+  it("ends the drag at its last width when the release never arrived", async () => {
+    const { handle, width, onCommit } = renderHandle();
+    pointer(handle, "pointerdown", 290);
+    pointer(handle, "pointermove", 340);
+    await waitFor(() => expect(width()).toBe(330));
+
+    // The pointer comes back with no button held: the release was lost.
+    pointer(handle, "pointermove", 200, 0);
+    expect(width()).toBe(330);
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith(330);
+
+    pointer(handle, "pointermove", 100, 0);
+    expect(width()).toBe(330);
   });
 
   it("restores the original width on cancellation and supports arrow keys", async () => {

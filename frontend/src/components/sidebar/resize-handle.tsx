@@ -26,9 +26,18 @@ export const ResizeHandle: Component<ResizeHandleProps> = (handleProps) => {
     handleProps.onDragChange(true);
   };
 
-  const onPointerMove = (ev: PointerEvent) => {
+  const onPointerMove = (ev: PointerEvent & { currentTarget: HTMLDivElement }) => {
     const active = drag;
     if (!active || active.pointerId !== ev.pointerId) return;
+    // The button is up but no `pointerup` came: the release went to the
+    // native grid, which lies over the webview right of the handle. Without
+    // this the handle would keep the pointer and the sidebar would follow
+    // it with no button held. The drag ends at the last width it had.
+    if ((ev.buttons & 1) === 0) {
+      finishDrag(active.width, true);
+      ev.currentTarget.releasePointerCapture?.(ev.pointerId);
+      return;
+    }
     active.width = clamp(active.startWidth + ev.clientX - active.startX);
     if (frame !== null) return;
     frame = requestAnimationFrame(() => {
