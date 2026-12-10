@@ -20,6 +20,7 @@
       "objc2-foundation@0.3.2",
       "objc2-osa-kit@0.3.2",
       "objc2-quartz-core@0.3.2",
+      "objc2-uniform-type-identifiers@0.3.2",
       "objc2-user-notifications@0.3.2",
       "objc2-web-kit@0.3.2"
     ]

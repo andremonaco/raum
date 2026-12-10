@@ -73,7 +73,10 @@ fn ticks(bytes: &[u8]) -> Vec<u64> {
 /// (`tick` | `104675`, `tick1006` | `76`): a program printing faster than
 /// tmux reads blocks mid-write on a full pty. The capture's last row, where
 /// the cursor is, then holds only the start of a line whose rest opens the
-/// stream, so neither side can be read on its own.
+/// stream, so neither side can be read on its own. A line may end in more
+/// than one CR: when the full pty takes the CR of a translated LF but not
+/// the LF, macOS writes the CR again with it (`tick40005\r\r\n`), which a
+/// terminal shows as one line break.
 fn lines_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<String> {
     assert_eq!(
         seed.modes.cursor_y + 1,
@@ -84,7 +87,7 @@ fn lines_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<String> {
     let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     String::from_utf8_lossy(&[rows, &after[..whole]].concat())
         .split_terminator('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .map(|line| line.trim_end_matches('\r').to_string())
         .skip_while(|line| !line.starts_with("tick"))
         .collect()
 }
@@ -120,8 +123,9 @@ fn around_the_cut(seed: &PaneSeed, after: &[u8]) -> String {
 /// The seam check on cuts made by hand, on a 3-row screen with the cursor
 /// on its last row: cuts between two lines, inside the word, inside the
 /// number, before the CR and between CR and LF each read as the lines they
-/// split. A line lost or sent twice at the seam, a split line's start sent
-/// again, or a line break sent twice does not.
+/// split, and so does a CR the pty wrote twice. A line lost or sent twice at
+/// the seam, a split line's start sent again, or a line break sent twice
+/// does not.
 #[test]
 fn reading_across_a_cut_joins_a_split_line_and_catches_an_inexact_cut() {
     let read = |rows: &str, after: &str| {
@@ -143,6 +147,7 @@ fn reading_across_a_cut_joins_a_split_line_and_catches_an_inexact_cut() {
         ("tick8\ntick9\ntick1\n", "0\r\ntick11\r\n"),
         ("tick7\ntick8\ntick9\n", "\r\ntick10\r\n"),
         ("tick7\ntick8\ntick9\n", "\ntick10\r\ntick1"),
+        ("tick7\ntick8\n\n", "tick9\r\ntick10\r\r\ntick11\r\n"),
     ] {
         assert_eq!(read(rows, after), Ok(()), "{rows:?} | {after:?}");
     }
