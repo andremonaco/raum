@@ -58,7 +58,7 @@ jobs:
       released: ${{ steps.release-plz.outputs.releases_created }}
       releases: ${{ steps.release-plz.outputs.releases }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -66,7 +66,7 @@ jobs:
         with:
           toolchain: stable
       - id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
         env:
@@ -123,7 +123,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Check out the commit release-plz tagged, not the branch HEAD,
           # so the bundler sees the version strings that were released. A
@@ -165,7 +165,7 @@ jobs:
       # This cache: SwiftPM's dependency state only (the MSDisplayLink
       # checkout). Ghostty is built from source below, not cached.
       - name: cache SwiftPM dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
@@ -230,7 +230,7 @@ jobs:
       # after the build, before the steps below could check the bundle. They
       # verify it, notarize the DMG and then upload, with tauri-action's
       # asset names.
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           # macOS Developer ID signing + notarization via the App Store
           # Connect API key path. APPLE_API_KEY_PATH is set by the
@@ -398,7 +398,7 @@ jobs:
 
       - name: hand the assets to the upload job
         if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: raum-release-${{ matrix.target.name }}
           path: ${{ env.ASSETS_DIR }}
@@ -407,7 +407,7 @@ jobs:
 
       - name: keep the dry-run DMG
         if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: raum-dry-run-${{ matrix.target.name }}
           path: target/${{ matrix.target.triple }}/release/bundle/dmg/*.dmg
@@ -441,12 +441,12 @@ jobs:
     timeout-minutes: 20
     steps:
       # Only for scripts/native-load.sh; the app under test is the artifact.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # raum-release-macos-x86_64 in a release, raum-dry-run-macos-x86_64 in
       # a dry run; both hold the DMG.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: raum-*-macos-x86_64
           path: intel
@@ -507,7 +507,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: raum-release-*
           path: assets
@@ -670,14 +670,14 @@ jobs:
       # path with the tap token configured).
       - name: checkout raum at release tag
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
       - name: checkout tap
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: andremonaco/homebrew-raum
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
