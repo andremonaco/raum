@@ -1,8 +1,9 @@
 import type { ComponentProps, ValidComponent } from "solid-js";
-import { mergeProps, splitProps } from "solid-js";
+import { createSignal, mergeProps, onCleanup, splitProps } from "solid-js";
 import { DropdownMenu as DropdownMenuPrimitive } from "@kobalte/core/dropdown-menu";
 
 import { cx } from "~/lib/cva";
+import { onGridPress } from "~/lib/gridPress";
 
 export const DropdownMenuPortal = DropdownMenuPrimitive.Portal;
 
@@ -15,8 +16,31 @@ export const DropdownMenu = (props: DropdownMenuProps) => {
     },
     props,
   );
+  const [, rest] = splitProps(merge, ["open", "onOpenChange"]);
 
-  return <DropdownMenuPrimitive data-slot="dropdown-menu" {...merge} />;
+  // Open state is held here so a press on the native grid can close the menu:
+  // the grid is drawn above the webview, so Kobalte never sees that press
+  // (`gridPress.ts`).
+  const [ownOpen, setOwnOpen] = createSignal(props.defaultOpen ?? false);
+  const open = () => props.open ?? ownOpen();
+  const setOpen = (next: boolean) => {
+    setOwnOpen(next);
+    props.onOpenChange?.(next);
+  };
+  const closeOnGridPress = () => {
+    if (open()) setOpen(false);
+  };
+  // oxlint-disable-next-line solid/reactivity
+  onCleanup(onGridPress(closeOnGridPress));
+
+  return (
+    <DropdownMenuPrimitive
+      data-slot="dropdown-menu"
+      {...rest}
+      open={open()}
+      onOpenChange={setOpen}
+    />
+  );
 };
 
 export type DropdownMenuTriggerProps<T extends ValidComponent = "div"> = ComponentProps<
