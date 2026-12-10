@@ -64,7 +64,7 @@ import { useKeymap } from "../lib/keymapContext";
 import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
 import { toggleSidebarHidden } from "../lib/sidebarVisibility";
-import { setPreviewOnboarding } from "../lib/devOnboardingPreview";
+import { doppelSpaceOpen } from "../lib/doppelSpace";
 import { AddProjectModal } from "./add-project-modal";
 import { Doppel } from "./doppel";
 import { KeymapSettingsModal } from "./keymap-settings-modal";
@@ -1052,6 +1052,9 @@ export const TopRow: Component = () => {
             </svg>
           </button>
           <div aria-hidden="true" class="ml-1 h-4 w-px shrink-0 bg-border" />
+          {/* doppel's tab, ahead of the projects: it speaks for all of them,
+              and its space takes the grid area the way a project's grid does. */}
+          <Doppel />
         </div>
 
         {/* CENTER — project tabs (scrollable), packed to the left so they
@@ -1088,7 +1091,7 @@ export const TopRow: Component = () => {
                 {(project) => (
                   <ProjectTab
                     project={project}
-                    active={activeProjectSlug() === project.slug}
+                    active={!doppelSpaceOpen() && activeProjectSlug() === project.slug}
                     compact={compactTabs()}
                     onSelect={() => selectProject(project.slug)}
                     onRemove={() => setConfirmRemove(project)}
@@ -1204,7 +1207,7 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — broadcast status, doppel (app handles), spawn icons */}
+        {/* RIGHT — broadcast status, spawn icons */}
         <div data-tauri-drag-region class="flex items-center gap-1.5 justify-self-end">
           {/* Synchronize input (broadcast) is toggled from the keymap; the
               chip only exists while it is ON so mirrored keystrokes are never
@@ -1221,20 +1224,6 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
-          {/* While doppel is off or watches nothing, its popover holds the
-              app's own handles: settings, shortcuts, and in dev the onboarding
-              replay. Its chat has a gear to Settings instead, where the
-              shortcuts are a button in the header. */}
-          <Doppel
-            actions={[
-              { label: "Settings", onSelect: () => openAppSettings() },
-              { label: "Keyboard shortcuts", onSelect: () => setKeymapSettingsOpen(true) },
-              ...(import.meta.env.DEV
-                ? [{ label: "Replay onboarding (dev)", onSelect: () => setPreviewOnboarding(true) }]
-                : []),
-            ]}
-          />
-          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
           <For each={SPAWN_DEFS}>
             {(def) => {
               const Icon = HARNESS_ICONS[def.kind];

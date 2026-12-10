@@ -4,8 +4,8 @@
  *
  *   • the `doppel-changed` listener, and every project's view kept loaded
  *     (the face speaks for all of them),
- *   • the `open-doppel` shortcut (opens the chat with the cursor in the
- *     message box),
+ *   • the `open-doppel` shortcut (shows doppel's space with the cursor in
+ *     the message box, or goes back to the terminals),
  *   • the face's reactions: it perks up when something urgent arrives,
  *     cheers when something was handled, and points an agent off when a fix
  *     starts,
@@ -22,7 +22,7 @@
  *     as it is the active project, and its result arrives as a toast with
  *     the face reacting, instead of a list appearing in silence.
  *
- * The face itself is `doppel.tsx`, the chat `doppel-chat.tsx`.
+ * The face and its space are `doppel.tsx`, the chat `doppel-chat.tsx`.
  */
 
 import {
@@ -47,6 +47,7 @@ import {
   type DoppelToastPick,
   type DoppelView,
   allDoppelViews,
+  closeDoppelInbox,
   doppelArrivals,
   doppelBriefingLines,
   doppelBriefingDue,
@@ -426,8 +427,13 @@ export const DoppelRoot: Component = () => {
     }
   });
 
-  // The shortcut opens the chat with the cursor in the message box.
+  // The shortcut shows doppel's space with the cursor in the message box,
+  // and pressed there, goes back to the terminals.
   useKeymapAction("open-doppel", () => {
+    if (doppelInbox().open) {
+      closeDoppelInbox();
+      return;
+    }
     if (!doppelView(activeProjectSlug())) return;
     openDoppelInbox({ focusComposer: true });
   });

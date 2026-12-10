@@ -197,9 +197,10 @@ its title.
 
 ## The face
 
-doppel's face is the x² at the right end of the top row: a chunky x with eyes
-at its crossing and a small 2 worn as a cap. It speaks for every project, and
-its posture is doppel's state:
+doppel's face is the x² at the head of the top row, right after the divider
+and before the project tabs: a chunky x with eyes at its crossing and a small
+2 worn as a cap. It is doppel's tab. It speaks for every project, and its
+posture is doppel's state:
 
 | Face                | Meaning |
 | ------------------- | ------- |
@@ -217,8 +218,12 @@ with a push when a fix starts. With reduced motion it holds one still pose
 per state and does not react. Its tooltip carries the status words, such as
 "all quiet · 2 new in other projects".
 
-Click it for the **chat**; ⌘⇧L (`open-doppel`, rebindable) opens it with the
-cursor in the message box. Something new always keeps the face perked up,
+Click it for **doppel's space**: the chat fills the grid area in place of the
+terminals, the way a project tab shows its grid, and the face shows as the
+selected tab. Clicking the face again, a project tab, a worktree or a pane
+(any navigation) goes back to the terminals, and so does spawning a harness.
+⌘⇧L (`open-doppel`, rebindable) opens it with the cursor in the message box,
+and pressed there goes back. Settings opened from the space open over it. Something new always keeps the face perked up,
 even while doppel is busy. Replies, investigation reports and health-check
 requests count as new, not only cards.
 
@@ -280,7 +285,7 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   quiet **⋯** menu beside the message: **Reply**, the recommended action
   with what it costs ("Investigate · read-only"), the others, and **Mark
   done**, **Remind me tomorrow**, **Dismiss** and **Dismiss — it's wrong**.
-  **Details** unfolds the evidence, an investigation's report and the exact text an agent would be told. A
+  **More details** unfolds the evidence, an investigation's report and, folded once more, the exact text an agent would be told. A
   card a session is working on says so, with **Show the session**. A card
   from a look doppel started on its own has **Why this?**, which says what
   it picked and why.
@@ -304,14 +309,21 @@ are the answers under a question doppel asks. Everything it has to say is a mess
 - **The briefing** from your last return, and once the note on what doppel
   costs.
 
-What still waits for you is **pinned** above the conversation with a count;
-a click brings the next one into view, however far up it is. While doppel
+The conversation runs in a column of reading width. Where the space is wide
+enough, a **panel** stands beside it: doppel itself, large and alive, with
+its status words; **Needs you**, everything that still waits for you, a
+click bringing it into view however far up it is; **Projects**, each with
+its status words, a click addressing your next message to it (`@project`);
+and **What doppel does**, one line each on what it watches, reads,
+investigates and fixes, what waits for your click and how it learns.
+Narrower, a header carries the face and the status words, and what waits
+for you is **pinned** above the conversation with a count; a click brings
+the next one into view. While doppel
 works, the conversation ends in its typing dots with what it is doing.
 
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. It opens from the face and closes on a
-press anywhere outside it, a terminal included. What you write goes to the
+its project, in the project's colour. What you write goes to the
 active project. Start a message with **@** and a project's name to send it there
 (`@my-app is the release ready?`; an **@** at the start opens the list of
 projects), or with **@all** for all your projects; a name later in the text
@@ -434,7 +446,8 @@ an investigation, an answer, a look or a step in something it follows, a
 scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
-next to the face stays readable; the chat's header shows the activity
+next to the face stays readable; the chat's header (its panel, where there is
+room) shows the activity
 anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
 Quitting raum stops everything doppel runs in the background (looks,
@@ -1972,7 +1985,7 @@ session is still working waits for its turn to end, as always.
 
 **Settings → doppel** has the global switch, desktop notifications, the
 harness, the budget and the projects with a switch each. The gear in the
-chat's header opens it. Everything else is said in the
+chat's header or panel opens it. Everything else is said in the
 chat or, for the advanced settings, set in `config.toml`.
 
 ```toml
@@ -2206,7 +2219,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
-- `frontend/src/components/doppel.tsx` (the face and its popover),
+- `frontend/src/components/doppel.tsx` (the face, doppel's tab, and its
+  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown),
   `doppel-chat.tsx` (the chat), `doppel-samples.tsx` (Show examples, a
   popover never posted to the chat), `settings-modal/doppel.tsx` and
   `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`

@@ -1,7 +1,11 @@
 /**
- * doppel's chat: the whole of it, opened from the face in the top row, the
- * `open-doppel` shortcut or a toast. One conversation, the way a messenger
- * shows one: you write on the right, doppel on the left.
+ * doppel's chat: the whole of doppel's space, shown in place of the grid from
+ * the face in the top row, the `open-doppel` shortcut or a toast. One
+ * conversation, the way a messenger shows one: you write on the right,
+ * doppel on the left, in a column of reading width. Where the space is wide
+ * enough, a panel beside it shows doppel itself, large and alive, what waits
+ * for you, the projects it speaks for (a click addresses one) and what it
+ * can do; narrower, a header and a pinned line say the same in short.
  *
  * It is bubbles only, back and forth: no suggestions, and no buttons except
  * the answers under a question doppel asks (Allow / Not this one). Everything doppel has to say is a message in it: what it
@@ -135,7 +139,6 @@ import { openSettingsSection } from "../lib/settingsNav";
 import { DoppelFigure } from "./doppel-figure";
 import { DoppelSamples, type DoppelSamplesShown } from "./doppel-samples";
 import {
-  DOPPEL_SECTION_LABEL as SECTION_LABEL,
   DoppelBriefingView,
   DoppelDisclaimer,
   DoppelElapsed,
@@ -169,6 +172,37 @@ const NEAR_END_PX = 64;
 const NEAR_TOP_PX = 40;
 /** Messages a page holds. */
 const PAGE = 40;
+/** From this width on, doppel's panel stands beside the conversation. */
+const WIDE_PX = 960;
+
+/** What doppel does, as its panel says it: one line each, in the order the
+ *  work goes. Nothing here is a setting; Settings → doppel holds those. */
+const DOPPEL_ABILITIES: readonly { what: string; how: string }[] = [
+  {
+    what: "Watches",
+    how: "Failing CI, reviews waiting on you, security alerts, deployments, new issues and dependency updates.",
+  },
+  {
+    what: "Reads your sessions",
+    how: "What your agents finish with, so work left half done does not get lost.",
+  },
+  {
+    what: "Investigates",
+    how: "Digs into a finding on the stronger model and reports back here.",
+  },
+  {
+    what: "Fixes",
+    how: "In a fresh worktree, never in your checkout. raum pushes a fix only after you allow it.",
+  },
+  {
+    what: "Asks first",
+    how: "Anything that changes code, runs a command against your infrastructure or uses the stronger model waits for your click.",
+  },
+  {
+    what: "Learns",
+    how: "From your clicks and replies. Tell it what to stop flagging, or @ a project to talk about it.",
+  },
+];
 
 /** The usage bar's fill, in the tones of the sidebar's usage meters. */
 const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
@@ -181,7 +215,7 @@ const ICON_BUTTON =
   "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring";
 const LINK = "underline decoration-dotted underline-offset-2 hover:text-foreground focus-ring";
 const CODE_BLOCK =
-  "max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-sunken px-2 py-1.5 font-mono text-[11px] leading-snug";
+  "max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-foreground";
 
 const GearGlyph: Component = () => (
   <svg
@@ -214,13 +248,21 @@ const SendGlyph: Component = () => (
   </svg>
 );
 
+/** Settings → doppel, over the space: closing Settings comes back here. */
 function openDoppelSettings(): void {
-  closeDoppelInbox();
   openSettingsSection("doppel");
 }
 
 // A name may hold dots and dashes, but does not end in one: "@my-app." at
 // the end of a sentence names `my-app`.
+
+/** What a card is, in a word, and where in the work it sits: "Loose end in
+ *  build", "Risk in operate, investigated". */
+export function doppelCardKindLine(item: DoppelItem): string {
+  const kind = DOPPEL_KIND_LABEL[item.kind];
+  const line = `${kind.charAt(0).toUpperCase()}${kind.slice(1)} in ${doppelStage(item)}`;
+  return item.research ? `${line}, investigated` : line;
+}
 
 /** The start of `text` on one line, at most `max` characters. */
 function firstChars(text: string, max: number): string {
@@ -264,7 +306,7 @@ const Inline: Component<{ text: string; projects?: readonly ProjectListItem[] }>
 /** What a row of the conversation shows: a timeline entry, or one of the
  *  things only this opening of the chat has (the briefing, the one-time
  *  note on what doppel costs). */
-type Row = { tail: boolean; head: boolean; day: string | null } & (
+type Row = { tail: boolean; head: boolean; tag: boolean; day: string | null } & (
   | DoppelEntry
   | { kind: "briefing"; key: string; atMs: number; slug: string; briefing: DoppelBriefing }
   | { kind: "intro"; key: string; atMs: number; slug: string }
@@ -272,7 +314,7 @@ type Row = { tail: boolean; head: boolean; day: string | null } & (
 
 type RowSeed = Row extends infer R
   ? R extends Row
-    ? Omit<R, "tail" | "head" | "day">
+    ? Omit<R, "tail" | "head" | "tag" | "day">
     : never
   : never;
 
@@ -295,20 +337,21 @@ const Bubble: Component<{
   /** A quiet line under it: the answer a question got. */
   note?: JSX.Element;
 }> = (p) => (
-  <div classList={{ "pr-4": p.side === "doppel", "pl-12": p.side === "user" }}>
+  <div classList={{ "pr-[10%]": p.side === "doppel", "pl-[18%]": p.side === "user" }}>
     <div class="flex items-end gap-1.5" classList={{ "flex-row-reverse": p.side === "user" }}>
       <Show when={p.side === "doppel"}>
-        <span class="mb-0.5 flex size-5 shrink-0 items-center justify-center text-foreground">
+        <span class="mb-0.5 flex size-6 shrink-0 items-center justify-center text-foreground">
           <Show when={p.tail}>
-            <DoppelFigure class="size-5" mood="idle" still />
+            <DoppelFigure class="size-6" mood="idle" still />
           </Show>
         </span>
       </Show>
       <div
         class="doppel-bubble min-w-0"
-        classList={{ "flex-1": p.wide }}
+        classList={{ "flex-1 max-w-[600px]": p.wide }}
         data-side={p.side}
         data-tail={p.tail ? "" : undefined}
+        data-wide={p.wide ? "" : undefined}
       >
         {p.children}
       </div>
@@ -330,12 +373,12 @@ const Bubble: Component<{
       </Show>
     </div>
     <Show when={p.choices}>
-      <div class="mt-1.5 flex flex-wrap gap-1.5 pl-[26px]" data-testid="doppel-choices">
+      <div class="mt-1.5 flex flex-wrap gap-1.5 pl-[30px]" data-testid="doppel-choices">
         {p.choices}
       </div>
     </Show>
     <Show when={p.note}>
-      <p class="mt-1 pl-[26px] text-[11px] text-muted-foreground" data-testid="doppel-outcome">
+      <p class="mt-1 pl-[30px] text-[11px] text-muted-foreground" data-testid="doppel-outcome">
         {p.note}
       </p>
     </Show>
@@ -566,29 +609,39 @@ const CardBubble: Component<{
         </div>
       )}
     >
-      <p class={`flex items-center gap-1 ${SECTION_LABEL}`}>
+      {/* What it is, in a word, then the finding: a headline and why it
+          matters, the way a friend would say it. */}
+      <p
+        class="flex items-center gap-1.5 text-[12px] leading-none text-muted-foreground"
+        data-testid="doppel-card-kind"
+      >
         <Show when={p.item.kind === "risk" && live()}>
-          <TriangleAlertIcon class="size-3 shrink-0 text-warning" />
+          <TriangleAlertIcon class="size-3.5 shrink-0 text-warning" />
         </Show>
-        <span class="min-w-0 truncate">
-          {doppelStage(p.item)} · {DOPPEL_KIND_LABEL[p.item.kind]}
-          <Show when={p.item.research}> · investigated</Show>
-        </span>
+        <span class="min-w-0 truncate">{doppelCardKindLine(p.item)}</span>
       </p>
-      <p class="mt-0.5 font-medium">{p.item.title}</p>
-      <p class="mt-0.5 text-muted-foreground" classList={{ "line-clamp-3": !open() }}>
+      <p class="mt-1.5 text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
+        {p.item.title}
+      </p>
+      <p
+        class="mt-1 leading-relaxed text-foreground-subtle"
+        classList={{ "line-clamp-3": !open() }}
+      >
         {p.item.why}
       </p>
 
       <Show when={working()}>
         {(line) => (
-          <p class="mt-1.5 flex items-center gap-1.5 text-[12px]" data-testid="doppel-working">
+          <p
+            class="mt-2.5 flex items-center gap-2 rounded-lg bg-canvas/60 px-2.5 py-1.5 text-[12.5px]"
+            data-testid="doppel-working"
+          >
             <Show
               when={p.item.status !== "landed"}
-              fallback={<CheckIcon class="size-3 shrink-0 text-muted-foreground" />}
+              fallback={<CheckIcon class="size-3.5 shrink-0 text-muted-foreground" />}
             >
               <LoaderIcon
-                class="size-3 shrink-0 motion-safe:animate-spin"
+                class="size-3.5 shrink-0 motion-safe:animate-spin"
                 classList={{ "text-success": p.item.status === "claimed" }}
               />
             </Show>
@@ -597,7 +650,7 @@ const CardBubble: Component<{
               <Show when={p.item.fixBranch}>
                 {(branch) => (
                   <span
-                    class="font-mono text-[11px] text-muted-foreground"
+                    class="font-mono text-[11.5px] text-muted-foreground"
                     data-testid="doppel-fix-branch"
                   >
                     {" "}
@@ -614,7 +667,7 @@ const CardBubble: Component<{
       {/* Where the work went: the fix's pull request, with its checks. */}
       <Show when={p.item.pr}>
         {(pr) => (
-          <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-pr">
+          <p class="mt-2 text-[12.5px] text-muted-foreground" data-testid="doppel-pr">
             <button
               type="button"
               class={LINK}
@@ -637,7 +690,7 @@ const CardBubble: Component<{
           keeps a short reminder until the next attempt. */}
       <Show when={live() && p.item.fixFailedAtMs}>
         {(at) => (
-          <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-fix-failed">
+          <p class="mt-2 text-[12.5px] text-muted-foreground" data-testid="doppel-fix-failed">
             The last fix could not start (
             {doppelAge(at(), p.now) === "now" ? "just now" : `${doppelAge(at(), p.now)} ago`}); see
             above for why.
@@ -647,7 +700,7 @@ const CardBubble: Component<{
 
       <Show when={why() && p.item.because}>
         {(because) => (
-          <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-why">
+          <p class="mt-2 text-[12.5px] text-muted-foreground" data-testid="doppel-why">
             Picked on its own: {because().replace(/[.\s]+$/, "")}.
           </p>
         )}
@@ -658,7 +711,7 @@ const CardBubble: Component<{
         fallback={
           <Show when={live() && !p.item.fixNotNow && doppelRecommendation(p.item, p.view)}>
             {(line) => (
-              <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-recommends">
+              <p class="mt-2 text-[12.5px] text-muted-foreground" data-testid="doppel-recommends">
                 {line()}
               </p>
             )}
@@ -666,7 +719,7 @@ const CardBubble: Component<{
         }
       >
         {(question) => (
-          <p class="mt-1.5 text-[12px]" data-testid="doppel-fix-question">
+          <p class="mt-2.5 text-[13.5px] text-foreground" data-testid="doppel-fix-question">
             {question()}
           </p>
         )}
@@ -674,15 +727,17 @@ const CardBubble: Component<{
 
       <Show when={open()}>
         <div
-          class="mt-2 space-y-1.5 text-[12px] text-muted-foreground"
+          class="mt-3 space-y-3 border-t border-border-subtle pt-3 text-[13px] text-foreground-subtle"
           data-testid="doppel-details"
         >
-          <Show when={p.item.note}>{(note) => <p>{note()}</p>}</Show>
+          <Show when={p.item.note}>{(note) => <p class="leading-relaxed">{note()}</p>}</Show>
+          {/* What it saw: quotes, places and links, each on its own line
+              against a quiet rule, read as a list rather than as code. */}
           <Show when={p.item.evidence.length > 0}>
-            <ul class="space-y-1">
+            <ul class="space-y-1.5" aria-label="What doppel saw">
               <For each={p.item.evidence}>
                 {(e) => (
-                  <li class="break-words rounded-lg bg-surface-sunken px-2 py-1 font-mono text-[11px]">
+                  <li class="break-words border-l-2 border-border-strong pl-2.5 text-[12.5px] leading-relaxed">
                     <Show when={doppelEvidenceUrl(e)} fallback={e}>
                       {(url) => (
                         <button
@@ -703,7 +758,7 @@ const CardBubble: Component<{
           <Show when={p.item.research}>
             {(report) => (
               <p
-                class="whitespace-pre-wrap rounded-lg bg-surface-sunken px-2 py-1.5"
+                class="whitespace-pre-wrap rounded-xl bg-canvas/60 px-3 py-2.5 leading-relaxed text-foreground"
                 data-testid="doppel-research"
               >
                 {report()}
@@ -713,45 +768,52 @@ const CardBubble: Component<{
           {/* The exact text an agent is started with, so the user approves
               the instruction and not just a title. */}
           <Show when={offers()}>
-            <div data-testid="doppel-prompt">
+            <div
+              class="overflow-hidden rounded-xl border border-border-subtle bg-canvas/60"
+              data-testid="doppel-prompt"
+            >
               <button
                 type="button"
-                class="flex items-center gap-1 hover:text-foreground focus-ring"
+                class="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] hover:bg-hover focus-ring"
                 aria-expanded={promptOpen()}
                 onClick={togglePrompt}
               >
                 <Dynamic
                   component={promptOpen() ? ChevronDownIcon : ChevronRightIcon}
-                  class="size-3 shrink-0"
+                  class="size-3.5 shrink-0 text-muted-foreground"
                 />
-                What the agent will be told
+                <span class="font-medium text-foreground">What the agent will be told</span>
               </button>
               <Show when={promptOpen()}>
-                <p class="mt-1 text-[11px]">
-                  {fixOffered()
-                    ? "When you choose Fix in a worktree:"
-                    : "When you start a session here:"}
-                </p>
-                <Show
-                  when={fixOffered()}
-                  fallback={<pre class={`mt-1 ${CODE_BLOCK}`}>{doppelLaunchPrompt(p.item)}</pre>}
-                >
+                <div class="border-t border-border-subtle px-3 pb-3 pt-2">
+                  <p class="text-[12px] text-muted-foreground">
+                    {fixOffered()
+                      ? "When you choose Fix in a worktree:"
+                      : "When you start a session here:"}
+                  </p>
                   <Show
-                    when={fixPrompt()}
-                    keyed
-                    fallback={<p class="mt-1 text-[11px]">Loading…</p>}
-                  >
-                    {(got) =>
-                      "text" in got ? (
-                        <pre class={`mt-1 ${CODE_BLOCK}`}>{got.text}</pre>
-                      ) : (
-                        <p class="mt-1 text-[11px]" data-testid="doppel-prompt-error">
-                          Could not load it: {got.error}
-                        </p>
-                      )
+                    when={fixOffered()}
+                    fallback={
+                      <pre class={`mt-1.5 ${CODE_BLOCK}`}>{doppelLaunchPrompt(p.item)}</pre>
                     }
+                  >
+                    <Show
+                      when={fixPrompt()}
+                      keyed
+                      fallback={<p class="mt-1.5 text-[12px]">Loading…</p>}
+                    >
+                      {(got) =>
+                        "text" in got ? (
+                          <pre class={`mt-1.5 ${CODE_BLOCK}`}>{got.text}</pre>
+                        ) : (
+                          <p class="mt-1.5 text-[12px]" data-testid="doppel-prompt-error">
+                            Could not load it: {got.error}
+                          </p>
+                        )
+                      }
+                    </Show>
                   </Show>
-                </Show>
+                </div>
               </Show>
             </div>
           </Show>
@@ -760,12 +822,16 @@ const CardBubble: Component<{
 
       <button
         type="button"
-        class="mt-1.5 text-[12px] text-muted-foreground hover:text-foreground focus-ring"
+        class="mt-2.5 inline-flex items-center gap-1 rounded-md text-[12.5px] text-muted-foreground hover:text-foreground focus-ring"
         aria-expanded={open()}
         aria-label={`${open() ? "Hide" : "Show"} details of: ${p.item.title}`}
         onClick={() => setOpen((v) => !v)}
       >
-        {open() ? "Less" : "Details"}
+        <Dynamic
+          component={open() ? ChevronDownIcon : ChevronRightIcon}
+          class="size-3.5 shrink-0"
+        />
+        <span>{open() ? "Fewer details" : "More details"}</span>
       </button>
     </Bubble>
   );
@@ -1073,7 +1139,11 @@ const ConsentBubble: Component<{
       </p>
       <Show
         when={s().kind === "routine"}
-        fallback={<pre class={`mt-1.5 ${CODE_BLOCK}`}>{s().command}</pre>}
+        fallback={
+          <pre class={`mt-1.5 rounded-lg bg-surface-sunken px-2.5 py-2 ${CODE_BLOCK}`}>
+            {s().command}
+          </pre>
+        }
       >
         <p class="mt-1.5 whitespace-pre-wrap rounded-lg bg-surface-sunken px-2 py-1.5 text-[12px]">
           “{s().instruction}”
@@ -1089,10 +1159,17 @@ const ConsentBubble: Component<{
   );
 };
 
-/** A line the conversation says about itself, centred between the bubbles. */
-const Notice: Component<{ children: JSX.Element; testId?: string; role?: "status" }> = (p) => (
+/** A line the conversation says about itself, centred between the bubbles.
+ *  `inline` when it shares its row with a menu, which then sits beside it. */
+const Notice: Component<{
+  children: JSX.Element;
+  testId?: string;
+  role?: "status";
+  inline?: boolean;
+}> = (p) => (
   <p
-    class="mx-auto max-w-[85%] text-center text-[11px] leading-snug text-muted-foreground"
+    class="max-w-[85%] text-center text-[11.5px] leading-snug text-muted-foreground"
+    classList={{ "mx-auto": !p.inline }}
     role={p.role}
     data-testid={p.testId}
   >
@@ -1203,6 +1280,9 @@ export const DoppelChat: Component<{
     // Questions that block (atMs at the far end) stay last.
     const merged = [...seeds, ...extras].sort((a, b2) => a.atMs - b2.atMs);
     const today = now();
+    // Whose a message is, said where the project changes: the bubbles
+    // after it are the same project's until another one is named.
+    let lastSlug: string | null = null;
     return merged.map((row, i) => {
       const prev = merged[i - 1];
       const next = merged[i + 1];
@@ -1212,10 +1292,14 @@ export const DoppelChat: Component<{
         sideOf(a) === sideOf(b2) &&
         a.slug === b2.slug &&
         Math.abs(Math.min(b2.atMs, today) - Math.min(a.atMs, today)) < RUN_MS;
+      const spoken = sideOf(row) !== "event";
+      const tag = spoken && row.slug !== lastSlug;
+      if (spoken) lastSlug = row.slug;
       return {
         ...row,
         head: !prev || !joins(prev, row),
         tail: !next || !joins(row, next),
+        tag,
         day: !prev || doppelDay(Math.min(prev.atMs, today), today) !== day ? day : null,
       } as Row;
     });
@@ -1705,14 +1789,14 @@ export const DoppelChat: Component<{
           data-arrived={settled ? "" : undefined}
           data-kind={row().kind}
         >
-          {/* Whose message it is, once per run: one chat speaks for every project. */}
-          <Show when={row().head && multi() && sideOf(row()) !== "event" && src()}>
+          {/* Whose message it is, where the project changes: one chat speaks for every project. */}
+          <Show when={row().tag && multi() && src()}>
             {(s) => (
               <p
                 class="mb-1 flex items-center gap-1 text-[11px] font-medium text-foreground-subtle"
                 classList={{
                   "justify-end": sideOf(row()) === "user",
-                  "pl-[26px]": sideOf(row()) !== "user",
+                  "pl-[30px]": sideOf(row()) !== "user",
                 }}
                 data-testid="doppel-project-tag"
                 data-project={s().project.slug}
@@ -1800,7 +1884,7 @@ export const DoppelChat: Component<{
                         data-testid="doppel-message"
                         data-role="event"
                       >
-                        <Notice>
+                        <Notice inline>
                           <Show when={tag(row().slug)}>{(name) => <>{name()} · </>}</Show>
                           <Inline text={m().text} projects={projects()} />
                         </Notice>
@@ -2134,7 +2218,7 @@ export const DoppelChat: Component<{
               class="mt-0.5 text-[10px] text-muted-foreground"
               classList={{
                 "text-right": sideOf(row()) === "user",
-                "pl-[26px]": sideOf(row()) !== "user",
+                "pl-[30px]": sideOf(row()) !== "user",
               }}
             >
               {doppelClock(row().atMs)}
@@ -2148,395 +2232,582 @@ export const DoppelChat: Component<{
     <Show when={rowByKey().get(key)}>{(row) => <RowView row={row()} />}</Show>
   );
 
+  // ── The space's width ──────────────────────────────────────────────
+  // Wide enough, doppel's panel stands beside the conversation; narrower,
+  // a header and the pinned line take its place.
+  const [wide, setWide] = createSignal(false);
+  const measure = (el: HTMLElement) => {
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(() => setWide(el.clientWidth >= WIDE_PX));
+    observer.observe(el);
+    onCleanup(() => observer.disconnect());
+  };
+
+  /** Bring a row into view, from the panel's list of what waits. */
+  const showRow = (key: string) => {
+    const el = rowEls.get(key);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  };
+
+  /** A click on a project in the panel: what is written next goes there. */
+  const addressProject = (to: string) => {
+    const rest = draft().replace(/^\s*@[\w.-]*\s*/, "");
+    const text = `@${to} ${rest}`;
+    const answering = replying();
+    if (answering && answering.slug !== to) setReplying(null);
+    setDraft(text);
+    setCaret(text.length);
+    setMentionClosed(true);
+    queueMicrotask(() => {
+      composer?.focus();
+      composer?.setSelectionRange(text.length, text.length);
+    });
+  };
+
+  const presence = () => doppelPresence(v());
+  const faceMood = () => doppelMood(presence(), busy(), { activityFirst: true });
+  const Elapsed = () => (
+    <Show when={busy() && busy()!.startedAtMs > 0}>
+      <DoppelElapsed since={busy()!.startedAtMs} class="shrink-0 font-mono text-[10.5px]" />
+    </Show>
+  );
+  const SettingsButton = (p: { class?: string }) => (
+    <button
+      type="button"
+      class={`${ICON_BUTTON} ${p.class ?? ""}`}
+      aria-label="doppel settings"
+      title="doppel settings"
+      data-testid="doppel-settings"
+      onClick={openDoppelSettings}
+    >
+      <GearGlyph />
+    </button>
+  );
+
   return (
     <div
-      class="doppel-chat flex h-[76vh] max-h-[680px] w-[420px] max-w-[94vw] flex-col text-[13px]"
+      ref={measure}
+      class="doppel-chat flex h-full w-full text-[14px]"
       data-testid="doppel-panel"
       data-project={props.project.slug}
+      data-wide={wide() ? "" : undefined}
     >
-      <header class="flex shrink-0 items-center gap-2.5 border-b border-border-subtle px-3 py-2">
-        <span
-          class="grid size-9 shrink-0 place-items-center rounded-lg bg-canvas text-foreground"
-          classList={{ "opacity-60": doppelPresence(v()) === "paused" }}
-          data-testid="doppel-face"
-          data-presence={doppelPresence(v())}
-          aria-hidden="true"
-        >
-          <DoppelFigure
-            class="size-7"
-            mood={doppelMood(doppelPresence(v()), busy(), { activityFirst: true })}
-            reacts
-          />
-        </span>
-        <div class="min-w-0 flex-1">
-          <p class="flex items-center gap-1.5">
-            <span class="text-sm font-semibold text-foreground">doppel</span>
-            <DoppelPreviewTag />
-          </p>
-          <p
-            class="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"
-            aria-live="polite"
-          >
-            <span class="min-w-0 truncate" data-testid="doppel-status">
-              {statusLine()}
-            </span>
-            <Show when={busy() && busy()!.startedAtMs > 0}>
-              <DoppelElapsed since={busy()!.startedAtMs} class="shrink-0 font-mono text-[10px]" />
-            </Show>
-          </p>
-        </div>
-        <button
-          type="button"
-          class={ICON_BUTTON}
-          aria-label="doppel settings"
-          title="doppel settings"
-          data-testid="doppel-settings"
-          onClick={openDoppelSettings}
-        >
-          <GearGlyph />
-        </button>
-      </header>
-
-      {/* What waits for you, pinned: a click brings the next one into view. */}
-      <Show when={pinned().length > 0}>
-        <button
-          type="button"
-          class="flex shrink-0 items-center gap-2 border-b border-border-subtle px-3 py-1.5 text-left hover:bg-hover focus-ring"
-          title="Show the next one"
-          data-testid="doppel-pinned"
-          onClick={showPinned}
-        >
-          <span class="shrink-0 rounded-md bg-selected px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-foreground">
-            {pinned().length}
-          </span>
-          <span class="min-w-0 flex-1">
-            <span class={`block ${SECTION_LABEL}`}>
-              {pinned().length === 1 ? "needs you" : "need you"}
-            </span>
-            <span class="block truncate text-[12px] text-foreground">
-              {pinTitle(pinned()[pinIndex() % pinned().length]!)}
-            </span>
-          </span>
-          <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
-        </button>
-      </Show>
-
-      <div class="relative min-h-0 flex-1">
-        <div
-          ref={(el) => (scroller = el)}
-          class="h-full overflow-y-auto px-3 py-2"
-          data-testid="doppel-thread"
-          onScroll={(e) => {
-            const box = e.currentTarget;
-            setAtEnd(box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX);
-            if (box.scrollTop < NEAR_TOP_PX) void loadOlder();
-          }}
-        >
-          <Show when={rows().length === 0 && !outgoingShown()}>
-            <div
-              class="flex h-full flex-col items-center justify-center gap-2 px-6 text-center"
-              data-testid="doppel-empty-chat"
+      <div class="flex min-w-0 flex-1 flex-col">
+        <Show when={!wide()}>
+          <header class="flex shrink-0 items-center gap-3 border-b border-border-subtle px-4 py-2.5">
+            <span
+              class="grid size-10 shrink-0 place-items-center text-foreground"
+              classList={{ "opacity-60": presence() === "paused" }}
+              data-testid="doppel-face"
+              data-presence={presence()}
+              aria-hidden="true"
             >
-              <DoppelFigure class="w-16 text-foreground" depth={3} mood="idle" still />
-              <p class="text-[12px] text-muted-foreground">
-                Ask doppel to look into something, or tell it what to stop flagging.
+              <DoppelFigure class="size-9" mood={faceMood()} reacts />
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="flex items-center gap-1.5">
+                <span class="text-[15px] font-semibold tracking-tight text-foreground">doppel</span>
+                <DoppelPreviewTag />
+              </p>
+              <p
+                class="flex min-w-0 items-center gap-1 text-[12px] text-muted-foreground"
+                aria-live="polite"
+              >
+                <span class="min-w-0 truncate" data-testid="doppel-status">
+                  {statusLine()}
+                </span>
+                <Elapsed />
               </p>
             </div>
-          </Show>
-          <ol aria-label="Conversation">
-            <Show when={rows().length > 0 && Object.keys(startOf()).length > 0 && atStart()}>
-              <li class="doppel-row mt-2.5" data-testid="doppel-start">
-                <Notice>Start of your conversation with doppel</Notice>
-              </li>
-            </Show>
-            <For each={rows().map((r) => r.key)}>{renderRow}</For>
-            <Show when={outgoingShown()}>
-              {(out) => (
-                <li class="doppel-row mt-2.5" data-arrived="" data-testid="doppel-outgoing">
-                  <Bubble side="user" tail>
-                    <span class="whitespace-pre-wrap break-words">
-                      <Inline text={out().text} projects={projects()} />
-                    </span>
-                  </Bubble>
-                </li>
-              )}
-            </Show>
-            <Show when={sending() || busy()}>
-              <li
-                class="doppel-row mt-2.5 flex items-end gap-1.5"
-                data-arrived=""
-                data-testid="doppel-thread-busy"
-              >
-                <span class="mb-0.5 flex size-5 shrink-0 items-center justify-center text-foreground">
-                  <DoppelFigure class="size-5" mood="idle" still />
-                </span>
-                <span class="doppel-bubble" data-side="doppel" data-tail="">
-                  <span class="doppel-typing" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                </span>
-                <span class="mb-1.5 min-w-0 truncate text-[11px] text-muted-foreground">
-                  {sending() || !busy() ? "answering…" : doppelActivityPhrase(busy()!)}
-                </span>
-              </li>
-            </Show>
-          </ol>
+            <SettingsButton />
+          </header>
 
-          {/* What "nothing needs you" covers, and what doppel could not see. */}
-          <Show when={pinned().length === 0}>
-            <div
-              ref={(el) => {
-                // Nothing waits: there is nothing further up to miss, so
-                // showing this is seeing the project.
-                if (!observer) saw(slug(), {});
-                else {
-                  observed.set(el, { slug: slug() });
-                  observer.observe(el);
-                }
-              }}
-              class="mt-3 space-y-0.5 pb-1"
-              data-testid="doppel-empty"
+          {/* What waits for you, pinned: a click brings the next one into view. */}
+          <Show when={pinned().length > 0}>
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-2.5 border-b border-border-subtle px-4 py-2 text-left hover:bg-hover focus-ring"
+              title="Show the next one"
+              data-testid="doppel-pinned"
+              onClick={showPinned}
             >
-              <Show when={paused()}>
-                <Notice testId="doppel-paused">
-                  Paused for this project ·{" "}
-                  <button type="button" class={LINK} onClick={openDoppelSettings}>
-                    resume in settings
-                  </button>
-                </Notice>
-              </Show>
-              <Show when={gettingToKnow()}>
-                {(line) => (
-                  <div
-                    data-testid="doppel-getting-to-know"
-                    data-state={doppelHydration(v().knowledge).state}
+              <span class="shrink-0 rounded-md bg-selected px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-foreground">
+                {pinned().length}
+              </span>
+              <span class="min-w-0 flex-1">
+                <span class="block text-[11.5px] text-muted-foreground">
+                  {pinned().length === 1 ? "needs you" : "need you"}
+                </span>
+                <span class="block truncate text-[13px] text-foreground">
+                  {pinTitle(pinned()[pinIndex() % pinned().length]!)}
+                </span>
+              </span>
+              <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
+            </button>
+          </Show>
+        </Show>
+
+        <div class="relative min-h-0 flex-1">
+          <div
+            ref={(el) => (scroller = el)}
+            class="h-full overflow-y-auto"
+            data-testid="doppel-thread"
+            onScroll={(e) => {
+              const box = e.currentTarget;
+              setAtEnd(box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX);
+              if (box.scrollTop < NEAR_TOP_PX) void loadOlder();
+            }}
+          >
+            <Show when={rows().length === 0 && !outgoingShown()}>
+              <div
+                class="flex h-full flex-col items-center justify-center gap-3 px-8 text-center"
+                data-testid="doppel-empty-chat"
+              >
+                <Show when={!wide()}>
+                  <DoppelFigure class="w-20 text-foreground" depth={3} mood="idle" still />
+                </Show>
+                <p class="max-w-[340px] text-[14px] leading-relaxed text-muted-foreground">
+                  Ask doppel to look into something, or tell it what to stop flagging.
+                </p>
+              </div>
+            </Show>
+            <div class="mx-auto w-full max-w-[760px] px-5 py-4">
+              <ol aria-label="Conversation">
+                <Show when={rows().length > 0 && Object.keys(startOf()).length > 0 && atStart()}>
+                  <li class="doppel-row mt-2.5" data-testid="doppel-start">
+                    <Notice>Start of your conversation with doppel</Notice>
+                  </li>
+                </Show>
+                <For each={rows().map((r) => r.key)}>{renderRow}</For>
+                <Show when={outgoingShown()}>
+                  {(out) => (
+                    <li class="doppel-row mt-3" data-arrived="" data-testid="doppel-outgoing">
+                      <Bubble side="user" tail>
+                        <span class="whitespace-pre-wrap break-words">
+                          <Inline text={out().text} projects={projects()} />
+                        </span>
+                      </Bubble>
+                    </li>
+                  )}
+                </Show>
+                <Show when={sending() || busy()}>
+                  <li
+                    class="doppel-row mt-3 flex items-end gap-1.5"
+                    data-arrived=""
+                    data-testid="doppel-thread-busy"
                   >
-                    <Notice>{line()}</Notice>
-                  </div>
-                )}
-              </Show>
-              <Notice testId="doppel-receipt">{receipt().line}</Notice>
-              <Show when={receipt().blind}>
-                {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
+                    <span class="mb-0.5 flex size-6 shrink-0 items-center justify-center text-foreground">
+                      <DoppelFigure class="size-6" mood="idle" still />
+                    </span>
+                    <span class="doppel-bubble" data-side="doppel" data-tail="">
+                      <span class="doppel-typing" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                    </span>
+                    <span class="mb-2 min-w-0 truncate text-[12px] text-muted-foreground">
+                      {sending() || !busy() ? "answering…" : doppelActivityPhrase(busy()!)}
+                    </span>
+                  </li>
+                </Show>
+              </ol>
+
+              {/* What "nothing needs you" covers, and what doppel could not see. */}
+              <Show when={pinned().length === 0}>
+                <div
+                  ref={(el) => {
+                    // Nothing waits: there is nothing further up to miss, so
+                    // showing this is seeing the project.
+                    if (!observer) saw(slug(), {});
+                    else {
+                      observed.set(el, { slug: slug() });
+                      observer.observe(el);
+                    }
+                  }}
+                  class="mt-4 space-y-0.5 pb-1"
+                  data-testid="doppel-empty"
+                >
+                  <Show when={paused()}>
+                    <Notice testId="doppel-paused">
+                      Paused for this project ·{" "}
+                      <button type="button" class={LINK} onClick={openDoppelSettings}>
+                        resume in settings
+                      </button>
+                    </Notice>
+                  </Show>
+                  <Show when={gettingToKnow()}>
+                    {(line) => (
+                      <div
+                        data-testid="doppel-getting-to-know"
+                        data-state={doppelHydration(v().knowledge).state}
+                      >
+                        <Notice>{line()}</Notice>
+                      </div>
+                    )}
+                  </Show>
+                  <Notice testId="doppel-receipt">{receipt().line}</Notice>
+                  <Show when={receipt().blind}>
+                    {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
+                  </Show>
+                </div>
               </Show>
             </div>
+          </div>
+
+          <Show when={!atEnd()}>
+            <button
+              type="button"
+              class="absolute bottom-3 left-1/2 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-border-subtle bg-popover text-muted-foreground shadow-md hover:text-foreground focus-ring"
+              aria-label="Go to the newest message"
+              data-testid="doppel-to-end"
+              onClick={() => toEnd(true)}
+            >
+              <ChevronDownIcon class="size-4" />
+            </button>
           </Show>
         </div>
 
-        <Show when={!atEnd()}>
-          <button
-            type="button"
-            class="absolute bottom-2 left-1/2 flex size-7 -translate-x-1/2 items-center justify-center rounded-full border border-border-subtle bg-popover text-muted-foreground shadow-md hover:text-foreground focus-ring"
-            aria-label="Go to the newest message"
-            data-testid="doppel-to-end"
-            onClick={() => toEnd(true)}
-          >
-            <ChevronDownIcon class="size-4" />
-          </button>
-        </Show>
-      </div>
-
-      <Show when={hint()}>
-        {(text) => (
-          <p
-            class="mx-3 mb-1 flex shrink-0 items-start gap-1.5 rounded-lg bg-surface-sunken px-2.5 py-1.5 text-[12px] leading-snug text-foreground"
-            role="status"
-            data-testid="doppel-hint"
-          >
-            <span class="min-w-0 flex-1 break-words">{text()}</span>
-            <button
-              type="button"
-              class="shrink-0 px-0.5 text-muted-foreground hover:text-foreground focus-ring"
-              aria-label="Dismiss"
-              onClick={() => setHint(null)}
-            >
-              ×
-            </button>
-          </p>
-        )}
-      </Show>
-
-      <footer class="relative shrink-0 px-3 pb-2 pt-1">
-        <Show when={mentionMatches().length > 0}>
-          <ul
-            class="absolute inset-x-3 bottom-full z-10 mb-1 overflow-hidden rounded-xl border border-border-subtle bg-popover py-1 shadow-lg"
-            role="listbox"
-            aria-label="Projects"
-            data-testid="doppel-mentions"
-          >
-            <For each={mentionMatches()}>
-              {(choice, i) => (
-                <li role="option" aria-selected={i() === mentionIndex() % mentionMatches().length}>
+        <footer class="shrink-0 px-5 pb-4 pt-1">
+          <div class="relative mx-auto w-full max-w-[760px]">
+            <Show when={hint()}>
+              {(text) => (
+                <p
+                  class="mb-2 flex items-start gap-2 rounded-xl bg-surface-sunken px-3 py-2 text-[13px] leading-snug text-foreground"
+                  role="status"
+                  data-testid="doppel-hint"
+                >
+                  <span class="min-w-0 flex-1 break-words">{text()}</span>
                   <button
                     type="button"
-                    class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] hover:bg-hover"
-                    classList={{
-                      "bg-selected": i() === mentionIndex() % mentionMatches().length,
-                    }}
-                    // Keep the cursor in the message box.
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pickMention(choice)}
+                    class="shrink-0 px-0.5 text-muted-foreground hover:text-foreground focus-ring"
+                    aria-label="Dismiss"
+                    onClick={() => setHint(null)}
                   >
-                    <Show
-                      when={"all" in choice ? null : choice}
-                      fallback={
-                        <>
-                          <span class="w-4" />
-                          <span class="min-w-0 flex-1 truncate">All projects</span>
-                          <span class="font-mono text-[11px] text-muted-foreground">@all</span>
-                        </>
-                      }
-                    >
-                      {(project) => (
-                        <>
-                          <span
-                            class="w-4 text-center font-mono font-semibold"
-                            style={{ color: project().color }}
-                          >
-                            {project().sigil}
-                          </span>
-                          <span class="min-w-0 flex-1 truncate">{project().name}</span>
-                          <span class="font-mono text-[11px] text-muted-foreground">
-                            @{project().slug}
-                          </span>
-                        </>
-                      )}
-                    </Show>
+                    ×
                   </button>
-                </li>
+                </p>
               )}
-            </For>
-          </ul>
-        </Show>
-        <p class="mb-1 truncate px-1 text-[11px] text-foreground-subtle" data-testid="doppel-to">
-          {toLine()}
-        </p>
-        <Show when={replying()}>
-          {(r) => (
-            <p
-              class="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground"
-              data-testid="doppel-replying"
-            >
-              <span class="min-w-0 flex-1 truncate">Replying to: {firstChars(r().text, 80)}</span>
-              <button
-                type="button"
-                class="shrink-0 px-0.5 text-muted-foreground hover:text-foreground focus-ring"
-                aria-label="Stop replying"
-                onClick={() => setReplying(null)}
+            </Show>
+            <Show when={mentionMatches().length > 0}>
+              <ul
+                class="absolute inset-x-0 bottom-full z-10 mb-2 overflow-hidden rounded-xl border border-border-subtle bg-popover py-1 shadow-lg"
+                role="listbox"
+                aria-label="Projects"
+                data-testid="doppel-mentions"
               >
-                ×
-              </button>
-            </p>
-          )}
-        </Show>
-        <div class="flex items-end gap-1.5 rounded-[20px] border border-border-subtle bg-surface-sunken py-1 pl-3 pr-1 focus-within:border-ring">
-          <textarea
-            ref={(el) => (composer = el)}
-            class="min-h-7 min-w-0 flex-1 resize-none bg-transparent py-1 text-[13px] leading-5 text-foreground placeholder:text-muted-foreground focus:outline-none"
-            rows={1}
-            placeholder={multi() ? "Message doppel… @ names a project" : "Message doppel…"}
-            aria-label="Message doppel"
-            value={draft()}
-            onInput={(e) => {
-              setDraft(e.currentTarget.value);
-              setCaret(e.currentTarget.selectionStart);
-              setMentionClosed(false);
-              setMentionIndex(0);
-            }}
-            onKeyUp={(e) => setCaret(e.currentTarget.selectionStart)}
-            onClick={(e) => setCaret(e.currentTarget.selectionStart)}
-            onKeyDown={(e) => {
-              const matches = mentionMatches();
-              if (matches.length > 0 && !e.isComposing) {
-                const move = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
-                if (move !== 0) {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i + move + matches.length) % matches.length);
-                  return;
-                }
-                if (e.key === "Enter" || e.key === "Tab") {
-                  e.preventDefault();
-                  pickMention(matches[mentionIndex() % matches.length]!);
-                  return;
-                }
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setMentionClosed(true);
-                  return;
-                }
-              }
-              if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <button
-            type="button"
-            class="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity focus-ring disabled:opacity-30"
-            aria-label="Send"
-            data-testid="doppel-send"
-            disabled={sending() || draft().trim() === ""}
-            onClick={() => void send()}
-          >
-            <SendGlyph />
-          </button>
-        </div>
-        {/* What doppel used, once for every project, a click away from where
-            its budget is set. */}
-        <Show when={meter()}>
-          {(m) => (
-            <button
-              type="button"
-              class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
-              title={m().detail}
-              data-testid="doppel-meter"
-              onClick={openDoppelSettings}
-            >
-              <Show when={m().bar}>
-                {(bar) => (
-                  <span
-                    class="relative h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
-                    data-testid="doppel-usage-meter"
-                    data-level={bar().level}
-                    aria-hidden="true"
-                  >
-                    <Show when={bar().window != null}>
-                      <span
-                        class="absolute inset-y-0 left-0 bg-foreground-dim"
-                        data-testid="doppel-usage-window"
-                        style={{ width: `${bar().window}%` }}
-                      />
-                    </Show>
-                    <span
-                      class={`absolute inset-y-0 left-0 rounded-full ${USAGE_FILL[bar().level]}`}
-                      data-testid="doppel-usage-fill"
-                      style={{
-                        width: `${bar().percent}%`,
-                        // A sliver still shows that doppel used some.
-                        "min-width": bar().percent > 0 ? "2px" : undefined,
-                      }}
-                    />
-                    <Show when={bar().ceiling != null}>
-                      <span
-                        class="absolute inset-y-0 w-px bg-foreground-subtle"
-                        data-testid="doppel-usage-ceiling"
-                        style={{ left: `${bar().ceiling}%` }}
-                      />
-                    </Show>
+                <For each={mentionMatches()}>
+                  {(choice, i) => (
+                    <li
+                      role="option"
+                      aria-selected={i() === mentionIndex() % mentionMatches().length}
+                    >
+                      <button
+                        type="button"
+                        class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] hover:bg-hover"
+                        classList={{
+                          "bg-selected": i() === mentionIndex() % mentionMatches().length,
+                        }}
+                        // Keep the cursor in the message box.
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => pickMention(choice)}
+                      >
+                        <Show
+                          when={"all" in choice ? null : choice}
+                          fallback={
+                            <>
+                              <span class="w-4" />
+                              <span class="min-w-0 flex-1 truncate">All projects</span>
+                              <span class="font-mono text-[11px] text-muted-foreground">@all</span>
+                            </>
+                          }
+                        >
+                          {(project) => (
+                            <>
+                              <span
+                                class="w-4 text-center font-mono font-semibold"
+                                style={{ color: project().color }}
+                              >
+                                {project().sigil}
+                              </span>
+                              <span class="min-w-0 flex-1 truncate">{project().name}</span>
+                              <span class="font-mono text-[11px] text-muted-foreground">
+                                @{project().slug}
+                              </span>
+                            </>
+                          )}
+                        </Show>
+                      </button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+            <Show when={replying()}>
+              {(r) => (
+                <p
+                  class="mb-1.5 flex items-center gap-1.5 px-2 text-[12px] text-muted-foreground"
+                  data-testid="doppel-replying"
+                >
+                  <span class="min-w-0 flex-1 truncate">
+                    Replying to: {firstChars(r().text, 80)}
                   </span>
-                )}
-              </Show>
-              <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
-                {m().text}
+                  <button
+                    type="button"
+                    class="shrink-0 px-0.5 text-muted-foreground hover:text-foreground focus-ring"
+                    aria-label="Stop replying"
+                    onClick={() => setReplying(null)}
+                  >
+                    ×
+                  </button>
+                </p>
+              )}
+            </Show>
+            {/* The message box: what is written on top, where it goes and the
+                send button on the line under it. */}
+            <div class="rounded-[22px] border border-border-subtle bg-surface-raised shadow-sm transition-colors focus-within:border-border-strong">
+              <textarea
+                ref={(el) => (composer = el)}
+                class="block min-h-11 w-full resize-none bg-transparent px-4 pb-1 pt-3 text-[14px] leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
+                rows={1}
+                placeholder={multi() ? "Message doppel… @ names a project" : "Message doppel…"}
+                aria-label="Message doppel"
+                value={draft()}
+                onInput={(e) => {
+                  setDraft(e.currentTarget.value);
+                  setCaret(e.currentTarget.selectionStart);
+                  setMentionClosed(false);
+                  setMentionIndex(0);
+                }}
+                onKeyUp={(e) => setCaret(e.currentTarget.selectionStart)}
+                onClick={(e) => setCaret(e.currentTarget.selectionStart)}
+                onKeyDown={(e) => {
+                  const matches = mentionMatches();
+                  if (matches.length > 0 && !e.isComposing) {
+                    const move = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+                    if (move !== 0) {
+                      e.preventDefault();
+                      setMentionIndex((i) => (i + move + matches.length) % matches.length);
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      e.preventDefault();
+                      pickMention(matches[mentionIndex() % matches.length]!);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setMentionClosed(true);
+                      return;
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              <div class="flex items-center gap-2 pb-2 pl-4 pr-2">
+                <span
+                  class="min-w-0 flex-1 truncate text-[12px] text-muted-foreground"
+                  data-testid="doppel-to"
+                >
+                  {toLine()}
+                </span>
+                <button
+                  type="button"
+                  class="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity focus-ring disabled:opacity-30"
+                  aria-label="Send"
+                  data-testid="doppel-send"
+                  disabled={sending() || draft().trim() === ""}
+                  onClick={() => void send()}
+                >
+                  <SendGlyph />
+                </button>
+              </div>
+            </div>
+            {/* What doppel used, once for every project, a click away from where
+                its budget is set. */}
+            <Show when={meter()}>
+              {(m) => (
+                <button
+                  type="button"
+                  class="mt-2 flex w-full items-center gap-2 rounded-md px-2 py-0.5 text-left text-[11.5px] text-muted-foreground hover:text-foreground focus-ring"
+                  title={m().detail}
+                  data-testid="doppel-meter"
+                  onClick={openDoppelSettings}
+                >
+                  <Show when={m().bar}>
+                    {(bar) => (
+                      <span
+                        class="relative h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
+                        data-testid="doppel-usage-meter"
+                        data-level={bar().level}
+                        aria-hidden="true"
+                      >
+                        <Show when={bar().window != null}>
+                          <span
+                            class="absolute inset-y-0 left-0 bg-foreground-dim"
+                            data-testid="doppel-usage-window"
+                            style={{ width: `${bar().window}%` }}
+                          />
+                        </Show>
+                        <span
+                          class={`absolute inset-y-0 left-0 rounded-full ${USAGE_FILL[bar().level]}`}
+                          data-testid="doppel-usage-fill"
+                          style={{
+                            width: `${bar().percent}%`,
+                            // A sliver still shows that doppel used some.
+                            "min-width": bar().percent > 0 ? "2px" : undefined,
+                          }}
+                        />
+                        <Show when={bar().ceiling != null}>
+                          <span
+                            class="absolute inset-y-0 w-px bg-foreground-subtle"
+                            data-testid="doppel-usage-ceiling"
+                            style={{ left: `${bar().ceiling}%` }}
+                          />
+                        </Show>
+                      </span>
+                    )}
+                  </Show>
+                  <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
+                    {m().text}
+                  </span>
+                </button>
+              )}
+            </Show>
+          </div>
+        </footer>
+      </div>
+
+      {/* doppel itself, beside the conversation: large and alive, what waits
+          for you, whom it speaks for, and what it does. */}
+      <Show when={wide()}>
+        <aside
+          class="flex w-[300px] shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
+          aria-label="About doppel"
+          data-testid="doppel-rail"
+        >
+          <div class="relative flex flex-col items-center px-6 pb-6 pt-9 text-center">
+            <SettingsButton class="absolute right-3 top-3" />
+            <div
+              class="text-foreground transition-opacity duration-300"
+              classList={{ "opacity-60": presence() === "paused" }}
+              data-testid="doppel-face"
+              data-presence={presence()}
+              aria-hidden="true"
+            >
+              <DoppelFigure class="w-[176px]" stage depth={4} mood={faceMood()} reacts />
+            </div>
+            <p class="mt-3 flex items-center gap-2">
+              <span class="text-[26px] font-semibold leading-none tracking-[-0.02em] text-foreground">
+                doppel
               </span>
-            </button>
-          )}
-        </Show>
-      </footer>
+              <DoppelPreviewTag />
+            </p>
+            <p
+              class="mt-2 flex min-w-0 max-w-full items-center justify-center gap-1.5 text-[13px] text-muted-foreground"
+              aria-live="polite"
+            >
+              <span class="min-w-0 truncate" data-testid="doppel-status">
+                {statusLine()}
+              </span>
+              <Elapsed />
+            </p>
+          </div>
+
+          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-needs">
+            <h3 class="flex items-center gap-2 text-[12.5px] font-medium text-muted-foreground">
+              Needs you
+              <Show when={pinned().length > 0}>
+                <span class="rounded-md bg-selected px-1.5 py-px text-[11px] tabular-nums text-foreground">
+                  {pinned().length}
+                </span>
+              </Show>
+            </h3>
+            <Show
+              when={pinned().length > 0}
+              fallback={<p class="mt-1.5 text-[13px] text-foreground-subtle">Nothing right now.</p>}
+            >
+              <ul class="-mx-2 mt-1.5 space-y-px">
+                <For each={pinned()}>
+                  {(r) => (
+                    <li>
+                      <button
+                        type="button"
+                        class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
+                        data-testid="doppel-needs-item"
+                        onClick={() => showRow(r.key)}
+                      >
+                        <span
+                          class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
+                          style={{ color: sourceOf(r.slug)?.project.color }}
+                          aria-hidden="true"
+                        >
+                          {sourceOf(r.slug)?.project.sigil}
+                        </span>
+                        <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                      </button>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+          </section>
+
+          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-projects">
+            <h3 class="text-[12.5px] font-medium text-muted-foreground">Projects</h3>
+            <ul class="-mx-2 mt-1.5 space-y-px">
+              <For each={sources()}>
+                {(src) => (
+                  <li>
+                    <button
+                      type="button"
+                      class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] hover:bg-hover focus-ring"
+                      title={`Write to doppel about ${src.project.name}`}
+                      data-testid="doppel-project"
+                      data-project={src.project.slug}
+                      onClick={() => addressProject(src.project.slug)}
+                    >
+                      <span
+                        class="w-4 shrink-0 text-center font-mono font-semibold"
+                        style={{ color: src.project.color }}
+                        aria-hidden="true"
+                      >
+                        {src.project.sigil}
+                      </span>
+                      <span class="min-w-0 truncate text-foreground">{src.project.name}</span>
+                      <span class="ml-auto min-w-0 shrink truncate pl-2 text-[12px] text-muted-foreground">
+                        {doppelStatusLine(src.view)}
+                      </span>
+                    </button>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </section>
+
+          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-abilities">
+            <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
+            <dl class="mt-2.5 space-y-3">
+              <For each={DOPPEL_ABILITIES}>
+                {(a) => (
+                  <div>
+                    <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
+                    <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
+                      {a.how}
+                    </dd>
+                  </div>
+                )}
+              </For>
+            </dl>
+          </section>
+        </aside>
+      </Show>
     </div>
   );
 };

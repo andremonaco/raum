@@ -21,6 +21,7 @@ import { NativeLibraryError } from "./components/native-library-error";
 import { SpotlightDock } from "./components/spotlight-dock";
 import { Toaster } from "./components/ui/sonner";
 import { AttentionToasts } from "./components/attention-toasts";
+import { DoppelSpaceHost } from "./components/doppel";
 import { DoppelRoot } from "./components/doppel-root";
 import { KeymapProvider, useKeymapAction } from "./lib/keymapContext";
 import {
@@ -540,6 +541,8 @@ const App: Component = () => {
               <Sidebar />
               <main class="relative flex-1 min-w-0 overflow-hidden">
                 <TerminalGrid />
+                {/* doppel's space covers the grid area while it is shown. */}
+                <DoppelSpaceHost />
               </main>
             </div>
             <Show when={showWizard()}>

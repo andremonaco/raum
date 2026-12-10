@@ -35,6 +35,7 @@ import {
   setFocusedPaneId,
 } from "../stores/runtimeLayoutStore";
 import { terminalStore } from "../stores/terminalStore";
+import { closeDoppelInbox } from "./doppelSpace";
 import { activateView } from "./viewActivation";
 
 export type DoppelItemKind = "loose_end" | "gap" | "risk" | "next";
@@ -1342,34 +1343,21 @@ export function doppelItemForSession(
   return undefined;
 }
 
-/** Whether the chat (the face's popover) is open. Lives here so the
- *  shortcut and the toasts can open it from anywhere. */
-export interface DoppelInboxState {
-  open: boolean;
-  /** Put the cursor in the message box (the shortcut does). */
-  focusComposer: boolean;
-}
-
-const CLOSED_INBOX: DoppelInboxState = {
-  open: false,
-  focusComposer: false,
-};
-const [inbox, setInbox] = createSignal<DoppelInboxState>(CLOSED_INBOX);
-
-export const doppelInbox = inbox;
-
-export function openDoppelInbox(opts: { focusComposer?: boolean } = {}): void {
-  setInbox({ open: true, focusComposer: opts.focusComposer ?? false });
-}
+// Whether doppel's space is shown lives in its own module (`doppelSpace.ts`),
+// so the navigation helper and the native grid can read it.
+export {
+  type DoppelInboxState,
+  closeDoppelInbox,
+  doppelInbox,
+  doppelSpaceOpen,
+  openDoppelInbox,
+  toggleDoppelInbox,
+} from "./doppelSpace";
 
 /** The project a doppel OS banner is about: its click carries
  *  `doppel:<slug>` where other banners carry a session id. */
 export function doppelBannerProject(sessionId: string): string | null {
   return sessionId.startsWith("doppel:") ? sessionId.slice("doppel:".length) || null : null;
-}
-
-export function closeDoppelInbox(): void {
-  if (inbox().open) setInbox(CLOSED_INBOX);
 }
 
 /** The face's one-off reactions. A fresh object every time, so the same
@@ -2593,6 +2581,8 @@ export function showDoppelSession(slug: string, item: DoppelItem): boolean {
   if (existing) {
     if (isPaneMinimized(existing.id)) restorePane(existing.id);
     setFocusedPaneId(existing.id);
+    // The pane is in the grid: leave doppel's space to show it.
+    closeDoppelInbox();
     return true;
   }
   const record = terminalStore.byId[sessionId];
@@ -3577,7 +3567,7 @@ export function doppelDay(atMs: number, now: number): string {
 
 export function __resetDoppelForTests(): void {
   setViews(reconcile({}));
-  setInbox(CLOSED_INBOX);
+  closeDoppelInbox();
   setReaction(null);
   setBriefingSignal(null);
   memoryFlags.clear();

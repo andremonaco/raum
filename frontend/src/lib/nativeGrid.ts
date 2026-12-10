@@ -79,6 +79,7 @@ import {
 import { markOutput, terminalStore } from "../stores/terminalStore";
 import { initUsage, usageReport } from "../stores/usageStore";
 import { doppelAttribution, doppelItemForSession } from "./doppel";
+import { doppelSpaceOpen } from "./doppelSpace";
 import { paneUsage, type PaneUsage } from "./paneUsage";
 import { kindDisplayLabel, type AgentKind } from "./agentKind";
 import { pasteDroppedPaths } from "./fileDrop";
@@ -3492,11 +3493,14 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
 
   createEffect(() => {
     const crossProject = options.crossProjectMode() !== null;
+    // doppel's space fills the grid area: no pane is drawn under it, none
+    // holds the keyboard, and nothing can be dropped or resized.
+    const doppel = doppelSpaceOpen();
     const currentBounds = bounds();
     const tree = options.tree();
     // A drag preview is project-view only: the spotlight has no drops.
-    const preview = crossProject ? null : options.preview();
-    const panes = collectGridPanes({
+    const preview = crossProject || doppel ? null : options.preview();
+    const collected = collectGridPanes({
       surfaces: options.surfaces(),
       panes: runtimeLayoutStore.panes,
       crossProject,
@@ -3533,6 +3537,7 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
       // The entrance only where the web plays one (not under reduced motion).
       entering: theme().motion.enter ? enteringPaneIds() : undefined,
     });
+    const panes = doppel ? collected.map((pane) => ({ ...pane, visible: false })) : collected;
     if (panes.some((pane) => pane.visible && pane.reviewable)) void initUsage();
     for (const pane of panes) {
       if (pane.visible && pane.rect) lastRects.set(pane.id, pane.rect);
@@ -3546,29 +3551,32 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         panes.find((pane) => pane.visible && pane.cellId === cell && cell !== null)?.id ??
         null)
       : cell;
-    const dividers = crossProject
-      ? { dividers: [], bindings: new Map<string, GridDividerBinding>() }
-      : gridDividers(tree, currentBounds);
+    const dividers =
+      crossProject || doppel
+        ? { dividers: [], bindings: new Map<string, GridDividerBinding>() }
+        : gridDividers(tree, currentBounds);
     latest = {
       input: {
         bounds: currentBounds,
         gap: gap(),
-        maximized: crossProject ? null : options.maximized(),
+        maximized: crossProject || doppel ? null : options.maximized(),
         // While the review picker (web) is open, no pane is focused for the
         // grid: a change to null makes it hand the keyboard to the webview,
         // so Enter / Escape reach the picker rather than a native terminal.
         // Closing the picker restores the real focus, and with it the
         // terminal's keyboard.
-        focused: pendingReviewPicker() !== null ? null : focused,
+        focused: pendingReviewPicker() !== null || doppel ? null : focused,
         // Pane drag-and-drop works in the project view only, as on the web.
-        dropTargets: !crossProject,
+        dropTargets: !crossProject && !doppel,
         drag: preview ? gridDrag(preview, tree) : null,
         panes,
         dividers: dividers.dividers,
         theme: theme(),
       },
       bindings: dividers.bindings,
-      view: `${crossProject ? `x:${options.crossProjectMode()}` : options.viewKey()}`,
+      view: doppel
+        ? "doppel"
+        : `${crossProject ? `x:${options.crossProjectMode()}` : options.viewKey()}`,
     };
     scheduleFlush();
   });

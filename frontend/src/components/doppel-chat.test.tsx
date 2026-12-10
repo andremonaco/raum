@@ -514,7 +514,7 @@ describe("<DoppelChat> cards", () => {
     );
     const cards = screen.getAllByTestId("doppel-item");
     expect(cards.map((c) => c.dataset.status)).toEqual(["open", "claimed", "landed", "open"]);
-    expect(cards[0]!.textContent).toContain("build · loose end");
+    expect(cards[0]!.textContent).toContain("Loose end in build");
     expect(within(cards[1]!).getByTestId("doppel-working").textContent).toBe(
       "Codex is working on it",
     );
@@ -813,17 +813,17 @@ describe("<DoppelChat> cards", () => {
         ],
       }),
     );
-    // Why it matters is always said; the rest waits behind "Details".
+    // Why it matters is always said; the rest waits behind "More details".
     expect(screen.getByText("The agent said it did not run the e2e suite.")).toBeTruthy();
     expect(screen.getByTestId("doppel-item").textContent).toContain("investigated");
     expect(screen.queryByText("src/retry.rs:40")).toBeNull();
     expect(screen.queryByTestId("doppel-details")).toBeNull();
     const toggle = screen.getByLabelText("Show details of: Cover the retry path with a test");
-    expect(toggle.textContent).toBe("Details");
+    expect(toggle.textContent).toBe("More details");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
 
     await fireEvent.click(toggle);
-    expect(toggle.textContent).toBe("Less");
+    expect(toggle.textContent).toBe("Fewer details");
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(toggle.getAttribute("aria-label")).toBe(
       "Hide details of: Cover the retry path with a test",
@@ -852,7 +852,7 @@ describe("<DoppelChat> cards", () => {
     chat(view({ items: [item()] }));
     await fireEvent.click(screen.getByLabelText(/^Show details of:/));
     const fold = screen.getByTestId("doppel-prompt");
-    const toggle = within(fold).getByText("What the agent will be told");
+    const toggle = within(fold).getByText("What the agent will be told").closest("button")!;
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(fold.querySelector("pre")).toBeNull();
     // Nothing is fetched until it is asked for.
@@ -1590,7 +1590,8 @@ describe("<DoppelChat> header and footer", () => {
     );
     const opened = await settingsOpened(() => fireEvent.click(meter));
     expect(opened).toEqual([{ section: "doppel" }]);
-    expect(doppelInbox().open).toBe(false);
+    // Settings open over doppel's space; closing them comes back to it.
+    expect(doppelInbox().open).toBe(true);
   });
 
   it("measures a dollar budget in dollars", () => {
@@ -1645,7 +1646,7 @@ describe("<DoppelChat> header and footer", () => {
     expect(level()).toBe("warn");
   });
 
-  it("has one button in its header: the gear to Settings → doppel", async () => {
+  it("has one button in its header: the gear to Settings → doppel, which opens over it", async () => {
     openDoppelInbox();
     chat();
     expect(screen.queryByLabelText("doppel options")).toBeNull();
@@ -1653,7 +1654,7 @@ describe("<DoppelChat> header and footer", () => {
       fireEvent.click(screen.getByLabelText("doppel settings")),
     );
     expect(opened).toEqual([{ section: "doppel" }]);
-    expect(doppelInbox().open).toBe(false);
+    expect(doppelInbox().open).toBe(true);
   });
 });
 

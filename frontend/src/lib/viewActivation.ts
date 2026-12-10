@@ -20,6 +20,7 @@
 
 import { batch, createSignal, untrack } from "solid-js";
 
+import { closeDoppelInbox } from "./doppelSpace";
 import {
   beginNavigation,
   finishNavigation,
@@ -246,6 +247,8 @@ export function activateView(target: ActivationTarget): number {
     markNavigation(token, "handler");
 
     batch(() => {
+      // Going to a project, worktree or pane leaves doppel's space.
+      closeDoppelInbox();
       setActiveProjectSlug(slug);
       if (target.scope) {
         if (target.scope.mode === "all") setActiveWorktreeAll(slug);

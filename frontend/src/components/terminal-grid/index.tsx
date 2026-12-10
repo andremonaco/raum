@@ -51,6 +51,7 @@ import { installKeyboardHandoff } from "../../lib/keyboardHandoff";
 import { choosePanePlacement, type PointerPoint } from "../../lib/panePlacement";
 import { terminalFontSize } from "../../lib/terminalFont";
 import { readGap, readGridStyle, useNativeGrid } from "../../lib/nativeGrid";
+import { closeDoppelInbox } from "../../lib/doppelSpace";
 import { createPaneEnterTracker } from "../../lib/paneMotion";
 import { TERMINAL_SELF_HEAL_EVENT, type TerminalSelfHealDetail } from "../../lib/paneEvents";
 import { timeMemoSettle } from "../../lib/perf";
@@ -597,8 +598,10 @@ export const TerminalGrid: Component = () => {
       );
       setFocusedPaneId(id);
       // Drop maximize when a new pane appears — the user just asked for a new
-      // terminal to type in, so they want to see (and reach) it.
+      // terminal to type in, so they want to see (and reach) it. For the same
+      // reason it leaves doppel's space.
       clearMaximize();
+      closeDoppelInbox();
     }
     window.addEventListener("raum:spawn-requested", onSpawn);
     onCleanup(() => window.removeEventListener("raum:spawn-requested", onSpawn));
