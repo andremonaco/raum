@@ -2379,8 +2379,8 @@ function usd(micros: number): string {
  *  nothing to say about it. A watch counts as checked when it answered in a
  *  project where it was not blind; what could not be seen is said per
  *  project ("CI on shop"), unless only one project is involved. What doppel
- *  follows is one line per duty under its project (`byProject`), counted in
- *  `followed`. */
+ *  follows is under its project (`byProject`), counted in `followed`: one
+ *  line per duty, and a project's failures together in one sentence. */
 export function doppelBriefingLines(
   b: DoppelBriefing,
   projectName: (slug: string) => string = (slug) => slug,
@@ -2414,7 +2414,17 @@ export function doppelBriefingLines(
       group = { projectSlug: d.projectSlug, lines: [] };
       byProject.push(group);
     }
-    group.lines.push(briefDutyLine(d, b.untilMs));
+    if (!d.standing) {
+      group.lines.push(briefDutyLine(d, b.untilMs));
+      continue;
+    }
+    // A project's failures are said together, where the first one stands.
+    const failures = b.duties.filter((x) => x.standing && x.projectSlug === d.projectSlug);
+    if (failures[0] === d) {
+      group.lines.push(
+        failures.length === 1 ? briefDutyLine(d, b.untilMs) : failuresLine(failures, b.untilMs),
+      );
+    }
   }
   const settled = b.duties.filter((d) => d.state === "done").length;
   const failing = b.duties.filter((d) => d.standing).length;
@@ -2446,6 +2456,59 @@ function briefDutyLine(d: DoppelBriefDuty, until: number): string {
   if (d.standing) return `${d.title}, since ${doppelAge(d.sinceMs, until)}`;
   const result = d.result ?? (d.state === "done" ? "done" : "waiting on you");
   return `${d.title}: ${result}`;
+}
+
+/** `high severity vulnerability in \`tar\`: …` (a security alert as its
+ *  watch words it) or `High alert in tar (GHSA-…)` (the update followed for
+ *  it): the severity and the package. */
+const ALERT_TITLE = /^(critical|high)(?: severity vulnerability in `([^`]+)`| alert in ([^\s(]+))/i;
+/** "workflow \`Test\` is failing on \`main\`": the workflow and where. */
+const WORKFLOW_TITLE = /^workflow `([^`]+)` is failing on (.+)$/;
+/** Packages named in a sentence before the rest are counted. */
+const MAX_NAMED_PACKAGES = 3;
+
+/** Several failures of one project in a sentence that names each: security
+ *  alerts counted by severity with their packages, workflows failing in the
+ *  same place together, anything else by its title. Ends with since when,
+ *  or since when the oldest fails. */
+function failuresLine(failures: DoppelBriefDuty[], until: number): string {
+  const alerts = { critical: 0, high: 0, packages: [] as string[] };
+  const workflows = new Map<string, string[]>();
+  const parts: string[] = [];
+  for (const d of failures) {
+    const alert = ALERT_TITLE.exec(d.title);
+    const workflow = WORKFLOW_TITLE.exec(d.title);
+    if (alert) {
+      alerts[alert[1]!.toLowerCase() === "critical" ? "critical" : "high"] += 1;
+      const pkg = alert[2] ?? alert[3]!;
+      if (!alerts.packages.includes(pkg)) alerts.packages.push(pkg);
+    } else if (workflow) {
+      workflows.set(workflow[2]!, [...(workflows.get(workflow[2]!) ?? []), workflow[1]!]);
+    } else {
+      parts.push(d.title);
+    }
+  }
+  for (const [where, names] of workflows) {
+    const quoted = listWords(names.map((n) => `\`${n}\``));
+    parts.unshift(`${names.length === 1 ? "workflow" : "workflows"} ${quoted} on ${where}`);
+  }
+  if (alerts.packages.length > 0) {
+    const severities = [
+      alerts.critical > 0 ? `${alerts.critical} critical` : null,
+      alerts.high > 0 ? `${alerts.high} high` : null,
+    ].filter((x): x is string => x != null);
+    const named = alerts.packages.slice(0, MAX_NAMED_PACKAGES).map((n) => `\`${n}\``);
+    const more = alerts.packages.length - named.length;
+    if (more > 0) named.push(count(more, "more package", "more packages"));
+    const total = alerts.critical + alerts.high;
+    parts.push(
+      `${listWords(severities)} security ${total === 1 ? "alert" : "alerts"} in ${listWords(named)}`,
+    );
+  }
+  const ages = failures.map((d) => doppelAge(d.sinceMs, until));
+  const oldest = doppelAge(Math.min(...failures.map((d) => d.sinceMs)), until);
+  const since = ages.every((a) => a === oldest) ? `since ${oldest}` : `the oldest since ${oldest}`;
+  return `Still failing, ${since}: ${parts.join("; ")}.`;
 }
 
 /**

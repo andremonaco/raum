@@ -22,6 +22,7 @@ import {
   doppelBriefingLines,
   doppelBriefingOpen,
   doppelBriefingWins,
+  doppelInline,
   doppelElapsed,
   DOPPEL_USAGE_DISCLAIMER,
   doppelView,
@@ -218,6 +219,17 @@ export const DoppelDisclaimer: Component<{ class?: string }> = (p) => (
 
 const projectName = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
 
+/** Plain text with its `code` runs set as code. */
+const InlineCode: Component<{ text: string }> = (p) => (
+  <For each={doppelInline(p.text)}>
+    {(run) => (
+      <Show when={run.code} fallback={run.text}>
+        <code class="rounded bg-surface-sunken px-1 py-px font-mono text-[11px]">{run.text}</code>
+      </Show>
+    )}
+  </For>
+);
+
 /**
  * What happened while the user was away, reward first: what it handled, what
  * is new and needs them (the most pressing with its one action), what it
@@ -339,8 +351,8 @@ export const DoppelBriefingView: Component<{
             <ul>
               <For each={p.compact ? group.lines.slice(0, 2) : group.lines}>
                 {(line) => (
-                  <li class="truncate" title={line}>
-                    {line}
+                  <li class={p.compact ? "truncate" : undefined} title={line}>
+                    <InlineCode text={line} />
                   </li>
                 )}
               </For>

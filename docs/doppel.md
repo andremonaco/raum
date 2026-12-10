@@ -225,7 +225,9 @@ requests count as new, not only cards.
 **While you were away.** raum tells doppel when its window loses and regains
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
-with the face cheering) and what it followed up, under each project, what is
+with the face cheering) and what it followed up, under each project (a
+project's failures in one sentence that names them: "Still failing, since
+18h: workflow `Test` on `main`; 8 high security alerts in `tar`."), what is
 new and needs you (the most pressing with its one action), what it checked
 and what it could not see, per project, and how many looks it took and what
 they cost. When raum was closed during that time, the briefing says first
