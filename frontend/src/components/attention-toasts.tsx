@@ -7,10 +7,10 @@
  *
  * Anatomy: project sigil (in project color) + project name, harness tab
  * label in muted mono, elapsed time tinted by state (waiting / errored /
- * done). A waiting toast says what the agent asks for ("Claude wants to run
- * a command" + the command); a permission it can answer carries inline
- * Allow / Deny, a question or plan does not. Clicking the body focuses the
- * pane.
+ * done). A waiting toast says what the agent asks for: the command it wants
+ * to run, as code, or a sentence ("Claude wants to edit a file" + the file);
+ * a permission it can answer carries inline Allow / Deny, a question or plan
+ * does not. Clicking the body focuses the pane.
  *
  * Renders nothing itself — mount once next to `<Toaster />`.
  */
@@ -71,6 +71,7 @@ const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (pro
     return {
       sentence: requestSentence(props.item.session.harness, d),
       detail: d.detail,
+      command: d.command === true,
       replyable: Boolean(p.requestId) && isReplyable(d),
     };
   });
@@ -129,15 +130,28 @@ const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (pro
           </span>
           <Show when={request()}>
             {(r) => (
-              <span
-                class="truncate text-[11px] text-muted-foreground"
-                title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
+              <Show
+                when={r().command}
+                fallback={
+                  <span
+                    class="truncate text-[11px] text-muted-foreground"
+                    title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
+                  >
+                    <span class="font-medium text-foreground-subtle">{r().sentence}</span>
+                    <Show when={r().detail}>
+                      <span class="font-mono text-[10.5px]"> {r().detail}</span>
+                    </Show>
+                  </span>
+                }
               >
-                <span class="font-medium text-foreground-subtle">{r().sentence}</span>
-                <Show when={r().detail}>
-                  <span class="font-mono text-[10.5px]"> {r().detail}</span>
-                </Show>
-              </span>
+                <code
+                  class="mt-1 line-clamp-2 rounded bg-surface-sunken px-1.5 py-1 font-mono text-[11px] leading-snug text-foreground [overflow-wrap:anywhere]"
+                  title={r().detail}
+                  data-testid="attention-toast-command"
+                >
+                  {r().detail}
+                </code>
+              </Show>
             )}
           </Show>
         </span>

@@ -13,6 +13,11 @@ const permission = (action: string, detail = ""): RequestDescription => ({
   detail,
 });
 
+const command = (detail: string): RequestDescription => ({
+  ...permission("wants to run a command", detail),
+  command: true,
+});
+
 describe("describeRequest", () => {
   it("words Claude Code's own dialogs instead of naming the tool", () => {
     expect(
@@ -53,7 +58,7 @@ describe("describeRequest", () => {
         tool_name: "Bash",
         tool_input: { command: "rm -rf node_modules\necho done", description: "cleanup" },
       }),
-    ).toEqual(permission("wants to run a command", "rm -rf node_modules"));
+    ).toEqual(command("rm -rf node_modules"));
 
     expect(
       describeRequest({
@@ -149,7 +154,7 @@ describe("describeRequest", () => {
         patterns: ["rm *"],
         metadata: { command: "rm -f /tmp/x" },
       }),
-    ).toEqual(permission("wants to run a command", "rm -f /tmp/x"));
+    ).toEqual(command("rm -f /tmp/x"));
 
     expect(
       describeRequest({
@@ -210,13 +215,20 @@ describe("describeRequest", () => {
     );
   });
 
-  it("truncates a long detail to 80 chars", () => {
+  it("truncates a long detail to 80 chars, a command to 200", () => {
     const { detail } = describeRequest({
-      tool_name: "Bash",
-      tool_input: { command: "x".repeat(200) },
+      tool_name: "Edit",
+      tool_input: { file_path: "x".repeat(200) },
     });
     expect(detail).toHaveLength(80);
     expect(detail.endsWith("…")).toBe(true);
+
+    const long = describeRequest({
+      tool_name: "Bash",
+      tool_input: { command: "x".repeat(300) },
+    });
+    expect(long.detail).toHaveLength(200);
+    expect(long.detail.endsWith("…")).toBe(true);
 
     const q = describeRequest({
       tool_name: "AskUserQuestion",
