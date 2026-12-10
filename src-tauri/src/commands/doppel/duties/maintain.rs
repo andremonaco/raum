@@ -6,18 +6,21 @@
 //! [`material`] counts the failing checks' logs with raum's reducer and
 //! finds where the project uses the package; after a `fix` answer,
 //! [`after_fix_answer`] makes the card and starts the fix only where fixes
+//! may start on their own. What code decides alone (ready to merge, only
+//! conflicting, alerts one fix can update) is one duty with one line
+//! (`maintain::batch`), and [`auto_fix_batch`] starts its fix where fixes
 //! may start on their own.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use raum_core::config::DoppelConfig;
+use raum_core::config::{DependabotMerge, DoppelConfig};
 use raum_core::doppel::duty::maintain::{
-    self, ACTION_HOLD, AlertRow, Checks, ClosedPr, MaintainDetail, Seen, UpdateMaterial, UpdatePr,
+    self, ACTION_CHOOSE, ACTION_HOLD, AlertRow, Checks, ClosedPr, MaintainDetail, Seen,
+    UpdateMaterial, UpdatePr, batch,
 };
 use raum_core::doppel::duty::work::{self, Material};
-use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::logs::{self, LogDigest, LogFormat};
 use raum_core::doppel::{
@@ -30,7 +33,9 @@ use tracing::{debug, warn};
 
 use super::super::dispatch::{auto_fix_refusal, isolated_worker_installed};
 use super::super::service::{DoppelService, file_lines, now_ms, usage_excerpts};
-use super::super::watch::{DependabotPr, WatchReport, failing_checks, gh_json, run_bounded_raw};
+use super::super::watch::{
+    DependabotPr, WatchReport, can_auto_merge, failing_checks, gh_json, run_bounded_raw,
+};
 use super::work::StepEnv;
 use crate::commands::github::gh;
 use crate::state::AppHandleState;
@@ -67,45 +72,66 @@ async fn read_alert(root: &Path, number: u64) -> Option<AlertRow> {
     maintain::parse_alert(&gh_json(gh::run(root, &["api", &path]).await).ok()?)
 }
 
-/// Bring the project's maintain duties up to this beat. `muted_prs` /
-/// `muted_alerts`: those watches are switched off.
+/// What the developer set that maintain's sync keeps to.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Switches {
+    /// The Dependabot pull request watch is switched off.
+    pub muted_prs: bool,
+    /// The security alert watch is switched off.
+    pub muted_alerts: bool,
+    /// What raum merges itself, which the developer is not asked to merge.
+    pub merges: DependabotMerge,
+}
+
+/// Bring the project's maintain duties up to this beat.
+///
+/// Nothing is said here: every duty is opened, moved and folded into the
+/// project's batch (`maintain::batch`) without a word, and speaks with the
+/// message its step writes (`work::apply_answer`).
 pub(super) async fn sync(
     svc: &DoppelService,
     slug: &str,
     root: &Path,
-    muted_prs: bool,
-    muted_alerts: bool,
+    switches: Switches,
     report: &WatchReport,
     now: u64,
-) -> Vec<Tell> {
+) {
+    let Switches {
+        muted_prs,
+        muted_alerts,
+        merges,
+    } = switches;
     let store = svc.store();
     let live: Vec<Duty> = store
         .duties(slug, DutyFilter::Live)
         .into_iter()
         .filter(|d| d.kind == DutyKind::Maintain)
         .collect();
-    let mut tells: Vec<Tell> = Vec::new();
-    let mut push = |written: Result<Option<Duty>, _>, told: bool| match written {
-        Ok(Some(after)) if told => tells.push(work::tell(&after)),
-        Ok(_) => {}
-        Err(e) => warn!(error = %e, project = slug, "doppel: update duty not saved"),
+    let saved = |written: Result<Option<Duty>, raum_core::store::StoreError>| match written {
+        Ok(after) => after,
+        Err(e) => {
+            warn!(error = %e, project = slug, "doppel: update duty not saved");
+            None
+        }
     };
     if muted_prs && muted_alerts {
         for duty in &live {
-            let written = store.update_duty(slug, &duty.id, now, |d| {
+            saved(store.update_duty(slug, &duty.id, now, |d| {
                 work::drop_muted(d);
                 true
-            });
-            push(written, true);
+            }));
         }
-        return tells;
+        return;
     }
     let prs_ran = !muted_prs && ran(report, WATCH_DEPENDABOT_PRS);
     let alerts_ran =
         !muted_alerts && (ran(report, WATCH_SECURITY_ALERTS) || !report.alerts.is_empty());
     if !prs_ran && !alerts_ran {
-        return tells;
+        return;
     }
+    // The batch is made from both lists: it moves only on a beat that read
+    // every list that is not switched off.
+    let both = (muted_prs || prs_ran) && (muted_alerts || alerts_ran);
     let mut prs: Vec<UpdatePr> = if prs_ran {
         report.dependabot.iter().map(DependabotPr::update).collect()
     } else {
@@ -120,7 +146,7 @@ pub(super) async fn sync(
             .filter(|_| alerts_ran)
             .find(|a| a.state == "open" && a.severe() && a.subject() == subject)
     };
-    for duty in &live {
+    for duty in live.iter().filter(|d| !batch::is_batch(d)) {
         let d = MaintainDetail::of(duty);
         let closed = match d.pr {
             Some(n) if prs_ran && !prs.iter().any(|p| p.number == n) => closed_pr(root, n).await,
@@ -139,53 +165,124 @@ pub(super) async fn sync(
             closed,
             alert: alert.as_ref(),
         };
-        let mut told = false;
-        let written = store.update_duty(slug, &duty.id, now, |d| {
-            told = maintain::advance(d, &seen, now);
+        saved(store.update_duty(slug, &duty.id, now, |d| {
+            maintain::advance(d, &seen, now);
+            // What code can decide alone is the batch's from here on.
+            if both && maintain::belongs_to_batch(d, seen.pr, now) {
+                work::drop(d, maintain::FOLDED);
+            }
             true
-        });
-        push(written, told);
+        }));
     }
-    // What is not followed yet: one duty per package.
-    let mut followed: Vec<String> = store
-        .duties(slug, DutyFilter::Live)
-        .into_iter()
-        .filter(|d| d.kind == DutyKind::Maintain)
-        .map(|d| d.subject)
-        .collect();
-    let mut opened: Vec<_> = Vec::new();
+    // What is not followed yet and needs a model's help: one duty per
+    // package, with the alert its pull request fixes.
+    let own = || -> Vec<String> {
+        store
+            .duties(slug, DutyFilter::Live)
+            .into_iter()
+            .filter(|d| d.kind == DutyKind::Maintain && !batch::is_batch(d))
+            .map(|d| d.subject)
+            .collect()
+    };
+    let mut followed = own();
     for pr in &prs {
         let subject = pr.subject();
         if followed.contains(&subject) {
             continue;
         }
-        let new = match open_alert(&subject) {
-            Some(alert) => maintain::opens_alert(alert, Some(pr), now),
-            None => maintain::opens_pr(pr, now),
-        };
-        if let Some(new) = new {
-            followed.push(subject);
-            opened.push(new);
-        }
-    }
-    for alert in report.alerts.iter().filter(|_| alerts_ran) {
-        let subject = alert.subject();
-        if followed.contains(&subject) {
+        let Some(mut new) = maintain::opens_pr(pr, now) else {
             continue;
+        };
+        if let Some(with_alert) =
+            open_alert(&subject).and_then(|alert| maintain::opens_alert(alert, Some(pr), now))
+        {
+            new = with_alert;
         }
-        if let Some(new) = maintain::opens_alert(alert, newest(&subject), now) {
-            followed.push(subject);
-            opened.push(new);
-        }
-    }
-    for new in opened {
-        match store.open_duty(slug, new, now) {
-            Ok(Opened::New(duty)) => push(Ok(Some(duty)), true),
-            Ok(_) => {}
-            Err(e) => warn!(error = %e, project = slug, "doppel: update duty not opened"),
+        followed.push(subject);
+        if let Err(e) = store.open_duty(slug, new, now) {
+            warn!(error = %e, project = slug, "doppel: update duty not opened");
         }
     }
-    tells
+    if !both {
+        return;
+    }
+    // The routine rest: one duty, one line.
+    let followed = own();
+    let by_raum: Vec<u64> = report
+        .dependabot
+        .iter()
+        .filter(|pr| can_auto_merge(pr, merges))
+        .map(|pr| pr.number)
+        .collect();
+    let alerts: &[AlertRow] = if alerts_ran { &report.alerts } else { &[] };
+    let members = batch::collect(
+        &prs,
+        alerts,
+        |subject| followed.iter().any(|s| s == subject),
+        |pr| by_raum.contains(&pr.number),
+        now,
+    );
+    // It says nothing here: when the developer has something to do, the
+    // duty asks for the step that writes its message (`batch::job`).
+    match live.iter().find(|d| batch::is_batch(d)) {
+        Some(duty) => {
+            saved(store.update_duty(slug, &duty.id, now, |d| {
+                batch::advance(d, members.clone(), now);
+                true
+            }));
+        }
+        None => {
+            if let Some(new) = batch::opens(members, now)
+                && let Err(e) = store.open_duty(slug, new, now)
+            {
+                warn!(error = %e, project = slug, "doppel: updates not opened");
+            }
+        }
+    }
+}
+
+/// The project's routine updates have alerts one fix can update, and fixes
+/// may start on their own here: make the card and start it, through the
+/// same gates as any fix doppel starts (`auto_fix_refusal`,
+/// `may_auto_fix`). Where fixes wait for a click, nothing is made: the
+/// line's own Fix makes the card then.
+pub(super) fn auto_fix_batch<R: Runtime>(
+    svc: &DoppelService,
+    app: &AppHandle<R>,
+    slug: &str,
+    cfg: &DoppelConfig,
+    default_branch: &str,
+    backing_off: bool,
+) {
+    if cfg.fix != raum_core::config::Autonomy::Auto || !svc.ledger(slug).understanding.ready() {
+        return;
+    }
+    let Some(duty) = svc
+        .store()
+        .duties(slug, DutyFilter::Live)
+        .into_iter()
+        .find(batch::wants_fix)
+    else {
+        return;
+    };
+    let id = match super::work::card_item(svc, slug, &duty, default_branch, 0) {
+        Ok(id) => id,
+        Err(why) => {
+            debug!(
+                project = slug,
+                why, "doppel: no card for the routine updates"
+            );
+            return;
+        }
+    };
+    let ledger = svc.ledger(slug);
+    let isolatable = isolated_worker_installed();
+    match auto_fix_refusal(cfg, &ledger, &id, isolatable, backing_off, now_ms()) {
+        None if svc.may_auto_fix(slug, &id) => {
+            super::super::dispatch::spawn_auto_fix(app, slug, &id);
+        }
+        why => debug!(project = slug, item = %id, ?why, "doppel: the updates' fix waits"),
+    }
 }
 
 // ---- before a step -----------------------------------------------------------
@@ -194,6 +291,9 @@ pub(super) async fn sync(
 /// raum's reducer (never a log line), and where the project uses the
 /// package.
 pub(super) async fn material(root: &Path, duty: &Duty) -> Result<Material, String> {
+    if batch::is_batch(duty) {
+        return Ok(Material::Batch);
+    }
     let d = MaintainDetail::of(duty);
     let mut signatures: Vec<String> = Vec::new();
     if let Some(n) = d.pr.filter(|_| d.checks == Checks::Red) {
@@ -377,8 +477,24 @@ pub(super) fn act(
     slug: &str,
     duty: &Duty,
     action: &str,
+    arg: Option<&str>,
 ) -> Result<String, String> {
     match action {
+        ACTION_CHOOSE => {
+            let package = arg.map(str::trim).unwrap_or_default();
+            let mut left_out = None;
+            svc.store()
+                .update_duty(slug, &duty.id, now_ms(), |d| {
+                    left_out = batch::choose(d, package);
+                    left_out.is_some()
+                })
+                .map_err(|e| e.to_string())?;
+            match left_out {
+                Some(true) => Ok(format!("Left out {package}: no fix updates it.")),
+                Some(false) => Ok(format!("{package} is part of the fix again.")),
+                None => Err("That package is not among the updates.".to_string()),
+            }
+        }
         ACTION_HOLD => {
             svc.store()
                 .update_duty(slug, &duty.id, now_ms(), |d| {

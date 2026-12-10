@@ -547,13 +547,18 @@ fn issue_text_is_read_only_by_a_tool_less_run() {
         job.prompt
             .contains("\n# What doppel said about it before\nnothing yet\n")
     );
-    assert!(job.prompt.ends_with(
+    // It ends with what the step writes itself: the message the developer
+    // reads.
+    assert!(job.prompt.ends_with(&format!(
         "`summary` is one sentence for the developer on what the issue asks. If you cannot \
-         tell, say so in `summary` and choose `wait`.\n"
-    ));
+         tell, say so in `summary` and choose `wait`.\n{}\n",
+        work::MESSAGE
+    )));
     assert_eq!(
         job.schema["required"],
-        json!(["decision", "summary", "reason", "places", "draft"])
+        json!([
+            "decision", "summary", "reason", "places", "draft", "message"
+        ])
     );
     // A respond step is never shown nothing.
     assert!(work::job(&duty, "", &Material::None, NOW).is_none());

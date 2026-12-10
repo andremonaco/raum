@@ -80,6 +80,9 @@ import {
   doppelPresence,
   doppelReceipt,
   doppelRecommendation,
+  doppelFixQuestion,
+  doppelDutyFixQuestion,
+  declineDoppelFix,
   doppelSkipLabel,
   doppelStage,
   doppelStatusLine,
@@ -259,12 +262,11 @@ const Inline: Component<{ text: string; projects?: readonly ProjectListItem[] }>
 );
 
 /** What a row of the conversation shows: a timeline entry, or one of the
- *  things only this opening of the chat has (the briefing, the return
- *  brief, the one-time note on what doppel costs). */
+ *  things only this opening of the chat has (the briefing, the one-time
+ *  note on what doppel costs). */
 type Row = { tail: boolean; head: boolean; day: string | null } & (
   | DoppelEntry
   | { kind: "briefing"; key: string; atMs: number; slug: string; briefing: DoppelBriefing }
-  | { kind: "brief"; key: string; atMs: number; slug: string; text: string }
   | { kind: "intro"; key: string; atMs: number; slug: string }
 );
 
@@ -275,9 +277,7 @@ type RowSeed = Row extends infer R
   : never;
 
 const sideOf = (row: RowSeed): "user" | "doppel" | "event" =>
-  row.kind === "briefing" || row.kind === "brief" || row.kind === "intro"
-    ? "doppel"
-    : doppelEntrySide(row);
+  row.kind === "briefing" || row.kind === "intro" ? "doppel" : doppelEntrySide(row);
 
 /** A bubble, with the small face next to the last one of doppel's run. */
 const Bubble: Component<{
@@ -477,6 +477,8 @@ const CardBubble: Component<{
     }
   };
   const change = (what: string, call: Promise<unknown>) => doppelTry(call, what, p.onHint);
+  // A fix a look asked for, where fixes wait for the user: the card asks.
+  const fixQuestion = () => (live() ? doppelFixQuestion(p.item, p.view) : null);
 
   return (
     <Bubble
@@ -484,6 +486,21 @@ const CardBubble: Component<{
       tail={p.tail}
       wide
       menuLabel={`Actions for: ${p.item.title}`}
+      choices={
+        fixQuestion() ? (
+          <Choices
+            what={p.item.title}
+            disabled={pending() !== null}
+            choices={[
+              { label: "Fix it", run: () => void run("fix") },
+              {
+                label: "Not now",
+                run: () => change("leave it", declineDoppelFix(slug(), p.item.id)),
+              },
+            ]}
+          />
+        ) : undefined
+      }
       menu={() => (
         <div data-testid="doppel-actions">
           <Show when={p.onReply}>
@@ -636,10 +653,21 @@ const CardBubble: Component<{
         )}
       </Show>
 
-      <Show when={live() && doppelRecommendation(p.item, p.view)}>
-        {(line) => (
-          <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-recommends">
-            {line()}
+      <Show
+        when={fixQuestion()}
+        fallback={
+          <Show when={live() && !p.item.fixNotNow && doppelRecommendation(p.item, p.view)}>
+            {(line) => (
+              <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-recommends">
+                {line()}
+              </p>
+            )}
+          </Show>
+        }
+      >
+        {(question) => (
+          <p class="mt-1.5 text-[12px]" data-testid="doppel-fix-question">
+            {question()}
           </p>
         )}
       </Show>
@@ -1149,15 +1177,6 @@ export const DoppelChat: Component<{
     );
   });
 
-  // A brief is about the time before this visit, and marking the project
-  // seen ends it; so each project's is taken once, the first time it is
-  // shown, and kept for as long as the chat is open.
-  const briefs = new Map<string, string | null>();
-  const briefOf = (view: DoppelView): string | null => {
-    if (!briefs.has(view.projectSlug)) briefs.set(view.projectSlug, view.brief);
-    return briefs.get(view.projectSlug) ?? null;
-  };
-
   const rows = createMemo<Row[]>(() => {
     const seeds: RowSeed[] = [
       ...doppelTimeline(
@@ -1165,8 +1184,8 @@ export const DoppelChat: Component<{
         older(),
       ),
     ];
-    // The briefing and the return brief belong to when the user came back;
-    // the note on cost is the newest thing until it was read.
+    // The briefing belongs to when the user came back; the note on cost is
+    // the newest thing until it was read.
     const extras: RowSeed[] = [];
     const b = doppelBriefing();
     if (b) {
@@ -1177,13 +1196,6 @@ export const DoppelChat: Component<{
         slug: slug(),
         briefing: b,
       });
-    }
-    for (const src of sources()) {
-      const text = briefOf(src.view);
-      if (text) {
-        const s = src.view.projectSlug;
-        extras.push({ kind: "brief", key: `${s}:brief`, atMs: openedAt, slug: s, text });
-      }
     }
     if (introShown) {
       extras.push({ kind: "intro", key: "intro", atMs: openedAt, slug: slug() });
@@ -1364,8 +1376,6 @@ export const DoppelChat: Component<{
         return { card: true };
       case "message":
         return owedDuty(row) ? { card: true } : {};
-      case "brief":
-        return {};
       default:
         return null;
     }
@@ -1476,6 +1486,15 @@ export const DoppelChat: Component<{
         setSamples({ slug: s, seq: m.seq, lines: null });
         void doppelLogSamples(s, duty.target, duty.sig).then((lines) =>
           setSamples((cur) => (cur?.slug === s && cur.seq === m.seq ? { ...cur, lines } : cur)),
+        );
+        return;
+      }
+      case "choose": {
+        const duty = action.duty;
+        if (!duty || !action.arg) return;
+        void actDoppelDuty(s, duty.id, "choose", action.arg).then(
+          (said) => setHint(said || null),
+          (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
         );
         return;
       }
@@ -1755,6 +1774,18 @@ export const DoppelChat: Component<{
                   const duty = doppelMessageDuty(m(), viewOf(row().slug)?.duties);
                   return doppelPublishQuestion(duty) ? duty : undefined;
                 };
+                // Something doppel follows that a fix would settle: it asks.
+                const fixDuty = () => {
+                  const view = viewOf(row().slug);
+                  const duty = doppelMessageDuty(m(), view?.duties);
+                  const question = doppelDutyFixQuestion(duty, view);
+                  return duty && question ? { duty, question } : undefined;
+                };
+                const dutyAct = (duty: DoppelDuty, action: "fix" | "hold") =>
+                  void actDoppelDuty(row().slug, duty.id, action).then(
+                    (said) => setHint(said || null),
+                    (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
+                  );
                 const outcomes = () =>
                   r().effects.flatMap((e) =>
                     e.state !== "awaiting" && e.outcome ? [e.outcome] : [],
@@ -1816,6 +1847,21 @@ export const DoppelChat: Component<{
                                 )
                               }
                             />
+                          ) : fixDuty() ? (
+                            <Choices
+                              what={fixDuty()!.duty.title}
+                              choices={[
+                                { label: "Fix it", run: () => dutyAct(fixDuty()!.duty, "fix") },
+                                ...(fixDuty()!.duty.actions.includes("hold")
+                                  ? [
+                                      {
+                                        label: "Not now",
+                                        run: () => dutyAct(fixDuty()!.duty, "hold"),
+                                      },
+                                    ]
+                                  : []),
+                              ]}
+                            />
                           ) : asking().length > 0 ? (
                             <For each={asking()}>
                               {(e) => (
@@ -1856,6 +1902,33 @@ export const DoppelChat: Component<{
                         <span class="whitespace-pre-wrap break-words">
                           <Inline text={m().text} projects={projects()} />
                         </span>
+                        <Show when={fixDuty()}>
+                          {(ask) => (
+                            <>
+                              <Show when={(ask().duty.fixes ?? []).length > 0}>
+                                <ul class="mt-1.5 text-[12px]" data-testid="doppel-fix-choices">
+                                  <For each={ask().duty.fixes}>
+                                    {(fix) => (
+                                      <li
+                                        classList={{ "line-through opacity-60": fix.leftOut }}
+                                        data-left-out={fix.leftOut ? "" : undefined}
+                                      >
+                                        <Inline text={`\`${fix.package}\``} /> to {fix.to} ·{" "}
+                                        {fix.severity}
+                                      </li>
+                                    )}
+                                  </For>
+                                </ul>
+                              </Show>
+                              <span
+                                class="mt-1.5 block text-[12px]"
+                                data-testid="doppel-fix-question"
+                              >
+                                <Inline text={ask().question} />
+                              </span>
+                            </>
+                          )}
+                        </Show>
                       </Bubble>
                       {examplesPopover()}
                     </div>
@@ -2029,15 +2102,6 @@ export const DoppelChat: Component<{
                         <DoppelBriefingView briefing={r().briefing} onAction={setHint} />
                       </div>
                     </Show>
-                  </Bubble>
-                </div>
-              )}
-            </Match>
-            <Match when={as("brief")}>
-              {(r) => (
-                <div data-testid="doppel-brief">
-                  <Bubble side="doppel" tail={row().tail}>
-                    {r().text}
                   </Bubble>
                 </div>
               )}

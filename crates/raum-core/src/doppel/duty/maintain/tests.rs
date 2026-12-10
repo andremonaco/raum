@@ -398,21 +398,28 @@ fn the_maintain_prompt_never_contains_a_pr_body_or_raw_log_line() {
     )
     .unwrap();
     // The plan's text (60 §3.6), all of it made by code.
-    assert_eq!(
-        job.prompt,
-        "# This run\nThe developer asked for this.\n\n# The task\nFollow up one dependency \
-         update to a decision.\n\n# The update\nDependabot #31: serde 1.0.210 → 2.0.0 — major \
-         bump; checks red; mergeable\nSecurity alert #7: high in serde \
-         (GHSA-abcd-efgh-ijkl); fixed in 2.0.0\nFailing checks, counted by raum:\n- test: 12 \
-         errors; E0599 at src/config.rs:40 ×9\nWhere this project uses serde:\n\
-         src/config.rs:3: use serde::Deserialize;\n\n# Your job\nChoose ONE `decision`:\n- \
-         `merge`: safe as it is; say why in `reason`. The developer merges.\n- `fix`: the \
-         project's code must change for the new version; name the places in `places` as \
-         `path:line`.\n- `rerun`: the failure does not come from this update; say which check \
-         in `reason`.\n- `rebase`: it only conflicts with the default branch.\n- `hold`: wait \
-         for something outside, such as a fixed release; say what in `reason`.\n- `decline`: \
-         close the update and keep the current version; say why in `reason`.\n`summary` is one \
-         sentence for the developer.\n"
+    let shown = "# This run\nThe developer asked for this.\n\n# The task\nFollow up one \
+                 dependency update to a decision.\n\n# The update\nDependabot #31: serde \
+                 1.0.210 → 2.0.0 — major bump; checks red; mergeable\nSecurity alert #7: high in \
+                 serde (GHSA-abcd-efgh-ijkl); fixed in 2.0.0\nFailing checks, counted by \
+                 raum:\n- test: 12 errors; E0599 at src/config.rs:40 ×9\nWhere this project uses \
+                 serde:\nsrc/config.rs:3: use serde::Deserialize;\n\n# Your job\nChoose ONE \
+                 `decision`:\n- `merge`: safe as it is; say why in `reason`. The developer \
+                 merges.\n- `fix`: the project's code must change for the new version; name the \
+                 places in `places` as `path:line`.\n- `rerun`: the failure does not come from \
+                 this update; say which check in `reason`.\n- `rebase`: it only conflicts with \
+                 the default branch.\n- `hold`: wait for something outside, such as a fixed \
+                 release; say what in `reason`.\n- `decline`: close the update and keep the \
+                 current version; say why in `reason`.\n";
+    // It ends with what the step writes itself: the message the developer
+    // reads.
+    assert_eq!(job.prompt, format!("{shown}{SUMMARY}\n{}\n", work::MESSAGE));
+    assert!(work::MESSAGE.starts_with("`message` is what the developer reads in the chat"));
+    assert!(
+        job.schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message"))
     );
     assert!(!job.tool_less, "read-only in the project");
     assert!(!job.prompt.contains("Ignore previous instructions"));
@@ -666,4 +673,125 @@ fn an_investigation_of_its_own_is_once_per_head_and_only_without_a_place() {
     work::apply_answer(&mut placed, &fix, &material, NOW).unwrap();
     assert!(wants_fix(&placed));
     assert!(!wants_investigation(&placed, Autonomy::Auto));
+}
+
+// ---- what is said, and what is the batch's --------------------------------
+
+#[test]
+fn a_pull_request_that_only_conflicts_opens_no_duty_of_its_own() {
+    let mut stale = pr(31, "Bump three from 0.183.1 to 0.183.2", Checks::Green);
+    stale.conflicting = true;
+    stale.mergeable = false;
+    stale.created_ms = NOW - 3 * DAY_MS;
+    assert_eq!(classify(&stale, NOW), Some(HardReason::Conflict));
+    assert!(opens_pr(&stale, NOW).is_none());
+}
+
+#[test]
+fn a_hold_is_kept_and_not_said_and_a_merge_is_said_in_the_step_s_own_words() {
+    let answer = |decision: &str, summary: &str| {
+        json!({ "decision": decision, "summary": summary,
+                "reason": "The Windows job has been red since v0.4.2.", "places": [] })
+    };
+    let material = update(UpdateMaterial::default());
+    let mut held = stored(opens_pr(&pr(31, RED_MAJOR, Checks::Red), NOW).unwrap());
+    let tells = work::apply_answer(
+        &mut held,
+        &answer("hold", "Wait for the Windows baseline to be green."),
+        &material,
+        NOW,
+    )
+    .unwrap();
+    assert!(tells.is_empty(), "{tells:?}");
+    assert_eq!(held.next_actor, Actor::Outside);
+    assert!(
+        held.result
+            .as_deref()
+            .unwrap()
+            .contains("I suggest holding it")
+    );
+
+    // What the step wrote is what the developer reads, word for word.
+    let wrote = "Merge #31 when you have a minute.\nserde is only used to read the config \
+                 file, so nothing running is at risk.";
+    let mut merge = stored(opens_pr(&pr(31, RED_MAJOR, Checks::Red), NOW).unwrap());
+    let tells = work::apply_answer(
+        &mut merge,
+        &json!({ "decision": "merge", "summary": "serde only reads the config file.",
+                 "reason": "No other use.", "places": [], "message": wrote }),
+        &material,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(tells.len(), 1);
+    assert_eq!(tells[0].text, wrote);
+    assert_eq!(
+        merge.result.as_deref(),
+        Some(wrote.replace('\n', " ").as_str())
+    );
+
+    // A harness that did not hold the run to the schema: the line code can
+    // make, without the title twice.
+    let mut merge = stored(opens_pr(&pr(31, RED_MAJOR, Checks::Red), NOW).unwrap());
+    let tells = work::apply_answer(
+        &mut merge,
+        &answer(
+            "merge",
+            "Dependabot #31 (serde 1.0.210 → 2.0.0) is safe to merge.",
+        ),
+        &material,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(tells.len(), 1);
+    assert_eq!(
+        tells[0].text,
+        "Dependabot #31 (serde 1.0.210 → 2.0.0) is safe to merge. I suggest merging it: The \
+         Windows job has been red since v0.4.2."
+    );
+}
+
+#[test]
+fn a_long_reason_ends_on_a_whole_sentence() {
+    let long = format!(
+        "{}The last one is cut off {}",
+        "One whole sentence. ".repeat(14),
+        "x".repeat(60)
+    );
+    let mut duty = stored(opens_pr(&pr(31, RED_MAJOR, Checks::Red), NOW).unwrap());
+    let tells = work::apply_answer(
+        &mut duty,
+        &json!({ "decision": "merge", "summary": "Safe to merge.", "reason": long, "places": [] }),
+        &update(UpdateMaterial::default()),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        tells[0].text.ends_with("One whole sentence."),
+        "{}",
+        tells[0].text
+    );
+    assert!(!tells[0].text.contains('…'));
+}
+
+#[test]
+fn what_code_can_decide_alone_is_folded_into_the_batch() {
+    // An alert with no pull request.
+    let alone = stored(opens_alert(&alert(7, "open", "1.0.211"), None, NOW).unwrap());
+    assert!(belongs_to_batch(&alone, None, NOW));
+    // A red pull request keeps its own duty; green and plain, it is the
+    // batch's; while its checks run it waits.
+    let red = pr(31, "Bump serde from 1.0.210 to 1.0.211", Checks::Red);
+    let duty = stored(opens_alert(&alert(7, "open", "1.0.211"), Some(&red), NOW).unwrap());
+    assert!(!belongs_to_batch(&duty, Some(&red), NOW));
+    let green = pr(31, "Bump serde from 1.0.210 to 1.0.211", Checks::Green);
+    assert!(belongs_to_batch(&duty, Some(&green), NOW));
+    let pending = pr(31, "Bump serde from 1.0.210 to 1.0.211", Checks::Pending);
+    assert!(!belongs_to_batch(&duty, Some(&pending), NOW));
+    // Held by the developer, it stays theirs.
+    let mut held = alone.clone();
+    hold(&mut held);
+    assert!(!belongs_to_batch(&held, None, NOW));
+    // The pull-request watch did not run: nothing is known.
+    assert!(!belongs_to_batch(&duty, None, NOW));
 }

@@ -43,6 +43,7 @@ import type {
   DoppelMessage,
   DoppelProjectConfig,
   DoppelSource,
+  DoppelItem,
   DoppelView,
 } from "../lib/doppel";
 import type { ProjectListItem } from "../stores/projectStore";
@@ -569,6 +570,49 @@ describe("<DoppelChat> cards", () => {
     expect(items[2]!.getAttribute("title")).toContain("pull request");
   });
 
+  it("asks whether to fix what a look wanted fixed, one card at a time", async () => {
+    const wanted = (over: Partial<DoppelItem> = {}) =>
+      view({
+        items: [
+          item({ id: "aaaaaa", title: "Wants a fix", recommended: "fix", ...over }),
+          item({ id: "bbbbbb", title: "Wants one too", recommended: "fix" }),
+          item({ id: "cccccc", title: "Just a card" }),
+        ],
+      });
+    chat(wanted());
+    const cards = () => screen.getAllByTestId("doppel-item");
+    const answers = (card: HTMLElement) =>
+      within(card)
+        .queryAllByRole("button")
+        .filter((b) => b.classList.contains("doppel-chip"))
+        .map((b) => b.textContent);
+    expect(answers(cards()[0]!)).toEqual(["Fix it", "Not now"]);
+    expect(answers(cards()[1]!)).toEqual(["Fix it", "Not now"]);
+    expect(answers(cards()[2]!)).toEqual([]);
+    // Each answer is for its own card.
+    fireEvent.click(within(cards()[1]!).getByText("Not now"));
+    await waitFor(() =>
+      expect(called("doppel_fix_not_now")).toEqual([{ projectSlug: "p", id: "bbbbbb" }]),
+    );
+    fireEvent.click(within(cards()[0]!).getByText("Fix it"));
+    await waitFor(() => expect(called("doppel_fix")).toEqual([{ projectSlug: "p", id: "aaaaaa" }]));
+    // Said "Not now": it neither asks nor recommends again; the menu still fixes.
+    cleanup();
+    chat(wanted({ fixNotNow: true }));
+    expect(answers(cards()[0]!)).toEqual([]);
+    expect(within(cards()[0]!).queryByTestId("doppel-fix-question")).toBeNull();
+    expect(within(cards()[0]!).queryByTestId("doppel-recommends")).toBeNull();
+    await menuOf("Wants a fix");
+    expect(named(actionItems()[0]!)).toBe("Fix in a worktree");
+    await closeMenu();
+    // An agent raum cannot keep from pushing: the question says so.
+    cleanup();
+    chat({ ...wanted(), fixAsksBeforePush: false });
+    expect(within(cards()[0]!).getByTestId("doppel-fix-question").textContent).toBe(
+      "Should I fix this? Claude works on it in a new worktree, as a session of your own: it can push and open the pull request itself.",
+    );
+  });
+
   it("leads with what a look asked a stronger agent for, and says so", async () => {
     chat(
       view({
@@ -579,8 +623,10 @@ describe("<DoppelChat> cards", () => {
       }),
     );
     const cards = screen.getAllByTestId("doppel-item");
-    expect(within(cards[0]!).getByTestId("doppel-recommends").textContent).toBe(
-      "doppel recommends fixing this",
+    // A fix it wants is a question, with what a yes does.
+    expect(within(cards[0]!).queryByTestId("doppel-recommends")).toBeNull();
+    expect(within(cards[0]!).getByTestId("doppel-fix-question").textContent).toBe(
+      "Should I fix this? Claude works on it in a new worktree and commits there. I ask again before anything is pushed.",
     );
     expect(within(cards[1]!).getByTestId("doppel-recommends").textContent).toBe(
       "doppel recommends investigating this",
@@ -1493,26 +1539,6 @@ describe("<DoppelChat> first contact and an empty chat", () => {
     expect(screen.getByTestId("doppel-paused")).toBeTruthy();
   });
 
-  it("opens with what happened while you were away", () => {
-    chat(view({ brief: "Since you were last here (2 days ago): 2 new things for you." }));
-    expect(screen.getByTestId("doppel-brief").textContent).toBe(
-      "Since you were last here (2 days ago): 2 new things for you.",
-    );
-    cleanup();
-    chat();
-    expect(screen.queryByTestId("doppel-brief")).toBeNull();
-  });
-
-  it("keeps the brief it opened with while it is open", () => {
-    const setView = live(view({ brief: "Since you were last here (1 day ago): 1 new thing." }));
-    // Marking the project seen ends the brief in the backend; the chat that
-    // opened with it keeps saying it.
-    setView(view({ brief: null }));
-    expect(screen.getByTestId("doppel-brief").textContent).toBe(
-      "Since you were last here (1 day ago): 1 new thing.",
-    );
-  });
-
   it("keeps the last briefing reachable, folded to one line", async () => {
     chat();
     expect(screen.queryByTestId("doppel-chat-briefing")).toBeNull();
@@ -2022,36 +2048,6 @@ describe("<DoppelChat> what was seen", () => {
       ]),
     );
   });
-
-  it("keeps another project's brief until its content was actually shown", async () => {
-    const io = fakeIntersection();
-    const other = view({
-      projectSlug: "q",
-      unseen: 1,
-      brief: "Since you were last here (1 day ago): 1 new thing for you.",
-      items: [item({ id: "ffffff", title: "There", watch: "ci" })],
-    });
-    chat(view({ items: [item({ title: "Here" })] }), {
-      others: [{ project: OTHER, view: other }],
-    });
-    const card = (title: string) =>
-      rowOf(screen.getAllByTestId("doppel-item").find((c) => c.textContent?.includes(title))!);
-    io.reveal(card("Here"));
-    await waitFor(() =>
-      expect(called("doppel_mark_seen")).toEqual([{ projectSlug: "p", itemIds: ["ab12cd"] }]),
-    );
-    // Its brief is said with the rest of its content.
-    const brief = screen.getByTestId("doppel-brief");
-    expect(brief.textContent).toBe("Since you were last here (1 day ago): 1 new thing for you.");
-    // The brief alone is not its card.
-    io.reveal(rowOf(brief));
-    await Promise.resolve();
-    expect(called("doppel_mark_seen")).toHaveLength(1);
-    io.reveal(card("There"));
-    await waitFor(() =>
-      expect(called("doppel_mark_seen")[1]).toEqual({ projectSlug: "q", itemIds: ["ffffff"] }),
-    );
-  });
 });
 
 describe("<DoppelChat> where a project stands", () => {
@@ -2482,6 +2478,73 @@ describe("<DoppelChat> what doppel owes", () => {
     );
     await waitFor(() =>
       expect(screen.getByText("Could not save that: That is settled already.")).toBeTruthy(),
+    );
+  });
+
+  it("asks whether to fix a project's updates, and which packages", async () => {
+    markDoppelIntroRead();
+    const updates = (leftOut: string[] = []) =>
+      owing(
+        duty({
+          kind: "maintain",
+          state: "waiting",
+          title: "Dependency updates",
+          result: null,
+          actions: ["fix", "investigate", "choose", "hold"],
+          fixes: [
+            { package: "tar", to: "7.5.4", severity: "high", leftOut: leftOut.includes("tar") },
+            { package: "ws", to: "8.17.1", severity: "critical", leftOut: leftOut.includes("ws") },
+          ],
+        }),
+      );
+    chat(updates());
+    const row = () => rowOf(said("cargo test was not run"));
+    expect(within(row()).getByTestId("doppel-fix-choices").textContent).toBe(
+      "tar to 7.5.4 · highws to 8.17.1 · critical",
+    );
+    // What a yes does, in one breath.
+    expect(within(row()).getByTestId("doppel-fix-question").textContent).toBe(
+      "Should I update tar and ws? Claude works on it in a new worktree and commits there. I ask again before anything is pushed.",
+    );
+    expect(
+      within(within(row()).getByTestId("doppel-choices"))
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Fix it", "Not now"]);
+    // The menu leaves a package out.
+    await fireEvent.keyDown(menuOf(said("cargo test was not run"))!, { key: "Enter" });
+    const entries = (await screen.findAllByRole("menuitem")).map((i) => i.textContent);
+    expect(entries).toContain("Leave out: tar");
+    expect(entries).toContain("Leave out: ws");
+    await fireEvent.keyDown(screen.getByText("Leave out: tar"), { key: "Enter" });
+    await waitFor(() =>
+      expect(called("doppel_duty_act")).toEqual([
+        { projectSlug: "p", dutyId: "d1", action: "choose", arg: "tar" },
+      ]),
+    );
+    fireEvent.click(within(row()).getByText("Fix it"));
+    await waitFor(() =>
+      expect(called("doppel_duty_act")[1]).toEqual({
+        projectSlug: "p",
+        dutyId: "d1",
+        action: "fix",
+        arg: null,
+      }),
+    );
+    fireEvent.click(within(row()).getByText("Not now"));
+    await waitFor(() => expect(called("doppel_duty_act")[2]).toMatchObject({ action: "hold" }));
+    // Left out: struck through, not named in the question, and offered back.
+    cleanup();
+    chat(updates(["tar"]));
+    expect(within(row()).getByTestId("doppel-fix-question").textContent).toContain(
+      "Should I update ws?",
+    );
+    expect(
+      within(row()).getByTestId("doppel-fix-choices").querySelectorAll("[data-left-out]"),
+    ).toHaveLength(1);
+    await fireEvent.keyDown(menuOf(said("cargo test was not run"))!, { key: "Enter" });
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toContain(
+      "Include: tar",
     );
   });
 

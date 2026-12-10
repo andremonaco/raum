@@ -27,11 +27,11 @@ use raum_core::agent::AgentKind;
 use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
 };
+use raum_core::doppel::DutyFilter;
 use raum_core::doppel::effects::{Choice, EffectView};
 use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::situation::{AnswerError, SituationQuestion};
 use raum_core::doppel::sources::{SourceState, SourceView};
-use raum_core::doppel::{Actor, Duty, DutyFilter, DutyState};
 use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
 use raum_core::doppel::{
     DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, MessageScope, Origin,
@@ -159,9 +159,6 @@ pub struct DoppelView {
     /// What doppel asks to do on its own from now on, because the user kept
     /// doing it themselves.
     pub permission_offers: Vec<PermissionOffer>,
-    /// What happened while the user was away, when they were away long
-    /// enough for that to be worth a sentence.
-    pub brief: Option<String>,
     /// Cheap online research scouts run in the last 24 h (this project) and
     /// the daily budget they share across projects.
     pub scouts_today: usize,
@@ -174,6 +171,10 @@ pub struct DoppelView {
     pub model: String,
     /// Harness and model of the stronger agent (also what "Fix" launches).
     pub strong_harness: Option<AgentKind>,
+    /// A fix the developer clicks runs where raum can keep it from pushing:
+    /// raum asks before it pushes the commit. Otherwise it is their own
+    /// session, which may push by itself.
+    pub fix_asks_before_push: bool,
     pub strong_model: String,
     /// Live items (open / claimed / landed), oldest first.
     pub items: Vec<DoppelItem>,
@@ -407,17 +408,15 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         } else {
             Vec::new()
         },
-        brief: return_brief(
-            &ledger,
-            &brief_duties(svc, slug, ledger.seen_at_ms, &live_duties),
-            now,
-        ),
         scouts_today: todays.iter().filter(|r| r.scout).count(),
         daily_scout_cap: cfg.daily_scout_cap,
         researching: svc.researching(slug),
         harness,
         model,
         strong_harness: service::resolve_strong_harness(&cfg, default),
+        fix_asks_before_push: dispatch::clicked_fix_asks_before_push(
+            service::resolve_strong_harness(&cfg, default),
+        ),
         strong_model: cfg.strong.model.clone().unwrap_or_default(),
         unseen: unseen(&ledger, &thread),
         items,
@@ -478,21 +477,6 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
     }
 }
 
-/// The duties a return brief counts: the live ones and those that changed
-/// since the user last opened the inbox.
-fn brief_duties(svc: &DoppelService, slug: &str, since: u64, live: &[Duty]) -> Vec<Duty> {
-    let mut duties = live.to_vec();
-    if since > 0 {
-        duties.extend(
-            svc.store()
-                .duties(slug, DutyFilter::TouchedSince(since))
-                .into_iter()
-                .filter(|d| !d.state.is_live()),
-        );
-    }
-    duties
-}
-
 /// Everything that arrived since the inbox was last opened and that the
 /// user would want to know about: new cards, doppel's replies and reports,
 /// and the check question (once, however many checks it asks about).
@@ -513,105 +497,6 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
         .filter(|q| q.asked_ms > since)
         .count();
     ledger.unseen_count() + said + usize::from(asked) + texts
-}
-
-/// Away for at least this long before a return brief is worth showing.
-const BRIEF_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
-
-/// One sentence on what happened since the user last opened the inbox.
-/// Deterministic — counted from the ledger and the project's duties, no
-/// model involved.
-fn return_brief(ledger: &raum_core::doppel::Ledger, duties: &[Duty], now: u64) -> Option<String> {
-    let since = ledger.seen_at_ms;
-    if since == 0 || now.saturating_sub(since) < BRIEF_AFTER_MS {
-        return None;
-    }
-    let count = |f: &dyn Fn(&DoppelItem) -> bool| ledger.items.iter().filter(|i| f(i)).count();
-    let new = count(&|i| i.status == ItemStatus::Open && i.created_at_ms > since);
-    let on_it = count(&|i| i.status == ItemStatus::Claimed && i.updated_at_ms > since);
-    let done = count(&|i| i.status == ItemStatus::Done && i.updated_at_ms > since);
-    let scouted = ledger
-        .scouted
-        .values()
-        .filter(|s| s.last_ms > since)
-        .count();
-    let probes_changed = ledger
-        .knowledge
-        .probes
-        .iter()
-        .filter(|p| p.last_run_ms > since && p.last_exit.is_some_and(|c| c != 0))
-        .count();
-    let settled = duties
-        .iter()
-        .filter(|d| d.state == DutyState::Done && d.closed_at_ms.is_some_and(|c| c > since))
-        .count();
-    let needs_you = duties
-        .iter()
-        .filter(|d| d.state.is_live() && !d.kind.standing())
-        .filter(|d| d.next_actor == Actor::Developer && d.actor_since_ms > since)
-        .count();
-    // Seen failing while away; a failing health check is already counted
-    // with the probes.
-    let failing = duties
-        .iter()
-        .filter(|d| d.state.is_live() && d.kind.standing() && d.observed_at_ms > since)
-        .filter(|d| !d.subject.starts_with("operations:"))
-        .count();
-    let plural =
-        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut parts = Vec::new();
-    if new > 0 {
-        parts.push(plural(new, "new thing for you", "new things for you"));
-    }
-    if done > 0 {
-        parts.push(plural(done, "item got handled", "items got handled"));
-    }
-    if on_it > 0 {
-        parts.push(plural(on_it, "is being worked on", "are being worked on"));
-    }
-    if settled > 0 {
-        parts.push(plural(
-            settled,
-            "thing doppel followed is settled",
-            "things doppel followed are settled",
-        ));
-    }
-    if needs_you > 0 {
-        parts.push(plural(needs_you, "needs you", "need you"));
-    }
-    if failing > 0 {
-        parts.push(plural(
-            failing,
-            "failure is still reported",
-            "failures are still reported",
-        ));
-    }
-    if probes_changed > 0 {
-        parts.push(plural(
-            probes_changed,
-            "probe is failing",
-            "probes are failing",
-        ));
-    }
-    if scouted > 0 {
-        parts.push(format!(
-            "I researched {}",
-            plural(scouted, "dependency", "dependencies")
-        ));
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let hours = now.saturating_sub(since) / (60 * 60 * 1000);
-    let away = if hours >= 48 {
-        format!("{} days", hours / 24)
-    } else {
-        format!("{hours} hours")
-    };
-    Some(format!(
-        "Since you were last here ({away} ago): {}.",
-        parts.join(", ")
-    ))
 }
 
 fn tokens(runs: &[&RunRecord], strong: bool) -> u64 {
@@ -1635,101 +1520,6 @@ mod tests {
         let share = plan_share(unstarted, |_| unreachable!());
         assert_eq!(share.doppel_percent, None);
         assert!(share.doppel_usd.abs() < 1e-9);
-    }
-
-    #[test]
-    fn return_brief_counts_what_happened_while_away() {
-        use raum_core::doppel::Ledger;
-        use raum_core::doppel::deps::ScoutState;
-        let hour = 60 * 60 * 1000;
-        let now = 1000 * hour;
-        let item = |status, created: u64, updated: u64| DoppelItem {
-            status,
-            created_at_ms: created,
-            updated_at_ms: updated,
-            ..DoppelItem::default()
-        };
-        let mut ledger = Ledger {
-            seen_at_ms: now - 50 * hour,
-            items: vec![
-                item(ItemStatus::Open, now - 10 * hour, now - 10 * hour),
-                item(ItemStatus::Open, now - 20 * hour, now - 20 * hour),
-                item(ItemStatus::Open, now - 90 * hour, now - 90 * hour),
-                item(ItemStatus::Done, now - 90 * hour, now - 5 * hour),
-            ],
-            ..Ledger::default()
-        };
-        ledger.scouted.insert(
-            "npm:x".into(),
-            ScoutState {
-                last_ms: now - hour,
-                ..ScoutState::default()
-            },
-        );
-        assert_eq!(
-            return_brief(&ledger, &[], now).as_deref(),
-            Some(
-                "Since you were last here (2 days ago): 2 new things for you, 1 item got \
-                 handled, I researched 1 dependency."
-            )
-        );
-        // Back after a coffee: nothing to say.
-        ledger.seen_at_ms = now - hour;
-        assert_eq!(return_brief(&ledger, &[], now), None);
-        // Away long, but nothing happened: nothing to say either.
-        let quiet = Ledger {
-            seen_at_ms: now - 30 * hour,
-            ..Ledger::default()
-        };
-        assert_eq!(return_brief(&quiet, &[], now), None);
-        assert_eq!(
-            return_brief(&Ledger::default(), &[], now),
-            None,
-            "never opened"
-        );
-    }
-
-    #[test]
-    fn return_brief_counts_what_doppel_followed() {
-        use raum_core::doppel::{DutyKind, Ledger};
-        let hour = 60 * 60 * 1000;
-        let now = 1000 * hour;
-        let since = now - 10 * hour;
-        let ledger = Ledger {
-            seen_at_ms: since,
-            ..Ledger::default()
-        };
-        let duty = |id: &str, kind, state, actor| Duty {
-            id: id.into(),
-            kind,
-            subject: format!("{id}:x"),
-            state,
-            next_actor: actor,
-            ..Duty::default()
-        };
-        let mut green = duty("a", DutyKind::Verify, DutyState::Done, Actor::Doppel);
-        green.closed_at_ms = Some(now - hour);
-        let mut old_green = duty("b", DutyKind::Verify, DutyState::Done, Actor::Doppel);
-        old_green.closed_at_ms = Some(since - hour);
-        let mut blocked = duty("c", DutyKind::Fix, DutyState::Blocked, Actor::Developer);
-        blocked.actor_since_ms = now - 2 * hour;
-        let mut failing = duty("ci", DutyKind::Condition, DutyState::Open, Actor::Developer);
-        failing.actor_since_ms = now - 3 * hour;
-        failing.observed_at_ms = now - hour;
-        let mut probe = duty(
-            "operations",
-            DutyKind::Condition,
-            DutyState::Open,
-            Actor::Developer,
-        );
-        probe.observed_at_ms = now - hour;
-        assert_eq!(
-            return_brief(&ledger, &[green, old_green, blocked, failing, probe], now).as_deref(),
-            Some(
-                "Since you were last here (10 hours ago): 1 thing doppel followed is settled, \
-                 1 needs you, 1 failure is still reported."
-            )
-        );
     }
 
     #[test]

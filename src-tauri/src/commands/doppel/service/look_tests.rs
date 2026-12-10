@@ -392,3 +392,55 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     assert!(svc.ledger(SLUG).unjudged_turns.is_empty());
     assert_eq!(svc.store().duties(SLUG, DutyFilter::Live).len(), 1);
 }
+
+#[test]
+fn a_look_is_not_shown_a_report_a_duty_already_follows() {
+    use raum_core::doppel::duty::maintain::{AlertRow, batch};
+    let (_dir, svc) = service();
+    let fact = |watch: &str, key: &str, text: &str| JournalEntry {
+        kind: JournalKind::Fact,
+        session: watch.to_string(),
+        key: Some(key.to_string()),
+        text: text.to_string(),
+        ..JournalEntry::default()
+    };
+    let mut journal = vec![
+        fact(
+            "security_alerts",
+            "security_alerts:176",
+            "critical severity vulnerability in `handlebars`",
+        ),
+        fact(
+            "security_alerts",
+            "security_alerts:lower",
+            "92 further open dependency alert(s) of lower severity",
+        ),
+        fact("ci", "ci:Test", "workflow `Test` is failing on `main`"),
+        JournalEntry {
+            kind: JournalKind::Prompt,
+            text: "bump handlebars".to_string(),
+            ..JournalEntry::default()
+        },
+    ];
+    let alert = AlertRow {
+        number: 176,
+        severity: "critical".into(),
+        package: "handlebars".into(),
+        patched: "4.7.10".into(),
+        state: "open".into(),
+        ..AlertRow::default()
+    };
+    let members = batch::collect(&[], &[alert], |_| false, |_| false, 1);
+    let new = batch::opens(members, 1).unwrap();
+    svc.store().open_duty(SLUG, new, 1).unwrap();
+    let following = svc
+        .store()
+        .duties(SLUG, raum_core::doppel::DutyFilter::Live);
+    super::leave_followed_out(&mut journal, &following);
+    let keys: Vec<_> = journal.iter().map(|e| e.key.as_deref()).collect();
+    assert_eq!(
+        keys,
+        [Some("security_alerts:lower"), Some("ci:Test"), None],
+        "the followed alert is the duty's; the rest still reaches the look"
+    );
+}

@@ -106,6 +106,7 @@ impl StepEnv for TestEnv {
                     excerpts: Vec::new(),
                 })))
             }
+            None if maintain::batch::is_batch(duty) => Ok(Material::Batch),
             None if duty.kind == DutyKind::Maintain => {
                 Ok(Material::Update(Box::new(UpdateMaterial {
                     signatures: vec!["test: 12 errors; E0599 at src/config.rs:40 ×9".into()],
@@ -563,7 +564,7 @@ fn issue_text_is_read_only_by_a_tool_less_run() {
     assert!(prompt.contains("\nResizing with two panes open crashes the grid.\n"));
     // Every harness runs a digest without the project.
     let dir = tempfile::tempdir().unwrap();
-    let schema = work::answer_schema(raum_core::doppel::duty::respond::CHOICES);
+    let schema = work::answer_schema(raum_core::doppel::duty::respond::CHOICES, true);
     for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
         let spec = raum_core::doppel::headless_spec(
             kind,
@@ -937,34 +938,154 @@ fn a_red_major_bump_on_recorded_json_opens_one_duty_and_says_it_once() {
     let root = std::env::temp_dir();
     let sync = |at: u64| {
         tauri::async_runtime::block_on(super::maintain::sync(
-            &fx.svc, "a", &root, false, false, &report, at,
-        ))
+            &fx.svc,
+            "a",
+            &root,
+            super::maintain::Switches::default(),
+            &report,
+            at,
+        ));
     };
-    let tells = sync(now);
-    assert_eq!(tells.len(), 1);
-    assert_eq!(
-        tells[0].text,
-        "Dependabot #31 (serde 1.0.210 → 2.0.0). Its checks fail."
-    );
+    // Opening it says nothing: it speaks once its step decided something.
     // The green patch update is left to auto-merge; a replay adds nothing.
-    assert!(sync(now + 60_000).is_empty());
+    sync(now);
+    sync(now + 60_000);
+    assert!(fx.svc.thread("a", 50).is_empty());
     let duties = fx.svc.store().duties("a", DutyFilter::All);
     assert_eq!(duties.len(), 1);
     assert_eq!(duties[0].subject, "update:serde");
-    // Both watches switched off: it is dropped, with a line.
-    let off = tauri::async_runtime::block_on(super::maintain::sync(
+    assert_eq!(
+        work::line(&duties[0]),
+        "Dependabot #31 (serde 1.0.210 → 2.0.0). Its checks fail."
+    );
+    assert!(work::wants_step(&duties[0], now));
+    // Both watches switched off: it is dropped, and the line that says the
+    // watch is off is the only word about it.
+    tauri::async_runtime::block_on(super::maintain::sync(
         &fx.svc,
         "a",
         &root,
-        true,
-        true,
+        super::maintain::Switches {
+            muted_prs: true,
+            muted_alerts: true,
+            ..Default::default()
+        },
         &WatchReport::default(),
         now,
     ));
+    assert!(fx.svc.thread("a", 50).is_empty());
+    let dropped = &fx.svc.store().duties("a", DutyFilter::All)[0];
+    assert!(!dropped.state.is_live());
     assert_eq!(
-        off[0].text,
-        "Dependabot #31 (serde 1.0.210 → 2.0.0). You switched off following dependency updates."
+        dropped.result.as_deref(),
+        Some("You switched off following dependency updates.")
     );
+}
+
+/// The first hour with a project full of alerts and stale pull requests
+/// (2026-12-09): one line for all of it, not one per alert.
+#[test]
+fn a_project_s_alerts_and_stale_pull_requests_are_told_in_one_message() {
+    use raum_core::doppel::duty::maintain::{AlertRow, batch};
+    let fx = Fixture::with(&["a"]);
+    let now = now_ms();
+    let alert = |number: u64, package: &str, severity: &str, patched: &str| AlertRow {
+        number,
+        severity: severity.into(),
+        package: package.into(),
+        ghsa: format!("GHSA-aaaa-bbbb-{number:04}"),
+        patched: patched.into(),
+        state: "open".into(),
+        ..AlertRow::default()
+    };
+    let stale = |number: u64, package: &str| super::super::watch::DependabotPr {
+        number,
+        title: format!("Bump {package} from 1.0.0 to 1.0.1"),
+        head_sha: format!("{number:040}"),
+        created_ms: now - 30 * 24 * HOUR_MS,
+        conflicting: true,
+        checks: Checks::Green,
+        url: String::new(),
+        mergeable: false,
+        draft: false,
+        head_ref: String::new(),
+        failing: Vec::new(),
+    };
+    let report = WatchReport {
+        collected: vec!["dependabot_prs".into(), "security_alerts".into()],
+        dependabot: vec![stale(41, "vitest"), stale(45, "next"), stale(48, "eslint")],
+        alerts: vec![
+            alert(176, "handlebars", "critical", "4.7.10"),
+            alert(174, "handlebars", "critical", "4.7.10"),
+            alert(245, "cross-spawn", "high", "7.1.0"),
+            alert(244, "tar", "high", ""),
+        ],
+        ..WatchReport::default()
+    };
+    let root = std::env::temp_dir();
+    let sync = |report: &WatchReport, at: u64| {
+        tauri::async_runtime::block_on(super::maintain::sync(
+            &fx.svc,
+            "a",
+            &root,
+            super::maintain::Switches::default(),
+            report,
+            at,
+        ));
+    };
+    // Duties of the old shape, one per alert, as an earlier raum left them.
+    let old = maintain::opens_alert(&report.alerts[2], None, now).unwrap();
+    fx.svc.store().open_duty("a", old, now).unwrap();
+
+    sync(&report, now);
+    let live = fx.svc.store().duties("a", DutyFilter::Live);
+    assert_eq!(live.len(), 1, "the old per-alert duty is folded into it");
+    assert!(batch::is_batch(&live[0]));
+    // Code said nothing and wrote no sentence: a run writes the message.
+    assert!(fx.svc.thread("a", 50).is_empty());
+    assert!(work::wants_step(&live[0], now));
+    let wrote = "Two packages with security alerts have a fix but nobody opened an update: \
+                 handlebars (critical) and cross-spawn. Choose Fix in a worktree and I update \
+                 both in one pull request.\n#48, #45 and #41 are stale: comment \"@dependabot \
+                 rebase\" on each. tar has no fix yet.";
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({ "message": wrote })));
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &live[0].id, None)).unwrap();
+    // The run had no tools and saw only what code listed.
+    assert_eq!(*fx.env.read_repo.lock().unwrap(), [false]);
+    let prompt = fx.env.ran.lock().unwrap()[0].clone();
+    assert!(prompt.contains("- critical: handlebars, fixed in 4.7.10 (2 alerts)\n"));
+    assert!(prompt.contains("- #48: eslint to 1.0.1\n"));
+    // One message for all of it, in the run's own words, bound to the duty.
+    let thread = fx.svc.thread("a", 50);
+    assert_eq!(thread.len(), 1, "{thread:?}");
+    assert_eq!(thread[0].text, wrote);
+    assert_eq!(thread[0].duty_id.as_deref(), Some(live[0].id.as_str()));
+    // The same lists on later beats say nothing more and ask for no run.
+    sync(&report, now + HOUR_MS);
+    let live = fx.svc.store().duties("a", DutyFilter::Live);
+    assert!(!work::wants_step(&live[0], now + HOUR_MS));
+    assert_eq!(fx.svc.thread("a", 50).len(), 1);
+    // A look is not shown what it follows, so no second card comes of it.
+    assert!(
+        work::followed_by(
+            &live,
+            "security_alerts:176",
+            "critical severity vulnerability in `handlebars`"
+        )
+        .is_some()
+    );
+    // Everything closed on GitHub: it is done, without a word.
+    let clear = WatchReport {
+        collected: report.collected.clone(),
+        ..WatchReport::default()
+    };
+    sync(&clear, now + 2 * HOUR_MS);
+    assert!(fx.svc.store().duties("a", DutyFilter::Live).is_empty());
+    assert_eq!(fx.svc.thread("a", 50).len(), 1);
 }
 
 // ---- evolve (P6.6) --------------------------------------------------------

@@ -69,6 +69,14 @@ pub(super) async fn after_beat<R: Runtime>(
         observer_harness(app, slug, cfg),
     );
     evolve::sync(svc, slug, cfg, pace, now);
+    // Alerts one fix can update: started here only where fixes may start
+    // on their own, and never while the budget is spent or held back.
+    let may_spend = pace.routine() && !svc.budget_spent(&app.state::<AppHandleState>(), cfg);
+    if cfg.fix == Autonomy::Auto && may_spend {
+        let branch = maintain::default_branch_of(app, slug).await;
+        let backing_off = svc.backing_off(cfg, observer_harness(app, slug, cfg));
+        maintain::auto_fix_batch(svc, app, slug, cfg, &branch, backing_off);
+    }
     // tidy collects only while no session of the project is working.
     let (sessions, working) = {
         let state = app.state::<AppHandleState>();
@@ -144,18 +152,19 @@ async fn follow(
     };
     // The work kinds' own syncs (plan 60): code only, at any pace.
     tells.extend(respond::sync(svc, slug, root, muted(WATCH_ISSUES), report, now).await);
-    tells.extend(
-        maintain::sync(
-            svc,
-            slug,
-            root,
-            muted(WATCH_DEPENDABOT_PRS),
-            muted(WATCH_SECURITY_ALERTS),
-            report,
-            now,
-        )
-        .await,
-    );
+    maintain::sync(
+        svc,
+        slug,
+        root,
+        maintain::Switches {
+            muted_prs: muted(WATCH_DEPENDABOT_PRS),
+            muted_alerts: muted(WATCH_SECURITY_ALERTS),
+            merges: cfg.auto_merge_dependabot,
+        },
+        report,
+        now,
+    )
+    .await;
     let logs_stopped = if muted(WATCH_LOGS) {
         Some(operate::MUTED)
     } else if cfg.observe == Autonomy::Off {

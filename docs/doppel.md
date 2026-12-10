@@ -289,7 +289,14 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   these** under them and **Leave out** in the ⋯ menu for a single one; or a watch or
   routine the repository asks to run, with the exact command or instruction,
   **Allow** and **Not this one**. A question is the one message with buttons
-  under it. A question about where a project stands ("v2.1.0 was
+  under it. A fix doppel wants where fixes wait for you is such a
+  question, on its card or on the message about what it follows: "Should
+  I fix this? Claude works on it in a new worktree and commits there. I
+  ask again before anything is pushed.", with **Fix it** and **Not now**.
+  Each card asks for itself, so you say yes to one and no to another.
+  **Not now** leaves the card open: doppel does not ask about it again and
+  starts no fix of it on its own, also where fixes are set to *on its
+  own*, until you start one from its **⋯** menu. A question about where a project stands ("v2.1.0 was
   published on 28 Nov. Do people rely on it?") has **Yes** and **No**, sits
   where it was asked, and doppel says in the chat what your answer changed.
 - **Closed cards** stay as a quiet line where they were closed, with
@@ -480,15 +487,30 @@ settled:
   Copy draft reply, Already done and Not needed. It is done when the issue
   is closed, when a fix it led to is merged, or when you say so. Details
   are under [Watches](#watches).
-- **A dependency update that needs a decision.** It opens for a Dependabot
-  pull request that is red, a major update, grouped, a prerelease or not
-  mergeable for a day, together with a critical or high alert for the same
-  package. A cheap run sees only what raum counted and parsed (versions,
-  failed checks, where the project uses the package) and suggests merge,
-  fix, rerun, rebase, hold or decline. Its **⋯** menu has Investigate, Fix
-  in a worktree, Hold, Already done and Not needed. It is done when the
-  pull request is merged or closed, or when the alert is fixed or
-  dismissed.
+- **A project's dependency updates.** What code can decide alone is one
+  message per project. Code groups it by what settles it (the pull
+  requests that are ready to merge and clear an alert, the ones that only
+  conflict, and the critical and high alerts that have a fixed version and
+  no pull request, which one fix updates together); a cheap run writes the
+  message from those groups in plain words. Its **⋯** menu has Fix in a
+  worktree and Investigate (for those alerts) and Hold. With several
+  packages to update, the message lists them and asks "Should I update
+  `tar` and `ws`? …" with **Fix it** and **Not now** (Hold); **Leave out:
+  tar** in the **⋯** menu takes a package out of that fix, struck through
+  in the list, and **Include: tar** takes it back in. A package you left
+  out is updated by no fix, also not by one doppel starts on its own. It speaks again
+  only for something new, at most once a day, at once for a new critical
+  alert.
+- **A dependency update that needs a decision.** It opens, without a
+  message, for a Dependabot pull request that is red, a major update,
+  grouped or a prerelease, together with a critical or high alert for the
+  same package. A cheap run sees only what raum counted and parsed
+  (versions, failed checks, where the project uses the package) and
+  suggests merge, fix, rerun, rebase, hold or decline. You get one message,
+  written by that run, once it suggests something you can act on; a hold is only listed in the
+  project's settings. Its **⋯** menu has Investigate, Fix in a worktree,
+  Hold, Already done and Not needed. It is done when the pull request is
+  merged or closed, or when the alert is fixed or dismissed.
 - **A tidy pass.** It opens every 14 days while you work on a project
   (every 30 while it is deployed or someone relies on it, never while it
   is parked). Code finds merged branches, old worktrees, your own old TODOs
@@ -1238,8 +1260,8 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
 | `ci`              | ship    | Workflows whose newest finished run on the default branch, or on the newest release's tag, failed | `gh run list`, `gh release view` |
-| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
-| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
+| `security_alerts` | ship    | Open Dependabot alerts: critical/high are followed, grouped per project (see below), the rest are a count | `gh api repos/{owner}/{repo}/dependabot/alerts` |
+| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; they are followed, grouped per project or one by one when they need a decision (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
@@ -1273,12 +1295,51 @@ when the issue is closed (with GitHub's reason), when a fix it led to is
 merged, or when you switch the `issues` watch off. doppel never writes to
 GitHub: an issue you call not needed is yours to close.
 
+**Dependency updates.** doppel does not repeat GitHub's lists to you. What
+needs no judgment is one message per project. Code decides what is in it,
+from numbers, checked package names and checked versions:
+
+- **Merge**: green, mergeable patch and minor Dependabot pull requests
+  that clear an open critical or high alert (not the ones raum merges
+  itself under `auto_merge_dependabot`).
+- **One fix**: critical and high alerts with a fixed version and no pull
+  request, one entry per package with the highest fixed version its alerts
+  name. **Fix in a worktree** in the message's ⋯ menu starts one fix that
+  updates them all in one pull request; where fixes may start on their own
+  (see [What it may do on its own](#what-it-may-do-on-its-own)) doppel
+  starts it itself. **Investigate** asks a stronger agent first.
+- **Rebase**: pull requests that have conflicted with the base branch for
+  a day, with the comment that brings them up to date.
+- **Waiting**: alerts with no fixed version yet. Alone they are followed
+  without a message.
+
+The message itself is not put together by code. A cheap run with no tools
+is shown those groups and nothing else (no advisory text, no pull request
+text) and writes what you read: what to do first and why, in plain
+sentences, without advisory ids or internal ids. raum shows it as written;
+it only redacts it, cuts it after a whole sentence when it is too long,
+and refuses a message that names a pull request that is not in the groups
+(the run then tries again, at most three times). The run counts against
+the budget and the pace like any other; while those do not allow it, or
+when it failed three times, nothing is said and the updates stay listed
+under "What doppel owes" in the project's settings.
+
+The groups are kept current on every heartbeat. A new message is written
+only when something new joins them, at most once a day, at once for a new
+critical alert. **Hold** keeps it quiet until something new joins. It is
+done, without a message, when nothing is left in it.
+
 **Dependency updates that need a decision.** A Dependabot pull request
-whose checks fail, a major update (or a minor one in `0.x`), one that is
-grouped or a prerelease, or one that has not been mergeable for a day is
-followed, one per package, together with a critical or high security
-alert for the same package. Green patch and minor updates are left to
-auto-merge or to you. For a red one raum reads the failed runs' logs
+whose checks fail, a major update (or a minor one in `0.x`), or one that is
+grouped or a prerelease is followed on its own, one per package, together
+with a critical or high security alert for the same package. Opening it
+says nothing: you hear of it once its step suggests something you can do
+(merge, fix, rerun, rebase or decline), in a message the step wrote itself:
+what it suggests, why, and what it means for you, in plain sentences. A hold, where it waits for
+something outside or could not tell, is not said; it is listed under "What
+doppel owes" in the project's settings. Green patch and minor updates
+without an alert are left to auto-merge or to you. For a red one raum reads
+the failed runs' logs
 itself and counts them (how many errors, which error class, which file and
 line of the project), and finds where the project uses the package; a
 cheap run is shown only that, never a pull request's text, release notes,
@@ -1361,7 +1422,9 @@ old one. While one is open, doppel never says all clear. Removing the
 target, switching the `logs` watch or observing off ends it.
 
 Each fact is reported once: doppel is told about it when it appears or
-changes, and told again when it is gone, so it can resolve the item.
+changes, and told again when it is gone, so it can resolve the item. A
+report doppel already follows (a dependency update, an issue waiting for
+an answer) is not shown to a look, so no second card is raised for it.
 
 ### Sources
 

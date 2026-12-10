@@ -123,6 +123,9 @@ export interface DoppelItem {
   /** What a look wanted a stronger agent to do while that capability is set
    *  to "when I click": the card recommends it. */
   recommended?: "research" | "fix";
+  /** The user answered the question whether to fix it with "Not now": it
+   *  is not asked again, and no fix of it starts on its own. */
+  fixNotNow?: boolean;
   /** When doppel started the session in `claimedBy`. */
   dispatchedAtMs?: number;
   /** That session was a fix doppel started on its own. */
@@ -524,14 +527,15 @@ export interface DoppelView {
   /** What doppel asks to do on its own from now on, because the user kept
    *  doing it themselves. */
   permissionOffers: DoppelPermissionOffer[];
-  /** One sentence on what happened while the user was away, if anything. */
-  brief: string | null;
   scoutsToday: number;
   dailyScoutCap: number;
   researching: string[];
   harness: AgentKind | null;
   model: string;
   strongHarness: AgentKind | null;
+  /** A fix the user clicks runs where raum can keep it from pushing, so
+   *  raum asks before it pushes the commit. */
+  fixAsksBeforePush: boolean;
   strongModel: string;
   items: DoppelItem[];
   closed: DoppelItem[];
@@ -804,6 +808,18 @@ export interface DoppelDuty {
   sig?: string;
   /** A tidy pass's cleanup proposals, by title: one Open a cleanup PR each. */
   cleanups?: string[];
+  /** What a fix of a project's dependency updates would update, when there
+   *  are several packages: the user leaves one out or takes it back in. */
+  fixes?: DoppelFixChoice[];
+}
+
+/** One package a fix would update. */
+export interface DoppelFixChoice {
+  package: string;
+  /** The fixed version it moves to. */
+  to: string;
+  severity: string;
+  leftOut: boolean;
 }
 
 /** The result a step waiting for the budget leaves (`duty::work::step_gate`, written by
@@ -1706,6 +1722,46 @@ export function doppelRecommendation(
   }
 }
 
+/** The question a card asks when a look wanted it fixed and fixes wait for
+ *  the user: whether to, and in one breath what happens on yes. `null` when
+ *  no fix was asked for, fixes are switched off, or the user already said
+ *  "Not now". */
+export function doppelFixQuestion(
+  item: Pick<DoppelItem, "recommended" | "fixNotNow">,
+  view: DoppelView,
+): string | null {
+  if (item.fixNotNow || recommendedAction(item, view) !== "fix") return null;
+  return `Should I fix this? ${fixConsequence(view)}`;
+}
+
+/** What a yes to a fix does, in one breath. */
+function fixConsequence(view: DoppelView): string {
+  const who = view.strongHarness ? kindDisplayLabel(view.strongHarness) : "An agent";
+  return view.fixAsksBeforePush
+    ? `${who} works on it in a new worktree and commits there. I ask again before anything is pushed.`
+    : `${who} works on it in a new worktree, as a session of your own: it can push and open the pull request itself.`;
+}
+
+/** The same question under a message about something doppel follows that
+ *  waits for the user and can be fixed (an issue, a dependency update, a
+ *  project's updates): with several packages it names the ones the fix
+ *  would update, without those the user left out. `null` when there is
+ *  nothing to fix or fixes are switched off. */
+export function doppelDutyFixQuestion(
+  duty: DoppelDuty | undefined,
+  view: DoppelView | undefined,
+): string | null {
+  if (!duty || !view || !doppelDutyLive(duty) || duty.nextActor !== "developer") return null;
+  if (!duty.actions.includes("fix") || !actionAvailable("fix", view)) return null;
+  const chosen = (duty.fixes ?? []).filter((f) => !f.leftOut).map((f) => `\`${f.package}\``);
+  const ask = chosen.length > 0 ? `Should I update ${listWords(chosen)}?` : "Should I fix this?";
+  return `${ask} ${fixConsequence(view)}`;
+}
+
+/** "Not now" under that question. */
+export const declineDoppelFix = (slug: string, id: string) =>
+  invoke("doppel_fix_not_now", { projectSlug: slug, id });
+
 /** Whether a new card is worth interrupting for. Risks, and what sits in
  *  review, ship and operate, are; ideas, plans and loose ends only count as
  *  new on the face. */
@@ -2011,6 +2067,7 @@ export type DoppelDutyActionId =
   | "hold"
   | "copy_reply"
   | "cleanup"
+  | "choose"
   | "delete_branches"
   | "show_findings"
   | "explore"
@@ -2034,6 +2091,8 @@ export interface DoppelMessageAction {
   duty?: DoppelDuty;
   /** Which cleanup proposal an Open a cleanup PR starts. */
   index?: number;
+  /** The package a Leave out or Include is about. */
+  arg?: string;
 }
 
 /** A duty's own actions, as a message's ⋯ menu names them. `cleanup` is one
@@ -2092,6 +2151,13 @@ export function doppelMessageActions(
       (duty?.cleanups ?? []).forEach((title, index) =>
         actions.push({ id: "cleanup", label: `Open a cleanup PR: ${title}`, duty, index }),
       );
+      continue;
+    }
+    if (how === "choose") {
+      for (const fix of duty?.fixes ?? []) {
+        const label = `${fix.leftOut ? "Include" : "Leave out"}: ${fix.package}`;
+        actions.push({ id: "choose", label, duty, arg: fix.package });
+      }
       continue;
     }
     // Show examples needs the error it shows.

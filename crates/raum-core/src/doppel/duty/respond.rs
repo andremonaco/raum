@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use super::work::{ACTION_FIX, ACTION_INVESTIGATE};
-use super::work::{ASK_STEP, Card, CardInput, Choice, Decision, clip, new_duty, tell};
+use super::work::{ASK_STEP, Card, CardInput, Choice, Decision, clip, new_duty, tell_decided};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
     NewDuty, Tell, age, one_line, str_at, work_title,
@@ -788,13 +788,18 @@ pub fn shown(duty: &Duty, material: &IssueMaterial, now_ms: u64) -> String {
 pub(super) fn decided(duty: &mut Duty, decision: Decision, now_ms: u64) -> Vec<Tell> {
     let mut detail = RespondDetail::of(duty);
     let waited = age(now_ms.saturating_sub(detail.waiting_since_ms.max(duty.created_at_ms)));
-    if let Some(result) = &mut duty.result {
+    // The step's own message stands as it wrote it; a line code put
+    // together says first how long the reporter has waited.
+    if decision.message.is_none()
+        && let Some(result) = &mut duty.result
+    {
         *result = format!("{} has waited {waited}. {result}", handle(&detail.author));
     }
     detail.decided_ms = now_ms;
+    let told = vec![tell_decided(duty, &decision)];
     detail.decision = Some(decision);
     duty.set_detail(&detail);
-    vec![tell(duty)]
+    told
 }
 
 // ---- the developer's clicks ----------------------------------------------

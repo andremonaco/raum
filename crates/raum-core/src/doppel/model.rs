@@ -235,6 +235,11 @@ pub struct DoppelItem {
     /// attempt starts on it until they start one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fix_declined: bool,
+    /// The developer answered doppel's question whether to fix this with
+    /// "Not now": it is not asked again, and no automatic attempt starts on
+    /// it until they start one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix_not_now: bool,
     /// The stage the custom watch or routine this came from declared (set
     /// by raum when the card is added). Built-in watches have theirs in
     /// [`DoppelItem::stage`].
