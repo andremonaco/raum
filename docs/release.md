@@ -303,6 +303,21 @@ Use the **Run workflow** button on the `release` action. Both
 release-plz jobs are idempotent — they no-op when there's no pending
 work.
 
+### A build that fails after the tag
+
+The build jobs check out the tag release-plz pushed, and a rerun does
+nothing while that tag exists, so a fix on `main` never reaches it.
+Nothing is published until every build has passed, so the version can be
+cut again:
+
+1. Fix the cause and run a dry run of the fixed branch (above).
+2. Delete the empty draft release and its tag:
+   `gh release delete vX.Y.Z --cleanup-tag --yes`.
+3. Merge the fix into `main`. release-plz finds `vX.Y.Z` untagged again,
+   tags the merge commit and the build starts. `propose-release` finds
+   the version and its changelog entry already in place and opens
+   nothing.
+
 ## Post-release smoke test (§14.7)
 
 Run the following checklist on a fresh macOS 26 VM (no prior raum
