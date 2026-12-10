@@ -3732,6 +3732,7 @@ impl DoppelService {
             outside_to,
             last_seq,
         } = windows;
+        leave_followed_out(&mut journal, &self.store.duties(slug, DutyFilter::Live));
         // The cursor covers the entire oldest-first window. Urgent reports
         // beyond it are previewed without advancing past intervening entries.
         let cut = raum_core::doppel::MAX_JOURNAL_ENTRIES.min(journal.len());
@@ -5870,6 +5871,22 @@ fn dependabot_policy(cfg: &DoppelConfig, ledger: &Ledger) -> DependabotMerge {
     } else {
         cfg.auto_merge_dependabot
     }
+}
+
+/// Take the watch reports a live duty already follows out of a look's
+/// window (`work::followed_by`: a dependency update, an issue waiting for
+/// an answer). That duty speaks about them, so a look is not shown them
+/// and cannot raise a second card for the same thing.
+pub(super) fn leave_followed_out(
+    journal: &mut Vec<JournalEntry>,
+    following: &[raum_core::doppel::Duty],
+) {
+    journal.retain(|entry| {
+        entry.kind != JournalKind::Fact
+            || entry.key.as_deref().is_none_or(|key| {
+                raum_core::doppel::duty::work::followed_by(following, key, &entry.text).is_none()
+            })
+    });
 }
 
 pub(super) fn observer_harness<R: Runtime>(

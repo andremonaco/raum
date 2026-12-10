@@ -1,13 +1,18 @@
 /*
- * doppel's chat. A conversation reads as prose, so it is set in the system
- * font like Settings; commands, branches and numbers stay in the mono face.
+ * doppel's space and its chat. A conversation reads as prose, so it is set
+ * in the system font like Settings; commands, branches and numbers stay in
+ * the mono face.
  */
 
+.doppel-space,
 .doppel-chat {
   font-family: system-ui, sans-serif;
-  --doppel-bubble: color-mix(in oklab, var(--foreground) 9%, transparent);
+  --doppel-bubble: color-mix(in oklab, var(--foreground) 8%, transparent);
+  -webkit-font-smoothing: antialiased;
 }
 
+.doppel-space :is(code, kbd, pre),
+.doppel-space .font-mono,
 .doppel-chat :is(code, kbd, pre),
 .doppel-chat .font-mono {
   font-family: var(--font-mono);
@@ -15,11 +20,16 @@
 
 .doppel-bubble {
   max-width: 100%;
-  border-radius: 18px;
-  padding: 7px 12px;
-  font-size: 13px;
-  line-height: 1.4;
+  border-radius: 20px;
+  padding: 8px 14px;
+  font-size: 14px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+/* A card, a question, a briefing: more to read, more room around it. */
+.doppel-bubble[data-wide] {
+  padding: 13px 16px 12px;
 }
 
 .doppel-bubble[data-side="doppel"] {
@@ -34,11 +44,11 @@
 
 /* The last bubble of a run points at who said it. */
 .doppel-bubble[data-side="doppel"][data-tail] {
-  border-end-start-radius: 5px;
+  border-end-start-radius: 6px;
 }
 
 .doppel-bubble[data-side="user"][data-tail] {
-  border-end-end-radius: 5px;
+  border-end-end-radius: 6px;
 }
 
 .doppel-bubble[data-side="user"] code {
@@ -51,10 +61,13 @@
   align-items: center;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 12px;
+  padding: 5px 13px;
+  font-size: 13px;
   line-height: 1.4;
   color: var(--foreground);
+  transition:
+    background-color 120ms ease,
+    opacity 120ms ease;
 }
 
 .doppel-chip:hover:not(:disabled) {
@@ -135,5 +148,22 @@
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+/* The space comes in quietly over the grid: a short fade. */
+@media (prefers-reduced-motion: no-preference) {
+  .doppel-space {
+    animation: doppel-space-in 160ms ease-out;
+  }
+}
+
+@keyframes doppel-space-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
   }
 }

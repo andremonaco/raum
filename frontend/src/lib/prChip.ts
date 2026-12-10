@@ -23,14 +23,17 @@ export function prChipLabel(pr: PullRequest): string {
  * Colour of a pull request's number. A pull request is always shown as its
  * number, never as a mark (marks are pipelines), so the number itself carries
  * the state: red when something failed or changes were requested, amber while
- * checks run, dim for a draft, and the inherited text colour when all is well.
+ * checks run, dim for a draft, green when GitHub says it can be merged now, and
+ * the inherited text colour otherwise (search results carry no merge state).
  */
 export function prNumberClass(
-  pr: Pick<PullRequest, "isDraft" | "reviewDecision" | "rollup">,
+  pr: Pick<PullRequest, "isDraft" | "reviewDecision" | "rollup"> &
+    Partial<Pick<PullRequest, "mergeStateStatus">>,
 ): string {
   if (pr.isDraft) return "text-foreground-dim";
   if (pr.reviewDecision === "CHANGES_REQUESTED" || pr.rollup === "fail") return "text-destructive";
   if (pr.rollup === "pending") return "text-warning";
+  if (pr.mergeStateStatus === "CLEAN" || pr.mergeStateStatus === "HAS_HOOKS") return "text-success";
   return "";
 }
 

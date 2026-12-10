@@ -15,9 +15,10 @@
  *   * the screen  — raum's own stand-in, `{ tool_name: "Prompt", tool_input: { description } }`
  *
  * `describeRequest` collapses all of them to one {@link RequestDescription}
- * ("wants to run a command" + `cargo test`) for the OS banner, the attention
+ * ("wants to edit a file" + `src/main.rs`) for the OS banner, the attention
  * toasts and the "Needs you" rail, so the same request reads the same
- * everywhere and for every harness. It is pure and MUST NOT throw: every
+ * everywhere and for every harness. A shell command needs no sentence: it
+ * is flagged `command` and shown as code on its own. It is pure and MUST NOT throw: every
  * payload here crossed an IPC boundary and may be anything at all.
  */
 
@@ -25,6 +26,12 @@ import { kindDisplayLabel, type AgentKind } from "./agentKind";
 
 /** Max length of `detail`, including the ellipsis. */
 const DETAIL_MAX = 80;
+
+/**
+ * Max length of a command's `detail`. Longer: the command is the whole
+ * message, and an expanded OS banner shows about this much.
+ */
+const COMMAND_MAX = 200;
 
 /**
  * - `permission`: approve or refuse one tool call — Allow / Deny answer it.
@@ -39,6 +46,12 @@ export interface RequestDescription {
   action: string;
   /** One line of subject — the command, the file, the question — or `""`. */
   detail: string;
+  /**
+   * `detail` is the shell command the agent wants to run. Shown as code in
+   * place of the sentence, which would only say "wants to run a command".
+   * Never set with an empty `detail`.
+   */
+  command?: boolean;
 }
 
 /** Allow / Deny only answer a permission; a question or plan opens the pane. */
@@ -67,7 +80,9 @@ const runCommand: Describe = (input) => {
   // Codex asks for network access as a shell call whose description says so.
   const network = /^network-access\b\s*(.*)$/s.exec(str(input.description));
   if (network) return permission("wants network access", line(network[1]) || line(input.command));
-  return permission("wants to run a command", line(input.command));
+  const command = line(input.command, COMMAND_MAX);
+  if (!command) return permission("wants to run a command", "");
+  return { ...permission("wants to run a command", command), command: true };
 };
 
 const pathOf = (input: Record<string, unknown>): string =>

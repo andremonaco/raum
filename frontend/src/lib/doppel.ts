@@ -35,6 +35,7 @@ import {
   setFocusedPaneId,
 } from "../stores/runtimeLayoutStore";
 import { terminalStore } from "../stores/terminalStore";
+import { closeDoppelInbox } from "./doppelSpace";
 import { activateView } from "./viewActivation";
 
 export type DoppelItemKind = "loose_end" | "gap" | "risk" | "next";
@@ -123,6 +124,9 @@ export interface DoppelItem {
   /** What a look wanted a stronger agent to do while that capability is set
    *  to "when I click": the card recommends it. */
   recommended?: "research" | "fix";
+  /** The user answered the question whether to fix it with "Not now": it
+   *  is not asked again, and no fix of it starts on its own. */
+  fixNotNow?: boolean;
   /** When doppel started the session in `claimedBy`. */
   dispatchedAtMs?: number;
   /** That session was a fix doppel started on its own. */
@@ -524,14 +528,15 @@ export interface DoppelView {
   /** What doppel asks to do on its own from now on, because the user kept
    *  doing it themselves. */
   permissionOffers: DoppelPermissionOffer[];
-  /** One sentence on what happened while the user was away, if anything. */
-  brief: string | null;
   scoutsToday: number;
   dailyScoutCap: number;
   researching: string[];
   harness: AgentKind | null;
   model: string;
   strongHarness: AgentKind | null;
+  /** A fix the user clicks runs where raum can keep it from pushing, so
+   *  raum asks before it pushes the commit. */
+  fixAsksBeforePush: boolean;
   strongModel: string;
   items: DoppelItem[];
   closed: DoppelItem[];
@@ -804,6 +809,18 @@ export interface DoppelDuty {
   sig?: string;
   /** A tidy pass's cleanup proposals, by title: one Open a cleanup PR each. */
   cleanups?: string[];
+  /** What a fix of a project's dependency updates would update, when there
+   *  are several packages: the user leaves one out or takes it back in. */
+  fixes?: DoppelFixChoice[];
+}
+
+/** One package a fix would update. */
+export interface DoppelFixChoice {
+  package: string;
+  /** The fixed version it moves to. */
+  to: string;
+  severity: string;
+  leftOut: boolean;
 }
 
 /** The result a step waiting for the budget leaves (`duty::work::step_gate`, written by
@@ -1326,34 +1343,21 @@ export function doppelItemForSession(
   return undefined;
 }
 
-/** Whether the chat (the face's popover) is open. Lives here so the
- *  shortcut and the toasts can open it from anywhere. */
-export interface DoppelInboxState {
-  open: boolean;
-  /** Put the cursor in the message box (the shortcut does). */
-  focusComposer: boolean;
-}
-
-const CLOSED_INBOX: DoppelInboxState = {
-  open: false,
-  focusComposer: false,
-};
-const [inbox, setInbox] = createSignal<DoppelInboxState>(CLOSED_INBOX);
-
-export const doppelInbox = inbox;
-
-export function openDoppelInbox(opts: { focusComposer?: boolean } = {}): void {
-  setInbox({ open: true, focusComposer: opts.focusComposer ?? false });
-}
+// Whether doppel's space is shown lives in its own module (`doppelSpace.ts`),
+// so the navigation helper and the native grid can read it.
+export {
+  type DoppelInboxState,
+  closeDoppelInbox,
+  doppelInbox,
+  doppelSpaceOpen,
+  openDoppelInbox,
+  toggleDoppelInbox,
+} from "./doppelSpace";
 
 /** The project a doppel OS banner is about: its click carries
  *  `doppel:<slug>` where other banners carry a session id. */
 export function doppelBannerProject(sessionId: string): string | null {
   return sessionId.startsWith("doppel:") ? sessionId.slice("doppel:".length) || null : null;
-}
-
-export function closeDoppelInbox(): void {
-  if (inbox().open) setInbox(CLOSED_INBOX);
 }
 
 /** The face's one-off reactions. A fresh object every time, so the same
@@ -1706,6 +1710,46 @@ export function doppelRecommendation(
   }
 }
 
+/** The question a card asks when a look wanted it fixed and fixes wait for
+ *  the user: whether to, and in one breath what happens on yes. `null` when
+ *  no fix was asked for, fixes are switched off, or the user already said
+ *  "Not now". */
+export function doppelFixQuestion(
+  item: Pick<DoppelItem, "recommended" | "fixNotNow">,
+  view: DoppelView,
+): string | null {
+  if (item.fixNotNow || recommendedAction(item, view) !== "fix") return null;
+  return `Should I fix this? ${fixConsequence(view)}`;
+}
+
+/** What a yes to a fix does, in one breath. */
+function fixConsequence(view: DoppelView): string {
+  const who = view.strongHarness ? kindDisplayLabel(view.strongHarness) : "An agent";
+  return view.fixAsksBeforePush
+    ? `${who} works on it in a new worktree and commits there. I ask again before anything is pushed.`
+    : `${who} works on it in a new worktree, as a session of your own: it can push and open the pull request itself.`;
+}
+
+/** The same question under a message about something doppel follows that
+ *  waits for the user and can be fixed (an issue, a dependency update, a
+ *  project's updates): with several packages it names the ones the fix
+ *  would update, without those the user left out. `null` when there is
+ *  nothing to fix or fixes are switched off. */
+export function doppelDutyFixQuestion(
+  duty: DoppelDuty | undefined,
+  view: DoppelView | undefined,
+): string | null {
+  if (!duty || !view || !doppelDutyLive(duty) || duty.nextActor !== "developer") return null;
+  if (!duty.actions.includes("fix") || !actionAvailable("fix", view)) return null;
+  const chosen = (duty.fixes ?? []).filter((f) => !f.leftOut).map((f) => `\`${f.package}\``);
+  const ask = chosen.length > 0 ? `Should I update ${listWords(chosen)}?` : "Should I fix this?";
+  return `${ask} ${fixConsequence(view)}`;
+}
+
+/** "Not now" under that question. */
+export const declineDoppelFix = (slug: string, id: string) =>
+  invoke("doppel_fix_not_now", { projectSlug: slug, id });
+
 /** Whether a new card is worth interrupting for. Risks, and what sits in
  *  review, ship and operate, are; ideas, plans and loose ends only count as
  *  new on the face. */
@@ -2011,6 +2055,7 @@ export type DoppelDutyActionId =
   | "hold"
   | "copy_reply"
   | "cleanup"
+  | "choose"
   | "delete_branches"
   | "show_findings"
   | "explore"
@@ -2034,6 +2079,8 @@ export interface DoppelMessageAction {
   duty?: DoppelDuty;
   /** Which cleanup proposal an Open a cleanup PR starts. */
   index?: number;
+  /** The package a Leave out or Include is about. */
+  arg?: string;
 }
 
 /** A duty's own actions, as a message's ⋯ menu names them. `cleanup` is one
@@ -2092,6 +2139,13 @@ export function doppelMessageActions(
       (duty?.cleanups ?? []).forEach((title, index) =>
         actions.push({ id: "cleanup", label: `Open a cleanup PR: ${title}`, duty, index }),
       );
+      continue;
+    }
+    if (how === "choose") {
+      for (const fix of duty?.fixes ?? []) {
+        const label = `${fix.leftOut ? "Include" : "Leave out"}: ${fix.package}`;
+        actions.push({ id: "choose", label, duty, arg: fix.package });
+      }
       continue;
     }
     // Show examples needs the error it shows.
@@ -2379,8 +2433,8 @@ function usd(micros: number): string {
  *  nothing to say about it. A watch counts as checked when it answered in a
  *  project where it was not blind; what could not be seen is said per
  *  project ("CI on shop"), unless only one project is involved. What doppel
- *  follows is one line per duty under its project (`byProject`), counted in
- *  `followed`. */
+ *  follows is under its project (`byProject`), counted in `followed`: one
+ *  line per duty, and a project's failures together in one sentence. */
 export function doppelBriefingLines(
   b: DoppelBriefing,
   projectName: (slug: string) => string = (slug) => slug,
@@ -2414,7 +2468,17 @@ export function doppelBriefingLines(
       group = { projectSlug: d.projectSlug, lines: [] };
       byProject.push(group);
     }
-    group.lines.push(briefDutyLine(d, b.untilMs));
+    if (!d.standing) {
+      group.lines.push(briefDutyLine(d, b.untilMs));
+      continue;
+    }
+    // A project's failures are said together, where the first one stands.
+    const failures = b.duties.filter((x) => x.standing && x.projectSlug === d.projectSlug);
+    if (failures[0] === d) {
+      group.lines.push(
+        failures.length === 1 ? briefDutyLine(d, b.untilMs) : failuresLine(failures, b.untilMs),
+      );
+    }
   }
   const settled = b.duties.filter((d) => d.state === "done").length;
   const failing = b.duties.filter((d) => d.standing).length;
@@ -2448,6 +2512,59 @@ function briefDutyLine(d: DoppelBriefDuty, until: number): string {
   return `${d.title}: ${result}`;
 }
 
+/** `high severity vulnerability in \`tar\`: …` (a security alert as its
+ *  watch words it) or `High alert in tar (GHSA-…)` (the update followed for
+ *  it): the severity and the package. */
+const ALERT_TITLE = /^(critical|high)(?: severity vulnerability in `([^`]+)`| alert in ([^\s(]+))/i;
+/** "workflow \`Test\` is failing on \`main\`": the workflow and where. */
+const WORKFLOW_TITLE = /^workflow `([^`]+)` is failing on (.+)$/;
+/** Packages named in a sentence before the rest are counted. */
+const MAX_NAMED_PACKAGES = 3;
+
+/** Several failures of one project in a sentence that names each: security
+ *  alerts counted by severity with their packages, workflows failing in the
+ *  same place together, anything else by its title. Ends with since when,
+ *  or since when the oldest fails. */
+function failuresLine(failures: DoppelBriefDuty[], until: number): string {
+  const alerts = { critical: 0, high: 0, packages: [] as string[] };
+  const workflows = new Map<string, string[]>();
+  const parts: string[] = [];
+  for (const d of failures) {
+    const alert = ALERT_TITLE.exec(d.title);
+    const workflow = WORKFLOW_TITLE.exec(d.title);
+    if (alert) {
+      alerts[alert[1]!.toLowerCase() === "critical" ? "critical" : "high"] += 1;
+      const pkg = alert[2] ?? alert[3]!;
+      if (!alerts.packages.includes(pkg)) alerts.packages.push(pkg);
+    } else if (workflow) {
+      workflows.set(workflow[2]!, [...(workflows.get(workflow[2]!) ?? []), workflow[1]!]);
+    } else {
+      parts.push(d.title);
+    }
+  }
+  for (const [where, names] of workflows) {
+    const quoted = listWords(names.map((n) => `\`${n}\``));
+    parts.unshift(`${names.length === 1 ? "workflow" : "workflows"} ${quoted} on ${where}`);
+  }
+  if (alerts.packages.length > 0) {
+    const severities = [
+      alerts.critical > 0 ? `${alerts.critical} critical` : null,
+      alerts.high > 0 ? `${alerts.high} high` : null,
+    ].filter((x): x is string => x != null);
+    const named = alerts.packages.slice(0, MAX_NAMED_PACKAGES).map((n) => `\`${n}\``);
+    const more = alerts.packages.length - named.length;
+    if (more > 0) named.push(count(more, "more package", "more packages"));
+    const total = alerts.critical + alerts.high;
+    parts.push(
+      `${listWords(severities)} security ${total === 1 ? "alert" : "alerts"} in ${listWords(named)}`,
+    );
+  }
+  const ages = failures.map((d) => doppelAge(d.sinceMs, until));
+  const oldest = doppelAge(Math.min(...failures.map((d) => d.sinceMs)), until);
+  const since = ages.every((a) => a === oldest) ? `since ${oldest}` : `the oldest since ${oldest}`;
+  return `Still failing, ${since}: ${parts.join("; ")}.`;
+}
+
 /**
  * Bring the session working on `item` forward. Sessions doppel dispatches
  * run in the background; this is the "show me" for them. Looks for a pane
@@ -2464,6 +2581,8 @@ export function showDoppelSession(slug: string, item: DoppelItem): boolean {
   if (existing) {
     if (isPaneMinimized(existing.id)) restorePane(existing.id);
     setFocusedPaneId(existing.id);
+    // The pane is in the grid: leave doppel's space to show it.
+    closeDoppelInbox();
     return true;
   }
   const record = terminalStore.byId[sessionId];
@@ -3448,7 +3567,7 @@ export function doppelDay(atMs: number, now: number): string {
 
 export function __resetDoppelForTests(): void {
   setViews(reconcile({}));
-  setInbox(CLOSED_INBOX);
+  closeDoppelInbox();
   setReaction(null);
   setBriefingSignal(null);
   memoryFlags.clear();

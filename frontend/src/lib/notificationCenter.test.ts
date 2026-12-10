@@ -185,9 +185,10 @@ describe("notification center", () => {
     expect(pendingPermissionCount()).toBe(1);
     const calls = sendCalls();
     expect(calls).toHaveLength(1);
+    // The command is the body; the harness its sentence named is in the title.
     expect(calls[0]).toMatchObject({
-      title: "◆ raum",
-      body: "Codex wants to run a command\ncargo test",
+      title: "◆ raum · Codex",
+      body: "$ cargo test",
       sessionId: "codex-1",
       requestId: "req-codex-1",
     });

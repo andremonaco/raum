@@ -480,6 +480,57 @@ final class TerminalBehaviourTests: XCTestCase {
                        "copied: \(pasteboard.string(forType: .string) ?? "nothing")")
     }
 
+    // MARK: Links
+
+    /// One plain click on a URL opens it; a drag across it, a double click
+    /// and a click beside it open nothing.
+    func testAPlainClickOpensTheLinkUnderIt() throws {
+        let terminal = try terminal()
+        var opened: [URL] = []
+        terminal.links.open = { opened.append($0) }
+        feed("s1", "\u{1b}[H\u{1b}[2Jsee https://example.com/pull/88 now\r\n")
+        settle(terminal)
+        let raw = try XCTUnwrap(terminal.surface.flatMap(GhosttyText.rawSurface(of:)))
+        let size = ghostty_surface_size(raw)
+        let scale = window.backingScaleFactor
+        let cellWidth = CGFloat(size.cell_width_px) / scale
+        let rowMiddle = CGFloat(size.cell_height_px) / scale / 2
+        func mouse(
+            _ type: NSEvent.EventType, column: Int, clicks: Int = 1, flags: NSEvent.ModifierFlags = []
+        ) throws -> NSEvent {
+            let local = NSPoint(
+                x: cellWidth * (CGFloat(column) + 0.5),
+                y: terminal.view.isFlipped ? rowMiddle : terminal.view.bounds.height - rowMiddle
+            )
+            return try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: terminal.view.convert(local, to: nil), modifierFlags: flags, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1
+            ))
+        }
+
+        terminal.view.mouseDown(with: try mouse(.leftMouseDown, column: 10))
+        terminal.view.mouseUp(with: try mouse(.leftMouseUp, column: 10))
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://example.com/pull/88"])
+
+        opened = []
+        terminal.view.mouseDown(with: try mouse(.leftMouseDown, column: 1))
+        terminal.view.mouseUp(with: try mouse(.leftMouseUp, column: 1))
+        XCTAssertTrue(opened.isEmpty, "a click beside the link")
+
+        terminal.view.mouseDown(with: try mouse(.leftMouseDown, column: 6))
+        terminal.view.mouseDragged(with: try mouse(.leftMouseDragged, column: 10))
+        terminal.view.mouseUp(with: try mouse(.leftMouseUp, column: 14))
+        XCTAssertTrue(opened.isEmpty, "a drag selects")
+
+        terminal.view.mouseDown(with: try mouse(.leftMouseDown, column: 10, clicks: 2))
+        terminal.view.mouseUp(with: try mouse(.leftMouseUp, column: 10, clicks: 2))
+        XCTAssertTrue(opened.isEmpty, "a double click")
+
+        terminal.view.mouseDown(with: try mouse(.leftMouseDown, column: 10, flags: .shift))
+        terminal.view.mouseUp(with: try mouse(.leftMouseUp, column: 10, flags: .shift))
+        XCTAssertTrue(opened.isEmpty, "a modified click is Ghostty's")
+    }
+
     // MARK: Actions
 
     /// Unknown actions and sessions do nothing; a known action acts.

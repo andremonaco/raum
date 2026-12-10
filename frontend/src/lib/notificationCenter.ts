@@ -1040,13 +1040,17 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
   if (sessionId && shouldDedupNotify(sessionId, Date.now())) return;
 
   // Title carries project identity, like every agent banner; body says who
-  // asks for what ("Claude wants to run a command") over the subject
-  // ("rm -rf node_modules"), the same words the toast and rail show.
+  // asks for what ("Claude wants to edit a file") over the subject
+  // ("src/main.rs"), the same words the toast and rail show. A command is
+  // the whole body behind a `$` prompt (a banner has no monospace), and the
+  // harness its sentence named moves into the title.
   const request = describeRequest(payload.payload);
-  const title = projectLabel(sessionId);
-  const body = [requestSentence(payload.harness, request), request.detail]
-    .filter(Boolean)
-    .join("\n");
+  const title = request.command
+    ? [projectLabel(sessionId), kindDisplayLabel(payload.harness)].filter(Boolean).join(" · ")
+    : projectLabel(sessionId);
+  const body = request.command
+    ? `$ ${request.detail}`
+    : [requestSentence(payload.harness, request), request.detail].filter(Boolean).join("\n");
 
   void playWaitingSound();
 

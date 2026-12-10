@@ -197,9 +197,10 @@ its title.
 
 ## The face
 
-doppel's face is the x² at the right end of the top row: a chunky x with eyes
-at its crossing and a small 2 worn as a cap. It speaks for every project, and
-its posture is doppel's state:
+doppel's face is the x² at the head of the top row, right after the divider
+and before the project tabs: a chunky x with eyes at its crossing and a small
+2 worn as a cap. It is doppel's tab. It speaks for every project, and its
+posture is doppel's state:
 
 | Face                | Meaning |
 | ------------------- | ------- |
@@ -217,15 +218,21 @@ with a push when a fix starts. With reduced motion it holds one still pose
 per state and does not react. Its tooltip carries the status words, such as
 "all quiet · 2 new in other projects".
 
-Click it for the **chat**; ⌘⇧L (`open-doppel`, rebindable) opens it with the
-cursor in the message box. Something new always keeps the face perked up,
+Click it for **doppel's space**: the chat fills the grid area in place of the
+terminals, the way a project tab shows its grid, and the face shows as the
+selected tab. Clicking the face again, a project tab, a worktree or a pane
+(any navigation) goes back to the terminals, and so does spawning a harness.
+⌘⇧L (`open-doppel`, rebindable) opens it with the cursor in the message box,
+and pressed there goes back. Settings opened from the space open over it. Something new always keeps the face perked up,
 even while doppel is busy. Replies, investigation reports and health-check
 requests count as new, not only cards.
 
 **While you were away.** raum tells doppel when its window loses and regains
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
-with the face cheering) and what it followed up, under each project, what is
+with the face cheering) and what it followed up, under each project (a
+project's failures in one sentence that names them: "Still failing, since
+18h: workflow `Test` on `main`; 8 high security alerts in `tar`."), what is
 new and needs you (the most pressing with its one action), what it checked
 and what it could not see, per project, and how many looks it took and what
 they cost. When raum was closed during that time, the briefing says first
@@ -278,7 +285,7 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   quiet **⋯** menu beside the message: **Reply**, the recommended action
   with what it costs ("Investigate · read-only"), the others, and **Mark
   done**, **Remind me tomorrow**, **Dismiss** and **Dismiss — it's wrong**.
-  **Details** unfolds the evidence, an investigation's report and the exact text an agent would be told. A
+  **More details** unfolds the evidence, an investigation's report and, folded once more, the exact text an agent would be told. A
   card a session is working on says so, with **Show the session**. A card
   from a look doppel started on its own has **Why this?**, which says what
   it picked and why.
@@ -287,7 +294,14 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   these** under them and **Leave out** in the ⋯ menu for a single one; or a watch or
   routine the repository asks to run, with the exact command or instruction,
   **Allow** and **Not this one**. A question is the one message with buttons
-  under it. A question about where a project stands ("v2.1.0 was
+  under it. A fix doppel wants where fixes wait for you is such a
+  question, on its card or on the message about what it follows: "Should
+  I fix this? Claude works on it in a new worktree and commits there. I
+  ask again before anything is pushed.", with **Fix it** and **Not now**.
+  Each card asks for itself, so you say yes to one and no to another.
+  **Not now** leaves the card open: doppel does not ask about it again and
+  starts no fix of it on its own, also where fixes are set to *on its
+  own*, until you start one from its **⋯** menu. A question about where a project stands ("v2.1.0 was
   published on 28 Nov. Do people rely on it?") has **Yes** and **No**, sits
   where it was asked, and doppel says in the chat what your answer changed.
 - **Closed cards** stay as a quiet line where they were closed, with
@@ -295,14 +309,21 @@ are the answers under a question doppel asks. Everything it has to say is a mess
 - **The briefing** from your last return, and once the note on what doppel
   costs.
 
-What still waits for you is **pinned** above the conversation with a count;
-a click brings the next one into view, however far up it is. While doppel
+The conversation runs in a column of reading width. Where the space is wide
+enough, a **panel** stands beside it: doppel itself, large and alive, with
+its status words; **Needs you**, everything that still waits for you, a
+click bringing it into view however far up it is; **Projects**, each with
+its status words, a click addressing your next message to it (`@project`);
+and **What doppel does**, one line each on what it watches, reads,
+investigates and fixes, what waits for your click and how it learns.
+Narrower, a header carries the face and the status words, and what waits
+for you is **pinned** above the conversation with a count; a click brings
+the next one into view. While doppel
 works, the conversation ends in its typing dots with what it is doing.
 
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. It opens from the face and closes on a
-press anywhere outside it, a terminal included. What you write goes to the
+its project, in the project's colour. What you write goes to the
 active project. Start a message with **@** and a project's name to send it there
 (`@my-app is the release ready?`; an **@** at the start opens the list of
 projects), or with **@all** for all your projects; a name later in the text
@@ -425,7 +446,8 @@ an investigation, an answer, a look or a step in something it follows, a
 scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
-next to the face stays readable; the chat's header shows the activity
+next to the face stays readable; the chat's header (its panel, where there is
+room) shows the activity
 anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
 Quitting raum stops everything doppel runs in the background (looks,
@@ -478,15 +500,30 @@ settled:
   Copy draft reply, Already done and Not needed. It is done when the issue
   is closed, when a fix it led to is merged, or when you say so. Details
   are under [Watches](#watches).
-- **A dependency update that needs a decision.** It opens for a Dependabot
-  pull request that is red, a major update, grouped, a prerelease or not
-  mergeable for a day, together with a critical or high alert for the same
-  package. A cheap run sees only what raum counted and parsed (versions,
-  failed checks, where the project uses the package) and suggests merge,
-  fix, rerun, rebase, hold or decline. Its **⋯** menu has Investigate, Fix
-  in a worktree, Hold, Already done and Not needed. It is done when the
-  pull request is merged or closed, or when the alert is fixed or
-  dismissed.
+- **A project's dependency updates.** What code can decide alone is one
+  message per project. Code groups it by what settles it (the pull
+  requests that are ready to merge and clear an alert, the ones that only
+  conflict, and the critical and high alerts that have a fixed version and
+  no pull request, which one fix updates together); a cheap run writes the
+  message from those groups in plain words. Its **⋯** menu has Fix in a
+  worktree and Investigate (for those alerts) and Hold. With several
+  packages to update, the message lists them and asks "Should I update
+  `tar` and `ws`? …" with **Fix it** and **Not now** (Hold); **Leave out:
+  tar** in the **⋯** menu takes a package out of that fix, struck through
+  in the list, and **Include: tar** takes it back in. A package you left
+  out is updated by no fix, also not by one doppel starts on its own. It speaks again
+  only for something new, at most once a day, at once for a new critical
+  alert.
+- **A dependency update that needs a decision.** It opens, without a
+  message, for a Dependabot pull request that is red, a major update,
+  grouped or a prerelease, together with a critical or high alert for the
+  same package. A cheap run sees only what raum counted and parsed
+  (versions, failed checks, where the project uses the package) and
+  suggests merge, fix, rerun, rebase, hold or decline. You get one message,
+  written by that run, once it suggests something you can act on; a hold is only listed in the
+  project's settings. Its **⋯** menu has Investigate, Fix in a worktree,
+  Hold, Already done and Not needed. It is done when the pull request is
+  merged or closed, or when the alert is fixed or dismissed.
 - **A tidy pass.** It opens every 14 days while you work on a project
   (every 30 while it is deployed or someone relies on it, never while it
   is parked). Code finds merged branches, old worktrees, your own old TODOs
@@ -1236,8 +1273,8 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
 | `ci`              | ship    | Workflows whose newest finished run on the default branch, or on the newest release's tag, failed | `gh run list`, `gh release view` |
-| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
-| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
+| `security_alerts` | ship    | Open Dependabot alerts: critical/high are followed, grouped per project (see below), the rest are a count | `gh api repos/{owner}/{repo}/dependabot/alerts` |
+| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; they are followed, grouped per project or one by one when they need a decision (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
@@ -1271,12 +1308,51 @@ when the issue is closed (with GitHub's reason), when a fix it led to is
 merged, or when you switch the `issues` watch off. doppel never writes to
 GitHub: an issue you call not needed is yours to close.
 
+**Dependency updates.** doppel does not repeat GitHub's lists to you. What
+needs no judgment is one message per project. Code decides what is in it,
+from numbers, checked package names and checked versions:
+
+- **Merge**: green, mergeable patch and minor Dependabot pull requests
+  that clear an open critical or high alert (not the ones raum merges
+  itself under `auto_merge_dependabot`).
+- **One fix**: critical and high alerts with a fixed version and no pull
+  request, one entry per package with the highest fixed version its alerts
+  name. **Fix in a worktree** in the message's ⋯ menu starts one fix that
+  updates them all in one pull request; where fixes may start on their own
+  (see [What it may do on its own](#what-it-may-do-on-its-own)) doppel
+  starts it itself. **Investigate** asks a stronger agent first.
+- **Rebase**: pull requests that have conflicted with the base branch for
+  a day, with the comment that brings them up to date.
+- **Waiting**: alerts with no fixed version yet. Alone they are followed
+  without a message.
+
+The message itself is not put together by code. A cheap run with no tools
+is shown those groups and nothing else (no advisory text, no pull request
+text) and writes what you read: what to do first and why, in plain
+sentences, without advisory ids or internal ids. raum shows it as written;
+it only redacts it, cuts it after a whole sentence when it is too long,
+and refuses a message that names a pull request that is not in the groups
+(the run then tries again, at most three times). The run counts against
+the budget and the pace like any other; while those do not allow it, or
+when it failed three times, nothing is said and the updates stay listed
+under "What doppel owes" in the project's settings.
+
+The groups are kept current on every heartbeat. A new message is written
+only when something new joins them, at most once a day, at once for a new
+critical alert. **Hold** keeps it quiet until something new joins. It is
+done, without a message, when nothing is left in it.
+
 **Dependency updates that need a decision.** A Dependabot pull request
-whose checks fail, a major update (or a minor one in `0.x`), one that is
-grouped or a prerelease, or one that has not been mergeable for a day is
-followed, one per package, together with a critical or high security
-alert for the same package. Green patch and minor updates are left to
-auto-merge or to you. For a red one raum reads the failed runs' logs
+whose checks fail, a major update (or a minor one in `0.x`), or one that is
+grouped or a prerelease is followed on its own, one per package, together
+with a critical or high security alert for the same package. Opening it
+says nothing: you hear of it once its step suggests something you can do
+(merge, fix, rerun, rebase or decline), in a message the step wrote itself:
+what it suggests, why, and what it means for you, in plain sentences. A hold, where it waits for
+something outside or could not tell, is not said; it is listed under "What
+doppel owes" in the project's settings. Green patch and minor updates
+without an alert are left to auto-merge or to you. For a red one raum reads
+the failed runs' logs
 itself and counts them (how many errors, which error class, which file and
 line of the project), and finds where the project uses the package; a
 cheap run is shown only that, never a pull request's text, release notes,
@@ -1359,7 +1435,9 @@ old one. While one is open, doppel never says all clear. Removing the
 target, switching the `logs` watch or observing off ends it.
 
 Each fact is reported once: doppel is told about it when it appears or
-changes, and told again when it is gone, so it can resolve the item.
+changes, and told again when it is gone, so it can resolve the item. A
+report doppel already follows (a dependency update, an issue waiting for
+an answer) is not shown to a look, so no second card is raised for it.
 
 ### Sources
 
@@ -1907,7 +1985,7 @@ session is still working waits for its turn to end, as always.
 
 **Settings → doppel** has the global switch, desktop notifications, the
 harness, the budget and the projects with a switch each. The gear in the
-chat's header opens it. Everything else is said in the
+chat's header or panel opens it. Everything else is said in the
 chat or, for the advanced settings, set in `config.toml`.
 
 ```toml
@@ -2141,7 +2219,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
-- `frontend/src/components/doppel.tsx` (the face and its popover),
+- `frontend/src/components/doppel.tsx` (the face, doppel's tab, and its
+  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown),
   `doppel-chat.tsx` (the chat), `doppel-samples.tsx` (Show examples, a
   popover never posted to the chat), `settings-modal/doppel.tsx` and
   `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`

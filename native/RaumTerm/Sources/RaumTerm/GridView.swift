@@ -116,6 +116,9 @@ final class GridView: CutoutView {
     var tabGhost: TabGhostView?
     var slotCover: PassiveView?
     var dividersDimmed = false
+    private var pointerTracking: NSTrackingArea?
+    /// The pointer shows a handle's cursor, which the grid has to take back.
+    private(set) var showsResizeCursor = false
     /// A drag was cancelled while the button was still down (Escape): its
     /// release is not a click.
     var swallowRelease = false
@@ -423,7 +426,7 @@ final class GridView: CutoutView {
 
         // 5. Dividers: hidden while a pane is maximized, and until a restore
         // has landed.
-        applyDividers(snap, size: size, scale: scale, timing: timing, palette: palette)
+        applyDividers(snap, size: size, scale: scale, timing: timing)
 
         // 6. Stacking: the dragged pane, the maximized one or the one flying
         // home, on top.
@@ -501,7 +504,7 @@ final class GridView: CutoutView {
                 dividersHeld = false
                 if let snap = snapshot {
                     applyDividers(snap, size: bounds.size, scale: window?.backingScaleFactor ?? 2,
-                                  timing: nil, palette: GridPalette(snap.theme))
+                                  timing: nil)
                     if dividersDimmed { setDividersDimmed(true, animated: false, force: true) }
                 }
             }
@@ -669,8 +672,13 @@ final class GridView: CutoutView {
             view.zRank = rank
             rank += 1
         }
-        for key in dividers.keys.sorted(by: { ($0.divider, $0.pane) < ($1.divider, $1.pane) }) {
-            dividers[key]?.zRank = rank
+        // Junction handles lie over the ends of the edge handles they join.
+        let handles = dividers.sorted {
+            ($0.value.isJunction ? 1 : 0, $0.key.divider, $0.key.pane)
+                < ($1.value.isJunction ? 1 : 0, $1.key.divider, $1.key.pane)
+        }
+        for (_, view) in handles {
+            view.zRank = rank
             rank += 1
         }
         if let top, let view = panes[top] {
@@ -698,14 +706,15 @@ final class GridView: CutoutView {
 
     // MARK: - Dividers
 
-    /// Lay out a handle on every pane edge that meets a split. The handles
-    /// move with their panes and stay hidden until a restore lands.
+    /// Lay out a handle on every pane edge that meets a split, out to the
+    /// middle of the gutter, and one where splits of both orientations meet.
+    /// The handles move with their panes and stay hidden until a restore
+    /// lands.
     private func applyDividers(
         _ snap: GridSnapshot,
         size: CGSize,
         scale: CGFloat,
-        timing: MotionTiming?,
-        palette: GridPalette
+        timing: MotionTiming?
     ) {
         let showing = snap.effectiveMaximized == nil && !dividersHeld
         let now = CACurrentMediaTime()
@@ -719,7 +728,7 @@ final class GridView: CutoutView {
             var representsSplit = true
             for (pane, frame) in frames {
                 guard let edge = GridGeometry.dividerEdge(model, pane: pane.rect, frame: frame,
-                                                         gridSize: size, radius: palette.radius, scale: scale)
+                                                         gridSize: size, gap: snap.gap, scale: scale)
                 else { continue }
                 let key = DividerEdgeKey(divider: model.id, pane: pane.id)
                 guard seen.insert(key).inserted else { continue }
@@ -730,6 +739,16 @@ final class GridView: CutoutView {
                 let target = GridGeometry.flip(edge, height: size.height)
                 placeDivider(view, at: target, showing: showing, timing: timing, now: now)
             }
+        }
+        for junction in GridGeometry.dividerJunctions(snap.dividers) where !frames.isEmpty {
+            let key = DividerEdgeKey(divider: junction.id, pane: "")
+            guard seen.insert(key).inserted else { continue }
+            let view = dividers[key] ?? makeDivider(junction.dividers[0], key: key)
+            view.configure(junction: junction.dividers)
+            view.gridSize = size
+            let rect = GridGeometry.junctionRect(junction, gridSize: size, gap: snap.gap, scale: scale)
+            placeDivider(view, at: GridGeometry.flip(rect, height: size.height),
+                         showing: showing, timing: timing, now: now)
         }
         for (key, view) in dividers where !seen.contains(key) {
             view.removeFromSuperview()
@@ -768,6 +787,7 @@ final class GridView: CutoutView {
         view.onReset = { [weak self] divider in
             self?.emit(.dividerReset(path: divider.path, index: divider.index))
         }
+        view.onRelease = { [weak self] event in self?.updatePointerCursor(at: event.locationInWindow) }
         addSubview(view)
         dividers[key] = view
         return view
@@ -956,6 +976,51 @@ final class GridView: CutoutView {
         let hit = super.hitTest(point)
         // Empty grid space belongs to the webview underneath.
         return hit === self ? nil : hit
+    }
+
+    // MARK: Resize cursor
+
+    // Nothing under the grid sets the pointer back once a handle has changed
+    // it (the terminals set none; the webview only when its own changes), so
+    // the grid follows the pointer itself: the resize cursor over a handle,
+    // the arrow again the moment it leaves one.
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerTracking { removeTrackingArea(pointerTracking) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        pointerTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) { updatePointerCursor(at: event.locationInWindow) }
+    override func mouseEntered(with event: NSEvent) { updatePointerCursor(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) { updatePointerCursor(at: event.locationInWindow) }
+
+    /// The handle the window would give a press at `location` (window
+    /// coordinates) to: none under a web cut-out or a raised pane.
+    func resizeHandle(at location: CGPoint) -> GridDividerView? {
+        guard let content = window?.contentView else { return nil }
+        let point = content.superview?.convert(location, from: nil) ?? location
+        guard let handle = content.hitTest(point) as? GridDividerView, handle.isDescendant(of: self)
+        else { return nil }
+        return handle
+    }
+
+    func updatePointerCursor(at location: CGPoint) {
+        // A drag keeps its cursor wherever the pointer goes.
+        guard !dividers.values.contains(where: \.isResizing) else { return }
+        if let handle = resizeHandle(at: location) {
+            handle.cursor.set()
+            showsResizeCursor = true
+        } else if showsResizeCursor {
+            showsResizeCursor = false
+            NSCursor.arrow.set()
+        }
     }
 
     // A click no grid view handled travels up the responder chain to here.

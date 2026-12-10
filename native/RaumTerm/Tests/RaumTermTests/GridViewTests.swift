@@ -71,8 +71,14 @@ final class GridViewTests: XCTestCase {
         XCTAssertEqual(a.bodyView.frame, CGRect(x: 0, y: 32, width: 392, height: 560))
         let leftEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "a")])
         let rightEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "b")])
-        XCTAssertEqual(leftEdge.frame.maxX, a.frame.maxX)
-        XCTAssertEqual(rightEdge.frame.minX, b.frame.minX)
+        // Each from the middle of the gutter to 2 pt inside its pane.
+        XCTAssertEqual(leftEdge.frame.minX, a.frame.maxX - 2)
+        XCTAssertEqual(leftEdge.frame.maxX, 400)
+        XCTAssertEqual(rightEdge.frame.minX, 400)
+        XCTAssertEqual(rightEdge.frame.maxX, b.frame.minX + 2)
+        // Not into the gutter around the grid.
+        XCTAssertEqual(leftEdge.frame.minY, a.frame.minY)
+        XCTAssertEqual(leftEdge.frame.maxY, a.frame.maxY)
         XCTAssertFalse(leftEdge.isHidden)
         XCTAssertFalse(rightEdge.isHidden)
         XCTAssertEqual(grid.dividers.values.filter { $0.isAccessibilityElement() }.count, 1)
@@ -147,7 +153,7 @@ final class GridViewTests: XCTestCase {
         XCTAssertFalse(gridSessions.holds(session))
     }
 
-    func testWebBodiesAndGuttersPassThePointerThrough() throws {
+    func testWebBodiesAndTheOuterGutterPassThePointerThrough() throws {
         grid.apply(snapshot())
         let a = try XCTUnwrap(grid.paneView("a"))
         // Points in the grid's superview (host) coordinates.
@@ -159,12 +165,15 @@ final class GridViewTests: XCTestCase {
         let header = grid.hitTest(hostPoint(inPane: 200, 16))
         XCTAssertNotNil(header)
         XCTAssertTrue(header?.isDescendant(of: a.headerView) ?? false, "header takes the pointer")
-        // Both gutters belong to the web.
-        XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 400, y: 300), to: host)))
+        // The gutter between panes resizes them; the one around the grid
+        // belongs to the web.
+        XCTAssertTrue(grid.hitTest(grid.convert(CGPoint(x: 400, y: 300), to: host)) is GridDividerView)
         XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 1, y: 300), to: host)))
+        XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 400, y: 1), to: host)))
+        XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 400, y: 599), to: host)))
     }
 
-    func testNestedSplitsCanBeGrabbedAtEachAdjacentPaneEdge() {
+    func testNestedSplitsCanBeGrabbedAcrossTheirGuttersAndWhereTheyMeet() {
         var nested = snapshot()
         nested.dividers[0].rect.x += 0.4 // The pane rectangles are rounded to whole layout units.
         nested.panes[1].rect.h = 5000
@@ -178,18 +187,58 @@ final class GridViewTests: XCTestCase {
         func hit(_ x: CGFloat, _ y: CGFloat) -> GridDividerView? {
             grid.hitTest(grid.convert(CGPoint(x: x, y: y), to: host)) as? GridDividerView
         }
-        XCTAssertEqual(hit(396, 300)?.model.id, "0/1")
-        XCTAssertEqual(hit(404, 450)?.model.id, "0/1")
-        XCTAssertEqual(hit(404, 150)?.model.id, "0/1")
-        XCTAssertEqual(hit(600, 304)?.model.id, "rows")
-        XCTAssertEqual(hit(600, 296)?.model.id, "rows")
-        XCTAssertNil(hit(400, 450), "vertical gutter")
-        XCTAssertNil(hit(600, 300), "horizontal gutter")
+        for x: CGFloat in [396, 400, 404] {
+            for y: CGFloat in [150, 450] {
+                XCTAssertEqual(hit(x, y)?.moves.map(\.id), ["0/1"], "\(x), \(y)")
+            }
+        }
+        for y: CGFloat in [296, 300, 304] {
+            XCTAssertEqual(hit(600, y)?.moves.map(\.id), ["rows"], "\(y)")
+        }
+        XCTAssertNil(hit(393, 150), "inside the left pane")
+        XCTAssertNil(hit(600, 307), "inside the lower pane")
         XCTAssertNil(hit(200, 300), "the row split ends at the left pane")
-        XCTAssertNil(hit(404, 300), "the column handles end at their pane corners")
-        XCTAssertEqual(grid.dividers.count, 5)
+        // Where the two splits meet, one handle moves both.
+        for (x, y) in [(400, 300), (396, 296), (404, 304), (396, 304)] as [(CGFloat, CGFloat)] {
+            XCTAssertEqual(hit(x, y)?.moves.map(\.id).sorted(), ["0/1", "rows"], "\(x), \(y)")
+        }
+        XCTAssertEqual(grid.dividers.count, 6)
         grid.setDividersDimmed(true, animated: false)
-        XCTAssertNil(hit(396, 300), "the resize handle steps aside during a pane drag")
+        XCTAssertNil(hit(396, 150), "the resize handle steps aside during a pane drag")
+        XCTAssertNil(hit(400, 300), "and so does the junction")
+    }
+
+    func testAJunctionDragMovesEverySplitThatMeetsThere() throws {
+        var nested = snapshot()
+        nested.panes[1].rect.h = 5000
+        nested.panes.append(GridPane(
+            id: "c", rect: LayoutRect(x: 5000, y: 5000, w: 5000, h: 5000), kind: "shell"))
+        nested.dividers.append(GridDivider(
+            id: "rows", orientation: .horizontal,
+            rect: LayoutRect(x: 5000, y: 4970, w: 5000, h: 60), path: [1]))
+        grid.apply(nested)
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, clicks: Int = 1) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1))
+        }
+        let junction = try XCTUnwrap(
+            grid.hitTest(grid.convert(CGPoint(x: 400, y: 300), to: host)) as? GridDividerView)
+        XCTAssertTrue(junction.isJunction)
+        XCTAssertFalse(junction.isAccessibilityElement())
+        // 80 pt right and 60 pt down (window y grows up).
+        junction.mouseDown(with: try mouse(.leftMouseDown, 400, 400))
+        junction.mouseDragged(with: try mouse(.leftMouseDragged, 480, 340))
+        junction.mouseUp(with: try mouse(.leftMouseUp, 480, 340))
+        XCTAssertEqual(events.map { $0["type"] as? String }, ["divider-move", "divider-move"])
+        let moved = Dictionary(uniqueKeysWithValues: events.map {
+            (($0["path"] as? [Int]) ?? [-1], ($0["position"] as? Double) ?? -1)
+        })
+        XCTAssertEqual(moved[[0]] ?? 0, 6000, accuracy: 1e-6)
+        XCTAssertEqual(moved[[1]] ?? 0, 6000, accuracy: 1e-6)
+        events.removeAll()
+        junction.mouseDown(with: try mouse(.leftMouseDown, 400, 400, clicks: 2))
+        XCTAssertEqual(events.map { $0["type"] as? String }, ["divider-reset", "divider-reset"])
     }
 
     func testCutoutsLetTheWebTakeTheHeader() throws {

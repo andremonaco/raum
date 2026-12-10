@@ -1,9 +1,10 @@
 /**
  * doppel's face in the top row: its mood is doppel's real state across
- * projects, the number of new things sits next to it, and it is the one way
- * in. Clicking it opens the chat in a popover; switched off everywhere, the
- * popover says what doppel costs and offers to turn it on; with nothing to
- * watch yet, it says so. The chat itself is `doppel-chat.test.tsx`.
+ * projects, the number of new things sits next to it, and it is doppel's
+ * tab. Clicking it shows doppel's space in place of the grid; switched off
+ * everywhere, the space says what doppel costs and offers to turn it on;
+ * with nothing to watch yet, it says so. The chat itself is
+ * `doppel-chat.test.tsx`.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => undefined) }));
 
-import { Doppel } from "./doppel";
+import { Doppel, DoppelSpaceHost } from "./doppel";
 import {
   __resetDoppelForTests,
   __setDoppelViewForTests,
@@ -30,7 +31,7 @@ import {
   doppelItem as item,
   doppelViewFixture as view,
 } from "../lib/doppel.testkit";
-import { notifyGridPress } from "../lib/gridPress";
+import { activateView } from "../lib/viewActivation";
 import { sidebarHidden, toggleSidebarHidden } from "../lib/sidebarVisibility";
 import { type ProjectListItem, setActiveProjectSlug, setProjects } from "../stores/projectStore";
 
@@ -45,6 +46,14 @@ const PROJECT: ProjectListItem = {
   hidden: false,
 };
 const OTHER: ProjectListItem = { ...PROJECT, slug: "q", name: "Other" };
+
+/** The face in the top row and the space it opens over the grid area. */
+const FaceAndSpace = () => (
+  <>
+    <Doppel />
+    <DoppelSpaceHost />
+  </>
+);
 
 const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
 const trigger = () => screen.getByTestId("doppel-trigger");
@@ -166,14 +175,21 @@ describe("<Doppel> the face", () => {
   });
 });
 
-describe("<Doppel> the chat", () => {
-  it("opens straight into the chat from the face", async () => {
+describe("<Doppel> its space", () => {
+  it("opens straight into the chat from the face, in place of the grid", async () => {
     __setDoppelViewForTests(view({ checkedAtMs: { ci: Date.now() } }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
+    expect(screen.queryByTestId("doppel-space")).toBeNull();
+    expect(trigger().getAttribute("aria-pressed")).toBe("false");
     await fireEvent.click(trigger());
     const panel = await screen.findByTestId("doppel-panel");
     expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
-    expect(screen.getByTestId("doppel-popover").dataset.mode).toBe("chat");
+    expect(trigger().getAttribute("aria-pressed")).toBe("true");
+    const space = screen.getByTestId("doppel-space");
+    expect(space.dataset.mode).toBe("chat");
+    // It covers the grid area it is mounted over.
+    expect(space.className).toContain("absolute");
+    expect(space.className).toContain("inset-0");
     expect(within(panel).getByTestId("doppel-status").textContent).toBe("all quiet");
     expect(within(panel).getByTestId("doppel-preview").textContent).toBe("Preview");
     expect(within(panel).getByTestId("doppel-receipt").textContent).toBe(
@@ -184,10 +200,34 @@ describe("<Doppel> the chat", () => {
     expect(screen.queryByTestId("doppel-nothing")).toBeNull();
   });
 
+  it("goes back to the terminals from its tab, a project switch or any navigation", async () => {
+    __setDoppelViewForTests(view());
+    __setDoppelViewForTests(view({ projectSlug: "q" }));
+    render(() => <FaceAndSpace />);
+    await fireEvent.click(trigger());
+    await screen.findByTestId("doppel-panel");
+    await fireEvent.click(trigger());
+    expect(doppelInbox().open).toBe(false);
+    expect(screen.queryByTestId("doppel-space")).toBeNull();
+
+    openDoppelInbox();
+    setActiveProjectSlug("q");
+    expect(doppelInbox().open).toBe(false);
+
+    openDoppelInbox();
+    activateView({ projectSlug: "q", source: "mouse" });
+    expect(doppelInbox().open).toBe(false);
+
+    openDoppelInbox();
+    window.dispatchEvent(new CustomEvent("raum:spawn-requested", { detail: {} }));
+    // A spawn the grid takes closes it; the grid is not mounted here.
+    expect(doppelInbox().open).toBe(true);
+  });
+
   it("speaks for every visible project doppel watches", async () => {
     __setDoppelViewForTests(view());
     __setDoppelViewForTests(view({ projectSlug: "q" }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     const panel = await screen.findByTestId("doppel-panel");
     expect(within(panel).getByTestId("doppel-status").textContent).toBe("watching 2 projects");
@@ -198,14 +238,14 @@ describe("<Doppel> the chat", () => {
     cleanup();
     // A hidden project is left out, unless it is the one open.
     setProjects([{ ...PROJECT }, { ...OTHER, hidden: true }]);
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     expect((await screen.findByTestId("doppel-status")).textContent).toBe("all quiet");
   });
 
   it("never shows the previous project's chat while the active one's view is on its way", async () => {
     __setDoppelViewForTests(view());
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     openDoppelInbox();
     await screen.findByTestId("doppel-panel");
     // Switched to a project whose view has not arrived yet (it may never):
@@ -226,25 +266,12 @@ describe("<Doppel> the chat", () => {
     expect(doppelInbox().open).toBe(true);
   });
 
-  it("opens in a popover as wide as the chat, not the primitive's default", async () => {
-    __setDoppelViewForTests(view());
-    render(() => <Doppel />);
-    openDoppelInbox();
-    const popover = await screen.findByTestId("doppel-popover");
-    // The popover primitive defaults to `w-72` (288px) with overflow hidden,
-    // which would cut the 420px chat — and its menu — off.
-    expect(popover.className).toContain("w-auto");
-    expect(popover.className).not.toContain("w-72");
-    expect(within(popover).getByLabelText("doppel settings")).toBeTruthy();
-  });
-
   it("keeps the app's actions out of the chat: its header has one gear, to doppel's settings", async () => {
     __setDoppelViewForTests(view());
-    const openSettings = vi.fn();
     const opened: unknown[] = [];
     const onOpen = (e: Event) => opened.push((e as CustomEvent).detail);
     window.addEventListener("raum:open-settings", onOpen);
-    render(() => <Doppel actions={[{ label: "Settings", onSelect: openSettings }]} />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     const panel = await screen.findByTestId("doppel-panel");
     expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
@@ -252,14 +279,14 @@ describe("<Doppel> the chat", () => {
     await fireEvent.click(within(panel).getByLabelText("doppel settings"));
     window.removeEventListener("raum:open-settings", onOpen);
     expect(opened).toEqual([{ section: "doppel" }]);
-    expect(openSettings).not.toHaveBeenCalled();
-    expect(doppelInbox().open).toBe(false);
+    // Settings open over the space.
+    expect(doppelInbox().open).toBe(true);
   });
 
   it("opens from the shared state with the cursor in the message box, sidebar or not", async () => {
     if (!sidebarHidden()) toggleSidebarHidden();
     __setDoppelViewForTests(view());
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     expect(screen.queryByTestId("doppel-panel")).toBeNull();
     // What the shortcut does, from the app root.
     openDoppelInbox({ focusComposer: true });
@@ -269,52 +296,16 @@ describe("<Doppel> the chat", () => {
     closeDoppelInbox();
     await waitFor(() => expect(screen.queryByTestId("doppel-panel")).toBeNull());
   });
-
-  it("closes on a press anywhere outside it, in a terminal as on web UI", async () => {
-    __setDoppelViewForTests(view());
-    render(() => <Doppel />);
-    // Kobalte listens for presses outside one tick after it opens.
-    const listening = () => new Promise((resolve) => setTimeout(resolve, 0));
-    await fireEvent.click(trigger());
-    const panel = await screen.findByTestId("doppel-panel");
-    await listening();
-
-    // Inside the chat it stays.
-    await fireEvent.pointerDown(panel);
-    expect(doppelInbox().open).toBe(true);
-
-    // The native grid's press never reaches the document; it reports it.
-    notifyGridPress();
-    expect(doppelInbox().open).toBe(false);
-
-    await fireEvent.click(trigger());
-    await screen.findByTestId("doppel-panel");
-    await listening();
-    await fireEvent.pointerDown(document.body);
-    await waitFor(() => expect(doppelInbox().open).toBe(false));
-  });
-
-  it("closes when its anchor goes away or the project changes, so it never pops up unasked", async () => {
-    __setDoppelViewForTests(view());
-    __setDoppelViewForTests(view({ projectSlug: "q" }));
-    const r = render(() => <Doppel />);
-    openDoppelInbox();
-    setActiveProjectSlug("q");
-    expect(doppelInbox().open).toBe(false);
-    openDoppelInbox();
-    r.unmount();
-    expect(doppelInbox().open).toBe(false);
-  });
 });
 
 describe("<Doppel> switched off", () => {
   it("says what doppel is and what it costs, and offers to turn it on or set a budget first", async () => {
     __setDoppelViewForTests(view({ enabled: false }));
     __setDoppelViewForTests(view({ projectSlug: "q", enabled: false }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     const off = await screen.findByTestId("doppel-off");
-    expect(screen.getByTestId("doppel-popover").dataset.mode).toBe("off");
+    expect(screen.getByTestId("doppel-space").dataset.mode).toBe("off");
     expect(off.textContent).toContain("doppel is off.");
     expect(within(off).getByTestId("doppel-preview").textContent).toBe("Preview");
     expect(within(off).getByTestId("doppel-disclaimer").textContent).toBe(DOPPEL_USAGE_DISCLAIMER);
@@ -327,33 +318,33 @@ describe("<Doppel> switched off", () => {
   it("is off only when it is off for every project", async () => {
     __setDoppelViewForTests(view({ enabled: false }));
     __setDoppelViewForTests(view({ projectSlug: "q" }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     await screen.findByTestId("doppel-panel");
-    expect(screen.getByTestId("doppel-popover").dataset.mode).toBe("chat");
+    expect(screen.getByTestId("doppel-space").dataset.mode).toBe("chat");
     expect(screen.queryByTestId("doppel-off")).toBeNull();
   });
 
   it("turns doppel on from there", async () => {
     __setDoppelViewForTests(view({ enabled: false }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     await fireEvent.click(await screen.findByText("Turn on"));
     expect(called("doppel_set_enabled")).toEqual([{ enabled: true }]);
     expect(screen.queryByTestId("doppel-panel")).toBeNull();
   });
 
-  it("opens Settings → doppel to set a budget first, without turning it on", async () => {
+  it("opens Settings → doppel over it to set a budget first, without turning it on", async () => {
     const opened: unknown[] = [];
     const onOpen = (ev: Event) => opened.push((ev as CustomEvent).detail);
     window.addEventListener("raum:open-settings", onOpen);
     try {
       __setDoppelViewForTests(view({ enabled: false }));
-      render(() => <Doppel />);
+      render(() => <FaceAndSpace />);
       await fireEvent.click(trigger());
       await fireEvent.click(await screen.findByRole("button", { name: "Set a budget first" }));
       expect(opened).toEqual([{ section: "doppel" }]);
-      expect(doppelInbox().open).toBe(false);
+      expect(doppelInbox().open).toBe(true);
       expect(called("doppel_set_enabled")).toEqual([]);
     } finally {
       window.removeEventListener("raum:open-settings", onOpen);
@@ -366,45 +357,31 @@ describe("<Doppel> switched off", () => {
       return null;
     });
     __setDoppelViewForTests(view({ enabled: false }));
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     await fireEvent.click(await screen.findByText("Turn on"));
     expect((await screen.findByTestId("doppel-off-error")).textContent).toContain(
       "config.toml could not be parsed",
     );
   });
-
-  it("keeps the app's actions as buttons, since there is no chat menu", async () => {
-    __setDoppelViewForTests(view({ enabled: false }));
-    const openSettings = vi.fn();
-    render(() => <Doppel actions={[{ label: "Settings", onSelect: openSettings }]} />);
-    await fireEvent.click(trigger());
-    await fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
-    expect(doppelInbox().open).toBe(false);
-    expect(openSettings).toHaveBeenCalledOnce();
-  });
 });
 
 describe("<Doppel> nothing to watch", () => {
-  it("says so before any project's view has loaded, and keeps the app's actions", async () => {
-    const openSettings = vi.fn();
-    render(() => <Doppel actions={[{ label: "Settings", onSelect: openSettings }]} />);
+  it("says so before any project's view has loaded", async () => {
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     const nothing = await screen.findByTestId("doppel-nothing");
     expect(nothing.textContent).toContain("Nothing for this project yet.");
-    expect(screen.getByTestId("doppel-popover").dataset.mode).toBe("chat");
+    expect(screen.getByTestId("doppel-space").dataset.mode).toBe("chat");
     expect(screen.queryByTestId("doppel-panel")).toBeNull();
     expect(screen.queryByTestId("doppel-off")).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    expect(openSettings).toHaveBeenCalledOnce();
-    expect(doppelInbox().open).toBe(false);
   });
 
   it("says so with no project open, even while other projects are watched", async () => {
     __setDoppelViewForTests(view());
     __setDoppelViewForTests(view({ projectSlug: "q" }));
     setActiveProjectSlug(undefined);
-    render(() => <Doppel />);
+    render(() => <FaceAndSpace />);
     await fireEvent.click(trigger());
     expect(await screen.findByTestId("doppel-nothing")).toBeTruthy();
     expect(screen.queryByTestId("doppel-panel")).toBeNull();

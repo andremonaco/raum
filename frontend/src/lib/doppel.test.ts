@@ -2347,6 +2347,55 @@ describe("duties (plan 40)", () => {
     expect(doppelBriefingSummary(b)).toContain("1 settled · 1 waits on you · 1 still failing");
   });
 
+  it("doppelBriefingLines says a project's failures in one sentence that names them", () => {
+    const failing = (id: string, title: string, hours: number) => ({
+      projectSlug: "p",
+      id,
+      kind: "condition" as const,
+      state: "open" as const,
+      title,
+      result: null,
+      sinceMs: NOW - hours * 3600_000,
+      standing: true,
+    });
+    const b = brief({
+      duties: [
+        failing("a1", "high severity vulnerability in `tar`: node-tar parses paths (CVE-1)", 18),
+        failing("a2", "critical severity vulnerability in `tar`: Denial of service (CVE-2)", 18),
+        failing("a3", "High alert in ws (GHSA-37c9-w4hg-h9qr)", 18),
+        failing("n1", "npm audit: 1 critical and 3 high severity vulnerabilities", 18),
+        failing("w1", "workflow `Test` is failing on `main`", 18),
+        failing("w2", "workflow `Dependabot Updates` is failing on `main`", 18),
+      ],
+    });
+    expect(doppelBriefingLines(b).byProject).toEqual([
+      {
+        projectSlug: "p",
+        lines: [
+          "Still failing, since 18h: workflows `Test` and `Dependabot Updates` on `main`; " +
+            "npm audit: 1 critical and 3 high severity vulnerabilities; " +
+            "1 critical and 2 high security alerts in `tar` and `ws`.",
+        ],
+      },
+    ]);
+    // Every one still counts.
+    expect(doppelBriefingLines(b).followed).toBe("6 still failing");
+    // Failing for different lengths of time: the oldest is named. More
+    // packages than fit are counted.
+    const mixed = brief({
+      duties: [
+        failing("a1", "high severity vulnerability in `a`: x (CVE-1)", 30),
+        failing("a2", "high severity vulnerability in `b`: x (CVE-2)", 2),
+        failing("a3", "high severity vulnerability in `c`: x (CVE-3)", 2),
+        failing("a4", "high severity vulnerability in `d`: x (CVE-4)", 2),
+        failing("a5", "high severity vulnerability in `e`: x (CVE-5)", 2),
+      ],
+    });
+    expect(doppelBriefingLines(mixed).byProject[0]!.lines).toEqual([
+      "Still failing, the oldest since 1d: 5 high security alerts in `a`, `b`, `c` and 2 more packages.",
+    ]);
+  });
+
   it("doppelDutyLine shows a deferral and its retry time", () => {
     const at = new Date(NOW);
     at.setHours(16, 30, 0, 0);

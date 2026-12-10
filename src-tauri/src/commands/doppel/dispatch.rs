@@ -212,6 +212,8 @@ pub(super) fn auto_fix_refusal(
         Some("its investigation could read web pages")
     } else if item.fix_declined {
         Some("you said no to pushing its last fix")
+    } else if item.fix_not_now {
+        Some("you said not now to fixing it")
     } else if item.pr.as_ref().is_some_and(|pr| pr.state == "open") {
         // Reopened (its session went quiet) while the last attempt's pull
         // request is still open: a new attempt would orphan it.
@@ -367,6 +369,7 @@ pub(super) fn mark_fix_started(
     if origin == FixOrigin::User {
         // Their click is a new decision about this card.
         item.fix_declined = false;
+        item.fix_not_now = false;
     }
     item.dispatched_at_ms = now_ms;
     item.dispatch_auto = origin == FixOrigin::Auto;
@@ -740,6 +743,43 @@ pub async fn doppel_fix<R: Runtime>(
     dispatch_fix(&app, &project_slug, &id, FixOrigin::User).await
 }
 
+/// "Not now" under doppel's question whether to fix card `id`: the question
+/// is not asked again and no fix of it starts on its own. The card stays
+/// open and its menu still starts one. The click is kept for learning.
+#[tauri::command(async)]
+pub fn doppel_fix_not_now<R: Runtime>(
+    app: AppHandle<R>,
+    svc: tauri::State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) {
+    fix_not_now(&svc, &project_slug, &id);
+    super::notify(&app, &project_slug);
+}
+
+fn fix_not_now(svc: &DoppelService, slug: &str, id: &str) -> bool {
+    super::learning::clicked_card(svc, slug, id, "fix_not_now", |ledger, now| {
+        let Some(item) = ledger
+            .item_mut(id)
+            .filter(|i| i.status == ItemStatus::Open && !i.fix_not_now)
+        else {
+            return false;
+        };
+        item.fix_not_now = true;
+        item.updated_at_ms = now;
+        true
+    })
+}
+
+/// Whether a fix the developer clicks runs where raum can keep it from
+/// pushing, so that raum asks before it pushes the commit. On any other
+/// harness it is their own session, which may push by itself.
+pub(super) fn clicked_fix_asks_before_push(harness: Option<AgentKind>) -> bool {
+    harness
+        .and_then(harness_for)
+        .is_some_and(|h| h.capabilities().isolated_worker)
+}
+
 /// The exact text a fix session for `id` is started with.
 #[tauri::command(async)]
 pub fn doppel_fix_prompt(
@@ -867,6 +907,26 @@ mod tests {
             ..raum_core::doppel::FixPr::default()
         };
         assert_eq!(l.note_fix_prs(&[(first, pr)], 1).len(), 1);
+    }
+
+    #[test]
+    fn not_now_keeps_a_fix_from_starting_on_its_own_until_the_developer_starts_one() {
+        let auto = DoppelConfig {
+            enabled: true,
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
+        let mut l = ledger(vec![item("aa0001", "x")]);
+        l.items[0].fix_not_now = true;
+        assert_eq!(
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, DAY_MS * 10),
+            Some("you said not now to fixing it")
+        );
+        l.items[0].fix_not_now = false;
+        assert_eq!(
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, DAY_MS * 10),
+            None
+        );
     }
 
     #[test]

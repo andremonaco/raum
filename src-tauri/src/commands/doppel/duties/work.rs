@@ -637,7 +637,7 @@ pub(in super::super) async fn act<R: Runtime>(
     }
     match duty.kind {
         DutyKind::Respond => super::respond::act(svc, slug, &duty, action),
-        DutyKind::Maintain => super::maintain::act(svc, slug, &duty, action),
+        DutyKind::Maintain => super::maintain::act(svc, slug, &duty, action, arg),
         DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action).await,
         DutyKind::Operate => super::operate::act(&duty, action),
         DutyKind::Evolve => super::evolve::act(app, svc, slug, &duty, action),

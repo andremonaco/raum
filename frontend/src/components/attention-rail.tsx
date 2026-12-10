@@ -180,6 +180,7 @@ export const AttentionRail: Component<AttentionRailProps> = (props) => {
                 return {
                   sentence: requestSentence(item.session.harness, d),
                   detail: d.detail,
+                  command: d.command === true,
                   replyable: Boolean(p.requestId) && isReplyable(d),
                 };
               });
@@ -257,13 +258,26 @@ export const AttentionRail: Component<AttentionRailProps> = (props) => {
                         class="mt-1 flex items-center gap-1.5 pl-5"
                         data-testid="attention-permission"
                       >
-                        <span
-                          class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground"
-                          title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
+                        <Show
+                          when={r().command}
+                          fallback={
+                            <span
+                              class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground"
+                              title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
+                            >
+                              <span class="text-foreground/70">{r().sentence}</span>
+                              {r().detail ? ` ${r().detail}` : ""}
+                            </span>
+                          }
                         >
-                          <span class="text-foreground/70">{r().sentence}</span>
-                          {r().detail ? ` ${r().detail}` : ""}
-                        </span>
+                          <code
+                            class="min-w-0 flex-1 truncate rounded bg-surface-sunken px-1 py-px font-mono text-[10.5px] text-foreground/90"
+                            title={r().detail}
+                            data-testid="attention-command"
+                          >
+                            {r().detail}
+                          </code>
+                        </Show>
                         <Show when={r().replyable}>
                           <button
                             type="button"

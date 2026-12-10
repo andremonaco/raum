@@ -664,6 +664,9 @@ pub enum Material {
     /// maintain: the failing checks counted, the package's use, and after
     /// the run the line counts of the files the answer names.
     Update(Box<maintain::UpdateMaterial>),
+    /// maintain's batch: nothing beyond the duty, whose detail holds the
+    /// project's routine updates; its step only writes their message.
+    Batch,
     /// tidy: after the run, the line counts of the files the answer names.
     Tidy(Box<tidy::TidyMaterial>),
     /// operate: one group of error lines, counted, with its redacted
@@ -684,7 +687,7 @@ impl Material {
             Self::Update(_) => place_paths(answer),
             Self::Explore(_) => evolve::named_paths(answer),
             Self::Tidy(_) => tidy::named_paths(answer),
-            Self::None | Self::Issue(_) | Self::Logs(_) => Vec::new(),
+            Self::None | Self::Batch | Self::Issue(_) | Self::Logs(_) => Vec::new(),
         }
     }
 
@@ -694,7 +697,7 @@ impl Material {
             Self::Update(m) => &mut m.files,
             Self::Explore(m) => &mut m.files,
             Self::Tidy(m) => &mut m.files,
-            Self::None | Self::Issue(_) | Self::Logs(_) => return,
+            Self::None | Self::Batch | Self::Issue(_) | Self::Logs(_) => return,
         };
         if let Some(n) = lines {
             files.insert(path.to_string(), n);
@@ -720,7 +723,7 @@ impl Material {
             Self::Logs(m) => m.location.as_deref().is_some_and(|loc| {
                 loc == place || loc.rsplit_once(':').is_some_and(|(path, _)| path == place)
             }),
-            Self::None | Self::Tidy(_) | Self::Explore(_) => false,
+            Self::None | Self::Batch | Self::Tidy(_) | Self::Explore(_) => false,
         };
         kept.then(|| place.to_string())
     }
@@ -754,6 +757,7 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
         (DutyKind::Evolve, Material::Explore(m)) => {
             return Some(evolve::job(duty, this_run, m, now_ms));
         }
+        (DutyKind::Maintain, Material::Batch) => return maintain::batch::job(duty, this_run),
         (DutyKind::Respond, Material::Issue(m)) => respond::shown(duty, m, now_ms),
         (DutyKind::Maintain, Material::Update(m)) => maintain::shown(duty, m),
         (DutyKind::Operate, Material::Logs(m)) => operate::shown(m),
@@ -768,16 +772,50 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
         let _ = writeln!(prompt, "- `{}`: {}", c.id, c.means);
     }
     let _ = writeln!(prompt, "{}", spec.summary);
+    let writes = writes_message(duty.kind);
+    if writes {
+        let _ = writeln!(prompt, "{MESSAGE}");
+    }
     Some(StepJob {
         prompt,
-        schema: answer_schema(spec.choices),
+        schema: answer_schema(spec.choices, writes),
         tool_less: spec.outside_text,
     })
 }
 
-/// The one answer shape's schema, with only the fields `choices` use.
+/// Whether a kind's step writes the message the developer reads
+/// (`message`), instead of code putting one together from its answer: an
+/// issue and a dependency update. An error in a log keeps its counted line
+/// and the step's reading of it.
 #[must_use]
-pub fn answer_schema(choices: &[Choice]) -> Value {
+pub fn writes_message(kind: DutyKind) -> bool {
+    matches!(kind, DutyKind::Respond | DutyKind::Maintain)
+}
+
+/// What a step that writes the developer's message is told about it.
+pub const MESSAGE: &str = block!(DUTY, "message");
+
+/// The most a message a step wrote may hold.
+pub const MAX_MESSAGE_CHARS: usize = 700;
+
+/// A message a step wrote, as it is kept and shown: redacted, its lines
+/// tidied and empty ones dropped, cut after the last whole sentence that
+/// fits. `None` when nothing is left.
+#[must_use]
+pub fn message_text(raw: &str) -> Option<String> {
+    let lines: Vec<String> = redact_text(raw)
+        .lines()
+        .map(one_line)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text = clip_sentences(&lines.join("\n"), MAX_MESSAGE_CHARS);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The one answer shape's schema, with only the fields `choices` use, and
+/// `message` when the step writes what the developer reads.
+#[must_use]
+pub fn answer_schema(choices: &[Choice], message: bool) -> Value {
     let text = json!({ "type": ["string", "null"] });
     let ids: Vec<&str> = choices.iter().map(|c| c.id).collect();
     let mut properties = serde_json::Map::new();
@@ -798,6 +836,10 @@ pub fn answer_schema(choices: &[Choice]) -> Value {
     if choices.iter().any(|c| c.draft) {
         required.push("draft");
         properties.insert("draft".into(), text);
+    }
+    if message {
+        required.push("message");
+        properties.insert("message".into(), json!({ "type": "string" }));
     }
     json!({
         "type": "object",
@@ -828,6 +870,9 @@ pub struct Decision {
     pub places: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// The message the step wrote for the developer, as they read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// Who wrote it: a run that read outside text, or the project only.
     pub origin: Origin,
     /// What it was decided at, where that matters (an update's head).
@@ -871,7 +916,8 @@ fn decide(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let line = |key: &str, max: usize| text(key).map(|s| clip(&one_line(&redact_text(s)), max));
+    let line =
+        |key: &str, max: usize| text(key).map(|s| clip_sentences(&one_line(&redact_text(s)), max));
     let summary = line("summary", MAX_SUMMARY_CHARS)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "the answer has no summary".to_string())?;
@@ -902,6 +948,9 @@ fn decide(
             .draft
             .then(|| text("draft").map(|s| clip(&redact_text(s), MAX_DRAFT_CHARS)))
             .flatten(),
+        message: writes_message(spec.kind)
+            .then(|| text("message").and_then(message_text))
+            .flatten(),
         origin: if spec.outside_text {
             Origin::ModelFromOutsideText
         } else {
@@ -921,7 +970,9 @@ fn proposal(d: &Decision, choice: &Choice) -> String {
     } else if let Some(reason) = &d.reason {
         let _ = write!(out, ": {}", reason.trim_end_matches('.'));
     }
-    out.push('.');
+    if !out.ends_with('…') {
+        out.push('.');
+    }
     out
 }
 
@@ -944,6 +995,9 @@ pub fn apply_answer(
         (DutyKind::Evolve, Material::Explore(m)) => {
             return evolve::apply_answer(duty, answer, m, now_ms);
         }
+        (DutyKind::Maintain, Material::Batch) => {
+            return maintain::batch::apply_answer(duty, answer, now_ms);
+        }
         (DutyKind::Respond, Material::Issue(_))
         | (DutyKind::Maintain, Material::Update(_))
         | (DutyKind::Operate, Material::Logs(_)) => {}
@@ -961,7 +1015,12 @@ pub fn apply_answer(
     duty.next_actor = choice.next;
     duty.step = PROPOSED_STEP.to_string();
     duty.retry_at_ms = None;
-    if !choice.suggest.is_empty() {
+    // The step's own message is what the developer reads. Code puts a
+    // line together from the answer's parts only when the step wrote none
+    // (a harness that does not hold a run to the schema).
+    if let Some(message) = &decision.message {
+        duty.result = Some(one_line(message));
+    } else if !choice.suggest.is_empty() {
         duty.result = Some(proposal(&decision, choice));
     }
     Ok(match duty.kind {
@@ -1053,6 +1112,17 @@ pub fn apply_reply(duty: &mut Duty, verdict: VerdictKind, text: Option<&str>, no
             let what = duty.result.clone().unwrap_or_else(|| work_title(duty));
             said(duty, format!("You agreed: {}", one_line(&what)));
         }
+        // Code made the batch's line from GitHub's lists: there is no step
+        // to look again with, so what they said is kept as evidence.
+        VerdictKind::Wrong if maintain::batch::is_batch(duty) => {
+            said(
+                duty,
+                words.map_or_else(
+                    || "You said this is wrong.".to_string(),
+                    |w| format!("You said this is wrong: {w}"),
+                ),
+            );
+        }
         VerdictKind::Wrong => {
             duty.state = DutyState::Open;
             duty.next_actor = Actor::Doppel;
@@ -1103,6 +1173,8 @@ pub fn apply_reply(duty: &mut Duty, verdict: VerdictKind, text: Option<&str>, no
 pub fn line(duty: &Duty) -> String {
     let title = work_title(duty);
     match duty.result.as_deref().map(one_line) {
+        // A result that opens with the title says it already.
+        Some(result) if result.starts_with(title.as_str()) => result,
         Some(result) if !result.is_empty() => format!("{title}. {result}"),
         _ => format!("{title}."),
     }
@@ -1124,6 +1196,16 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
 #[must_use]
 pub fn tell(duty: &Duty) -> Tell {
     Tell::of(duty, line(duty))
+}
+
+/// What a duty's message says once its step decided: the message the step
+/// wrote, as it wrote it, else the duty's line.
+#[must_use]
+pub fn tell_decided(duty: &Duty, decision: &Decision) -> Tell {
+    match &decision.message {
+        Some(message) => Tell::of(duty, message.clone()),
+        None => tell(duty),
+    }
 }
 
 /// The duty is no longer owed, quietly: dropped with `why` as its line.
@@ -1227,6 +1309,23 @@ fn names_word(text: &str, word: &str) -> bool {
         let after = text[at + word.len()..].chars().next();
         !before.is_some_and(part) && !after.is_some_and(|c| part(c) && c != '.')
     })
+}
+
+/// `text` within `max` characters, cut after its last whole sentence that
+/// fits; mid-sentence ([`clip`]) only when not even the first one does.
+pub(super) fn clip_sentences(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    let end = head
+        .rmatch_indices(['.', '!', '?'])
+        .find(|(at, _)| head[at + 1..].starts_with([' ', '\n']))
+        .map(|(at, _)| at + 1);
+    match end {
+        Some(end) => head[..end].to_string(),
+        None => clip(text, max),
+    }
 }
 
 pub(super) fn clip(text: &str, max: usize) -> String {

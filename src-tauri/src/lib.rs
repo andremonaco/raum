@@ -331,6 +331,7 @@ pub fn run() {
             commands::doppel::doppel_study,
             commands::doppel::dispatch::doppel_fix,
             commands::doppel::dispatch::doppel_fix_prompt,
+            commands::doppel::dispatch::doppel_fix_not_now,
             commands::doppel::briefing::doppel_briefing,
             commands::doppel::briefing::doppel_week,
             commands::doppel::picture::doppel_project_picture,

@@ -5,6 +5,12 @@
 //! `update:pr-<number>`, so an alert and the pull request that fixes it,
 //! or a pull request and the one that supersedes it, stay one duty.
 //!
+//! What code can decide alone is not followed one by one: a project's
+//! routine updates (ready to merge, conflicting, alerts one fix can update)
+//! are one duty with one line ([`batch`]). A duty of its own is for a pull
+//! request whose checks fail, a major update and an unparsable one, and it
+//! speaks only once its step decided something the developer can act on.
+//!
 //! Code reads the Dependabot pull requests and the alerts the watches
 //! already list, and moves the duties from them alone. The step is shown
 //! only what code made: the package and versions parsed from the title
@@ -21,9 +27,11 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod batch;
+
 pub use super::work::{ACTION_FIX, ACTION_INVESTIGATE};
 use super::work::{
-    ASK_STEP, Card, CardInput, Choice, Decision, PROPOSED_STEP, clip, new_duty, tell,
+    ASK_STEP, Card, CardInput, Choice, Decision, PROPOSED_STEP, clip, new_duty, tell_decided,
 };
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
@@ -50,6 +58,9 @@ pub const NO_FIX_RETRY_MS: u64 = 7 * DAY_MS;
 
 /// maintain's own ⋯ entries.
 pub const ACTION_HOLD: &str = "hold";
+/// Leave one package out of the batch's fix, or take it back in; the
+/// package is the action's `arg`.
+pub const ACTION_CHOOSE: &str = "choose";
 
 const STEP_HELD: &str = "held";
 const STEP_MERGED: &str = "merged";
@@ -473,10 +484,12 @@ fn alert_title(alert: &AlertRow) -> String {
     }
 }
 
-/// A duty for a pull request that needs a decision.
+/// A duty for a pull request that needs a decision a model helps with. One
+/// that only conflicts is the batch's ([`batch`]): code knows what settles
+/// it.
 #[must_use]
 pub fn opens_pr(pr: &UpdatePr, now_ms: u64) -> Option<NewDuty> {
-    let reason = classify(pr, now_ms)?;
+    let reason = classify(pr, now_ms).filter(|r| *r != HardReason::Conflict)?;
     let mut new = new_duty(DutyKind::Maintain, &pr.subject(), &pr_title(pr), now_ms)?;
     let mut detail = MaintainDetail::default();
     detail.take_pr(pr, now_ms);
@@ -725,8 +738,35 @@ fn finish(
     told
 }
 
+/// Whether what a duty of its own follows is the batch's now ([`batch`]):
+/// an alert without a pull request, or a pull request code can decide
+/// alone (ready to merge, or only conflicting). Never one the developer
+/// holds, and never while its checks run. `pr`: the newest open pull
+/// request with its subject, when that watch ran.
+#[must_use]
+pub fn belongs_to_batch(duty: &Duty, pr: Option<&UpdatePr>, now_ms: u64) -> bool {
+    if !duty.state.is_live() || duty.step == STEP_HELD || batch::is_batch(duty) {
+        return false;
+    }
+    let detail = MaintainDetail::of(duty);
+    match pr {
+        Some(pr) => {
+            !pr.draft
+                && pr.checks != Checks::Pending
+                && matches!(classify(pr, now_ms), None | Some(HardReason::Conflict))
+        }
+        None => detail.pr.is_none() && detail.alert.is_some(),
+    }
+}
+
+/// What a duty folded into the batch is left with.
+pub const FOLDED: &str = "Followed with the project's other dependency updates.";
+
 /// The developer holds it until it changes (a new head, a fixed version).
 pub fn hold(duty: &mut Duty) {
+    if batch::is_batch(duty) {
+        return batch::hold(duty);
+    }
     let mut detail = MaintainDetail::of(duty);
     detail.held_on = detail.held_key();
     duty.set_detail(&detail);
@@ -912,9 +952,16 @@ pub(super) fn decided(duty: &mut Duty, mut decision: Decision, now_ms: u64) -> V
         duty.step = STEP_HELD.to_string();
     }
     detail.decided_ms = now_ms;
+    // Only what the developer can act on is said: a hold waits for
+    // something outside and stays on the list of what doppel follows.
+    let told = if duty.next_actor == Actor::Developer {
+        vec![tell_decided(duty, &decision)]
+    } else {
+        Vec::new()
+    };
     detail.decision = Some(decision);
     duty.set_detail(&detail);
-    vec![tell(duty)]
+    told
 }
 
 /// Whether the last answer asked for a fix of the head it was decided for.
@@ -957,6 +1004,9 @@ pub fn mark_investigated(duty: &mut Duty) -> bool {
 /// The ⋯ entries of a live maintain duty.
 #[must_use]
 pub fn actions(duty: &Duty) -> Vec<&'static str> {
+    if batch::is_batch(duty) {
+        return batch::actions(duty);
+    }
     if !duty.state.is_live() {
         return Vec::new();
     }
@@ -1042,6 +1092,9 @@ fn fix_prompt(duty: &Duty, default: &str) -> String {
 /// why and where to look; its fix opens a pull request against
 /// `input.default_branch`. It stands for the update and its alert.
 pub(super) fn card(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
+    if batch::is_batch(duty) {
+        return batch::card(duty, input);
+    }
     let d = MaintainDetail::of(duty);
     let prompt = fix_prompt(duty, input.default_branch);
     let watch = if d.pr.is_some() {

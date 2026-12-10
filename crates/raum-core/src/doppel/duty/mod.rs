@@ -478,6 +478,7 @@ impl Duty {
             Vec::new()
         };
         let operate = (self.kind == DutyKind::Operate).then(|| operate::OperateDetail::of(self));
+        let fixes = maintain::batch::fix_choices(self);
         DutyView {
             id: self.id.clone(),
             kind: self.kind,
@@ -499,6 +500,7 @@ impl Duty {
             target: operate.as_ref().map(|o| o.target.clone()),
             sig: operate.and_then(|o| o.sig),
             cleanups,
+            fixes,
         }
     }
 
@@ -675,6 +677,11 @@ pub struct DutyView {
     /// cleanup PR each, its index the action's `arg`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cleanups: Vec<String>,
+    /// What a fix of a project's dependency updates would update, package
+    /// by package, when there are several: the developer leaves one out or
+    /// takes it back in (⋯, the package the action's `arg`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<maintain::batch::FixChoice>,
 }
 
 /// For each live standing duty, the live duty that covers it, if any: one

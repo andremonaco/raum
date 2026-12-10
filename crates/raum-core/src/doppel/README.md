@@ -87,7 +87,17 @@ Each names the code that enforces it. Never loosen one without a test.
 - "doppel" is lowercase in anything a user reads.
 - Keep the "Preview" mark in the chat header and the docs.
 - One chat for all projects (`doppel-chat.tsx`), plain bubbles, actions in a
-  message's ⋯ menu. Only a question doppel asks has buttons.
+  message's ⋯ menu. It is doppel's space: it fills the grid area in place
+  of the terminals, opened from doppel's tab ahead of the project tabs, and
+  any navigation or spawn goes back to the terminals (`lib/doppelSpace.ts`).
+  Beside the conversation, when there is room, a panel shows doppel large,
+  what waits for the user, the projects (a click addresses one) and what
+  doppel does; it holds no setting. Only a question doppel asks has buttons. A fix it
+  wants where fixes wait for the user is one (`doppelFixQuestion`,
+  `doppelDutyFixQuestion`): it says what a yes does, and "Not now"
+  (`fix_not_now`) also keeps that fix from starting on its own.
+- A message carries no summary of counts over a time span and no time
+  wording of its own; the bubble's timestamp says when.
 - Settings → doppel holds the switch, urgent desktop notifications, the
   harness, the budget with a read-only line of last week's cost, and the
   projects with a switch each.
@@ -103,7 +113,12 @@ Each names the code that enforces it. Never loosen one without a test.
 - `chat_prompt`: prompts of a chat message's two runs.
 - `context`: what of the conversation a chat answer sees.
 - `deps`: dependency inventory and scouts.
-- `duty`: what doppel owes, opened and closed by code.
+- `duty`: what doppel owes, opened and closed by code. A duty speaks when
+  the developer can act on it, not when it opens; `duty::maintain::batch`
+  groups a project's routine dependency updates into one duty. Code decides
+  what a message is about and what its menu offers; the step's run writes
+  the message for an issue and a dependency update (`work::MESSAGE`,
+  `work::message_text`), and code pastes none together.
 - `effects`: what a chat message changed; receipts and Undo.
 - `harness`: the harness contract, one impl per harness.
 - `headless`: one headless, read-only harness run.

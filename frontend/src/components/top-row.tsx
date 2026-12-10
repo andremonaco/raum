@@ -2,8 +2,8 @@
  * §8 — Top row navigation.
  *
  * Layout (left → right):
- *   [sidebar toggle] [raum brand] [companion] [recent project tabs · stack of
- *   the rest · +]                       [settings · shortcuts] [spawn harness]
+ *   [sidebar toggle] [raum brand] [companion] [project tabs · stack of those
+ *   that do not fit · +]                [settings · shortcuts] [spawn harness]
  *
  * A project tab is its sigil and name, plus counts of the sessions that need
  * the user; each count explains itself on hover. It is the same width
@@ -36,7 +36,7 @@ import {
   type ProjectListItem,
 } from "../stores/projectStore";
 import { otherProjects, visibleProjects } from "../stores/projectVisibility";
-import { recentProjects, stackedProjects } from "../stores/projectRecents";
+import { fitsRoom, recentProjects, setTabRoom, stackedProjects } from "../stores/projectRecents";
 import { clearPendingAddProject, openProjectFromCli, pendingAddProjectPath } from "../lib/cliOpen";
 import { markStart } from "../lib/perf";
 import {
@@ -64,7 +64,7 @@ import { useKeymap } from "../lib/keymapContext";
 import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
 import { toggleSidebarHidden } from "../lib/sidebarVisibility";
-import { setPreviewOnboarding } from "../lib/devOnboardingPreview";
+import { doppelSpaceOpen } from "../lib/doppelSpace";
 import { AddProjectModal } from "./add-project-modal";
 import { Doppel } from "./doppel";
 import { KeymapSettingsModal } from "./keymap-settings-modal";
@@ -169,6 +169,24 @@ function prettifyAccel(accel: string | undefined): string {
 
 // ---- Project tab -----------------------------------------------------------
 
+// The parts of a full tab that give it its width, shared with
+// `ProjectTabSizer` so the measured width is the drawn one.
+const TAB_SIGIL_CLASS =
+  "ml-1 inline-flex h-5 select-none items-center self-center rounded-[4px] pl-1.5 pr-1 font-mono text-[13px] leading-none tabular-nums";
+const TAB_NAME_CLASS = "mr-0.5 flex h-5 items-center self-center rounded-[4px] pl-1 pr-1.5 text-xs";
+const TAB_COUNTS_CLASS = "flex items-center gap-2 pr-1";
+const TAB_COUNT_CLASS = "rounded-[4px] px-1 font-mono text-[10px] leading-4 tabular-nums";
+const TAB_CLOSE_CLASS = "mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5";
+
+// Widths the row adds around its tabs, matching the nav's classes: the gap
+// between its items (`gap-0.5`), a compact tab (`w-7`), and the stack
+// button's margin (`ml-1`) and its width with three sigils and a two-digit
+// count, the least room it is given.
+const TAB_GAP = 2;
+const COMPACT_TAB_WIDTH = 28;
+const STACK_MARGIN = 4;
+const STACK_MIN_WIDTH = 78;
+
 interface ProjectTabProps {
   project: ProjectListItem;
   active: boolean;
@@ -267,7 +285,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
               <PopoverTrigger
                 as="button"
                 type="button"
-                class="ml-1 inline-flex h-5 select-none items-center self-center rounded-[4px] pl-1.5 pr-1 font-mono text-[13px] leading-none tabular-nums transition-[opacity,background-color] duration-150"
+                class={`${TAB_SIGIL_CLASS} transition-[opacity,background-color] duration-150`}
                 classList={{
                   "opacity-100 hover:bg-hover": props.active,
                   "opacity-60 group-hover:opacity-100": !props.active,
@@ -351,7 +369,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
 
             <button
               type="button"
-              class="mr-0.5 flex h-5 items-center self-center rounded-[4px] pl-1 pr-1.5 text-xs transition-colors duration-150"
+              class={`${TAB_NAME_CLASS} transition-colors duration-150`}
               classList={{
                 "text-foreground font-medium hover:bg-hover": props.active,
                 "text-muted-foreground group-hover:text-foreground": !props.active,
@@ -365,11 +383,11 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
 
             {/* Counts of the sessions that need the user, each explained by
                 its tooltip. Siblings of the name button, not children. */}
-            <span class="flex items-center gap-2 pr-1">
+            <span class={TAB_COUNTS_CLASS}>
               <Show when={waitingForProject() > 0}>
                 <Hint
                   label={`${waitingForProject()} session${waitingForProject() === 1 ? " is" : "s are"} waiting for your input`}
-                  class="rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+                  class={`${TAB_COUNT_CLASS} bg-warning/15 text-warning`}
                 >
                   {waitingForProject()}
                 </Hint>
@@ -377,7 +395,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
               <Show when={unreadCompletedForProj() > 0}>
                 <Hint
                   label={`${unreadCompletedForProj()} session${unreadCompletedForProj() === 1 ? " has" : "s have"} finished and not been looked at yet`}
-                  class="rounded-[4px] bg-success/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-success"
+                  class={`${TAB_COUNT_CLASS} bg-success/15 text-success`}
                 >
                   {unreadCompletedForProj()}
                 </Hint>
@@ -391,7 +409,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
               type="button"
               aria-label={`Hide ${props.project.name || props.project.slug}`}
               data-testid={`hide-project-${props.project.slug}`}
-              class="mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+              class={`${TAB_CLOSE_CLASS} text-muted-foreground hover:bg-hover hover:text-foreground`}
               style={{ visibility: props.active ? "visible" : "hidden" }}
               onClick={(e) => {
                 e.stopPropagation();
@@ -503,6 +521,36 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
   );
 };
 
+/**
+ * A full tab's parts without their behavior, out of sight: the top row
+ * measures one per visible project to know how many tabs fit, whether the
+ * project has a tab, waits in the stack, or shows as a sigil. Its name has
+ * the selected tab's weight, the wider one.
+ */
+const ProjectTabSizer: Component<{ project: ProjectListItem }> = (props) => {
+  const waiting = () => harnessCountsForProject(props.project.slug).waiting;
+  const unread = () => unreadCompletedForProject(props.project.slug);
+  return (
+    <div class="flex h-7 flex-none items-stretch" data-sizer-slug={props.project.slug}>
+      <span class={TAB_SIGIL_CLASS}>{props.project.sigil}</span>
+      <span class={`${TAB_NAME_CLASS} font-medium`}>
+        <span class="truncate">{props.project.name || props.project.slug}</span>
+      </span>
+      <span class={TAB_COUNTS_CLASS}>
+        <Show when={waiting() > 0}>
+          <span class={TAB_COUNT_CLASS}>{waiting()}</span>
+        </Show>
+        <Show when={unread() > 0}>
+          <span class={TAB_COUNT_CLASS}>{unread()}</span>
+        </Show>
+      </span>
+      <span class={TAB_CLOSE_CLASS}>
+        <CloseGlyph />
+      </span>
+    </div>
+  );
+};
+
 export const TopRow: Component = () => {
   const keymap = useKeymap();
   const [modalOpen, setModalOpen] = createSignal(false);
@@ -546,11 +594,8 @@ export const TopRow: Component = () => {
   const [compactTabs, setCompactTabs] = createSignal(false);
   let tabsScrollRef: HTMLElement | undefined;
   let headerRef: HTMLElement | undefined;
-  let leftSectionRef: HTMLDivElement | undefined;
-  let rightSectionRef: HTMLDivElement | undefined;
-  // Remember tabs' natural full-mode width so we can evaluate whether full mode
-  // would still fit even while we're currently rendering in compact mode.
-  let lastFullTabsWidth = 0;
+  let centerRef: HTMLDivElement | undefined;
+  let sizerRef: HTMLDivElement | undefined;
 
   onMount(() => {
     let unlistenProject: UnlistenFn | undefined;
@@ -740,73 +785,54 @@ export const TopRow: Component = () => {
     });
   });
 
-  // Measure the actual widths of every header section and decide whether the
-  // full-mode tab row would fit. This is more accurate than hardcoded
-  // thresholds because it accounts for the user's real project names, icon
-  // set, and search-box width — exactly the signal that determines whether
-  // the RIGHT section is about to get pushed off-screen.
-  const estimateFullTabsWidth = () => {
-    // Fallback when no prior measurement exists (app just launched in compact).
-    // Estimates per-tab width from the actual project name length: sigil (28)
-    // + padding/gap (~44) + name text at monospace ~8px/char + branch badge (~48).
-    let total = 0;
-    const shown = recentProjects();
-    for (const p of shown) {
-      const nameLen = (p.name || p.slug).length;
-      total += 28 + 44 + nameLen * 8 + 48;
+  // Tell `projectRecents` how much room the project tabs have, so it gives as
+  // many projects a tab as fit and stacks only the rest. The center column
+  // takes what the sections beside it leave; the "+" button keeps its place
+  // at the end of it.
+  const measureTabs = () => {
+    if (!headerRef || !centerRef || !sizerRef || !tabsScrollRef) return;
+    // Not laid out (a hidden window, or a test without layout): nothing to
+    // fit the tabs to yet.
+    if (headerRef.clientWidth === 0) return;
+    const widthOf = (el: Element | null) => Math.ceil(el?.getBoundingClientRect().width ?? 0);
+    const fullWidths: Record<string, number> = {};
+    for (const el of sizerRef.querySelectorAll<HTMLElement>("[data-sizer-slug]")) {
+      fullWidths[el.dataset.sizerSlug!] = widthOf(el) + TAB_GAP;
     }
-    // inter-tab gap-0.5 (2px) + the stack button (~72px, when there is one)
-    // + trailing "+" add-project button (~28px)
-    return total + Math.max(0, shown.length - 1) * 2 + (stackedProjects().length > 0 ? 72 : 0) + 28;
-  };
-
-  const evaluateCompact = () => {
-    if (!headerRef || !leftSectionRef || !rightSectionRef || !tabsScrollRef) {
-      return;
-    }
-    const tabCount = recentProjects().length;
-    if (tabCount === 0) return;
-    const headerWidth = headerRef.clientWidth;
-    const leftWidth = leftSectionRef.scrollWidth;
-    const rightWidth = rightSectionRef.scrollWidth;
-    // If currently rendering full mode, the tabs' scrollWidth IS the natural
-    // full width — capture it. In compact mode fall back to the last captured
-    // value, or to a size-based estimate when we've never seen full mode.
-    let tabsWidth: number;
-    if (!compactTabs()) {
-      tabsWidth = tabsScrollRef.scrollWidth;
-      lastFullTabsWidth = tabsWidth;
-    } else {
-      tabsWidth = lastFullTabsWidth > 0 ? lastFullTabsWidth : estimateFullTabsWidth();
-    }
-    // grid gap-2 between header columns = 16px.
-    const GAPS = 16;
-    const requiredForFull = leftWidth + tabsWidth + rightWidth + GAPS;
-    if (!compactTabs() && requiredForFull > headerWidth) {
-      setCompactTabs(true);
-    } else if (compactTabs() && requiredForFull + 40 <= headerWidth) {
-      // Small buffer (40px) prevents flicker right at the threshold.
-      setCompactTabs(false);
-    }
+    const addButton = tabsScrollRef.querySelector('[data-testid="add-project-button"]');
+    const stack = tabsScrollRef.querySelector('[data-testid="project-stack"]');
+    const width = centerRef.clientWidth - widthOf(addButton);
+    const stackWidth = Math.max(STACK_MIN_WIDTH, widthOf(stack)) + STACK_MARGIN + TAB_GAP;
+    // Names while the active project's tab fits beside the stack; sigils
+    // only in a row too narrow even for that.
+    const visible = visibleProjects();
+    const anchor = activeProjectSlug() ?? visible[0]?.slug;
+    const compact =
+      anchor !== undefined &&
+      !fitsRoom({ width, tabWidths: fullWidths, stackWidth }, [anchor], visible.length > 1);
+    setCompactTabs(compact);
+    const tabWidths = compact
+      ? Object.fromEntries(Object.keys(fullWidths).map((s) => [s, COMPACT_TAB_WIDTH + TAB_GAP]))
+      : fullWidths;
+    setTabRoom({ width, tabWidths, stackWidth });
   };
 
   onMount(() => {
-    if (!headerRef || typeof ResizeObserver === "undefined") return;
-    const obs = new ResizeObserver(evaluateCompact);
-    obs.observe(headerRef);
+    if (typeof ResizeObserver === "undefined") return;
+    // The column resizes with the window and with the sections beside it;
+    // the sizer row with a project's name or counts.
+    const obs = new ResizeObserver(() => measureTabs());
+    if (centerRef) obs.observe(centerRef);
+    if (sizerRef) obs.observe(sizerRef);
     onCleanup(() => obs.disconnect());
   });
 
-  // Re-evaluate when the visible tab set changes — ResizeObserver won't fire
-  // since the center section's width doesn't change with tab count.
+  // Measure again when the projects change, or the active one: a resize
+  // observer misses a swap of two projects of the same width.
   createEffect(() => {
-    void recentProjects();
-    void stackedProjects().length;
-    if (typeof requestAnimationFrame !== "undefined") {
-      requestAnimationFrame(evaluateCompact);
-    } else {
-      evaluateCompact();
-    }
+    void visibleProjects();
+    void activeProjectSlug();
+    measureTabs();
   });
 
   createEffect(() => {
@@ -982,11 +1008,7 @@ export const TopRow: Component = () => {
             opens). The left inset clears the native
             traffic lights: the window uses TitleBarStyle::Overlay (set in
             lib.rs), so the OS draws them and handles drag and zoom. */}
-        <div
-          data-tauri-drag-region
-          ref={(el) => (leftSectionRef = el)}
-          class="flex items-center gap-1.5 justify-self-start pl-[72px]"
-        >
+        <div data-tauri-drag-region class="flex items-center gap-1.5 justify-self-start pl-[72px]">
           {/* The app icon in small: the 3D mark on its tile, as the dock
               preview in Settings draws it. A click opens Settings. */}
           <button
@@ -1030,6 +1052,9 @@ export const TopRow: Component = () => {
             </svg>
           </button>
           <div aria-hidden="true" class="ml-1 h-4 w-px shrink-0 bg-border" />
+          {/* doppel's tab, ahead of the projects: it speaks for all of them,
+              and its space takes the grid area the way a project's grid does. */}
+          <Doppel />
         </div>
 
         {/* CENTER — project tabs (scrollable), packed to the left so they
@@ -1037,7 +1062,23 @@ export const TopRow: Component = () => {
             `min-w-0` lets the tabs column shrink below its natural content
             width, at which point the `Scrollable` host caps at `max-w-full`
             and scrolls inside. */}
-        <div data-tauri-drag-region class="flex min-w-0 items-center justify-start">
+        <div
+          data-tauri-drag-region
+          ref={(el) => (centerRef = el)}
+          class="flex min-w-0 items-center justify-start"
+        >
+          {/* Out of sight: a full tab of every visible project, measured to
+              know how many fit (`measureTabs`). */}
+          <div
+            aria-hidden="true"
+            class="pointer-events-none invisible fixed left-0 top-0 h-0 w-0 overflow-hidden"
+          >
+            <div ref={(el) => (sizerRef = el)} class="flex w-max">
+              <For each={visibleProjects()}>
+                {(project) => <ProjectTabSizer project={project} />}
+              </For>
+            </div>
+          </div>
           <Scrollable axis="x" class="max-w-full" hideScrollbar>
             <nav
               data-tauri-drag-region
@@ -1050,7 +1091,7 @@ export const TopRow: Component = () => {
                 {(project) => (
                   <ProjectTab
                     project={project}
-                    active={activeProjectSlug() === project.slug}
+                    active={!doppelSpaceOpen() && activeProjectSlug() === project.slug}
                     compact={compactTabs()}
                     onSelect={() => selectProject(project.slug)}
                     onRemove={() => setConfirmRemove(project)}
@@ -1058,8 +1099,8 @@ export const TopRow: Component = () => {
                   />
                 )}
               </For>
-              {/* The stack: every visible project without a tab. Picking one
-                  gives it the tab that was used longest ago. */}
+              {/* The stack: the visible projects there is no room to give a
+                  tab. Picking one gives it the tab that was used longest ago. */}
               <Show when={stackedProjects().length > 0}>
                 <DropdownMenu>
                   <DropdownMenuTrigger
@@ -1166,12 +1207,8 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — broadcast status, doppel (app handles), spawn icons */}
-        <div
-          data-tauri-drag-region
-          ref={(el) => (rightSectionRef = el)}
-          class="flex items-center gap-1.5 justify-self-end"
-        >
+        {/* RIGHT — broadcast status, spawn icons */}
+        <div data-tauri-drag-region class="flex items-center gap-1.5 justify-self-end">
           {/* Synchronize input (broadcast) is toggled from the keymap; the
               chip only exists while it is ON so mirrored keystrokes are never
               invisible. Click turns it off. */}
@@ -1187,20 +1224,6 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
-          {/* While doppel is off or watches nothing, its popover holds the
-              app's own handles: settings, shortcuts, and in dev the onboarding
-              replay. Its chat has a gear to Settings instead, where the
-              shortcuts are a button in the header. */}
-          <Doppel
-            actions={[
-              { label: "Settings", onSelect: () => openAppSettings() },
-              { label: "Keyboard shortcuts", onSelect: () => setKeymapSettingsOpen(true) },
-              ...(import.meta.env.DEV
-                ? [{ label: "Replay onboarding (dev)", onSelect: () => setPreviewOnboarding(true) }]
-                : []),
-            ]}
-          />
-          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
           <For each={SPAWN_DEFS}>
             {(def) => {
               const Icon = HARNESS_ICONS[def.kind];
