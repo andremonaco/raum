@@ -30,7 +30,7 @@
     "@iconify-icon/solid": "^3.0.3",
     "@iconify-json/vscode-icons": "^1.2.45",
     "@kobalte/core": "^0.13.11",
-    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/api": "~2.13.0",
     "@tauri-apps/plugin-dialog": "latest",
     "@tauri-apps/plugin-opener": "~2.7.3",
     "@tauri-apps/plugin-process": "latest",
