@@ -179,7 +179,14 @@ Clarifications (grid-bridge):
   already composited over what they sit on (e.g. `tabActive` = `--selected`
   over `header`, `borderFocused` = the 26 % ring over `border`).
 - Divider `id` is an opaque string. Divider `rect` is the 6 px web hit area
-  converted to layout units for the current `bounds`.
+  converted to layout units for the current `bounds`. The grid's own resize
+  handles are wider: the whole gutter between two panes plus 2 pt into each
+  (never the gutter around the grid, which is the web's), and where splits of
+  both orientations meet one handle that moves all of them, in any direction
+  (one `divider-move` per split, so the web keeps one pending move per
+  divider per frame). The grid sets the resize cursor from its own pointer
+  tracking and sets the arrow again when the pointer leaves a handle: nothing
+  under it would.
 - Panes that are hidden but alive (other project, minimized, parked) are in the
   snapshot with `visible: false`, so their terminals keep their state. In the
   cross-project view the visible panes are the spotlighted sessions at their

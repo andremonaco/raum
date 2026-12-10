@@ -57,6 +57,20 @@ final class GridWindowTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(seconds))
     }
 
+    func testTheResizeCursorIsTakenBackOffTheHandle() {
+        grid.apply(snapshot(animate: false))
+        func inWindow(_ x: CGFloat, _ y: CGFloat) -> CGPoint { grid.convert(CGPoint(x: x, y: y), to: nil) }
+        XCTAssertFalse(grid.showsResizeCursor)
+        grid.updatePointerCursor(at: inWindow(400, 300))
+        XCTAssertTrue(grid.showsResizeCursor, "in the gutter between the panes")
+        grid.updatePointerCursor(at: inWindow(380, 300))
+        XCTAssertFalse(grid.showsResizeCursor, "back inside a pane")
+        grid.updatePointerCursor(at: inWindow(400, 300))
+        grid.apply(snapshot(maximized: "a", animate: false))
+        grid.updatePointerCursor(at: inWindow(400, 300))
+        XCTAssertFalse(grid.showsResizeCursor, "no handle while a pane is maximized")
+    }
+
     func testTheGridIsInAWindowThatIsNotShown() {
         XCTAssertNotNil(grid.window)
         XCTAssertFalse(window.isVisible)

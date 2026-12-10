@@ -74,11 +74,16 @@ enum GridGeometry {
         rect.offsetBy(dx: -origin.minX, dy: -origin.minY)
     }
 
-    /// The part of a pane border that can move this split. The hit strip
-    /// extends inward from the border and stops at the rounded corners.
+    /// How far a resize handle reaches into a pane from its border, in points.
+    static let dividerReach: CGFloat = 2
+
+    /// This pane's half of the handle that moves `divider`: from the middle
+    /// of the gutter along the pane's edge to `dividerReach` inside the pane.
+    /// It runs on to the middle of the gutters at its ends, but not into the
+    /// gutter around the grid, which belongs to the web.
     static func dividerEdge(
         _ divider: GridDivider, pane: LayoutRect, frame: CGRect,
-        gridSize: CGSize, radius: CGFloat, scale: CGFloat
+        gridSize: CGSize, gap: Double, scale: CGFloat
     ) -> CGRect? {
         let vertical = divider.orientation == .vertical
         let near = vertical ? pane.x : pane.y
@@ -89,25 +94,74 @@ enum GridGeometry {
         let leading = abs(near - divider.position) <= tolerance
         guard leading || abs(far - divider.position) <= tolerance else { return nil }
 
+        let half = CGFloat(max(0, gap)) / 2
         let span = project(divider.rect, onto: gridSize)
-        let length = vertical ? frame.height : frame.width
-        let corner = min(radius, length / 4)
-        let start = max(vertical ? span.minY : span.minX,
-                        (vertical ? frame.minY : frame.minX) + corner)
-        let end = min(vertical ? span.maxY : span.maxX,
-                      (vertical ? frame.maxY : frame.maxX) - corner)
-        let thickness = min(6, (vertical ? frame.width : frame.height) / 2)
-        guard end > start, thickness > 0 else { return nil }
+        let extent = vertical ? gridSize.height : gridSize.width
+        let spanStart = vertical ? span.minY : span.minX
+        let spanEnd = vertical ? span.maxY : span.maxX
+        let frameStart = vertical ? frame.minY : frame.minX
+        let frameEnd = vertical ? frame.maxY : frame.maxX
+        let start = max(spanStart <= 0.5 ? half : spanStart, frameStart - half)
+        let end = min(spanEnd >= extent - 0.5 ? extent - half : spanEnd, frameEnd + half)
+        let reach = min(dividerReach, (vertical ? frame.width : frame.height) / 2)
+        guard end > start, reach > 0 else { return nil }
+        let thickness = half + reach
         let across = if vertical {
-            leading ? frame.minX : frame.maxX - thickness
+            leading ? frame.minX - half : frame.maxX - reach
         } else {
-            leading ? frame.minY : frame.maxY - thickness
+            leading ? frame.minY - half : frame.maxY - reach
         }
         let edge = vertical
             ? CGRect(x: across, y: start, width: thickness, height: end - start)
             : CGRect(x: start, y: across, width: end - start, height: thickness)
         let snapped = snap(edge, scale: scale)
         return snapped.isEmpty ? nil : snapped
+    }
+
+    /// Where splits of both orientations meet: one handle there moves all of
+    /// them, in any direction. `x` and `y` are in layout units.
+    struct DividerJunction: Equatable {
+        var x: Double
+        var y: Double
+        var dividers: [GridDivider]
+
+        var id: String { "+" + dividers.map(\.id).sorted().joined(separator: "+") }
+    }
+
+    static func dividerJunctions(_ dividers: [GridDivider]) -> [DividerJunction] {
+        let tolerance = 1.01
+        var seen = Set<String>()
+        let unique = dividers.filter { seen.insert($0.id).inserted }
+        var out: [DividerJunction] = []
+        for column in unique where column.orientation == .vertical {
+            for row in unique where row.orientation == .horizontal {
+                let x = column.position, y = row.position
+                guard y >= column.rect.y - tolerance, y <= column.rect.y + column.rect.h + tolerance,
+                      x >= row.rect.x - tolerance, x <= row.rect.x + row.rect.w + tolerance
+                else { continue }
+                if let i = out.firstIndex(where: { abs($0.x - x) <= tolerance && abs($0.y - y) <= tolerance }) {
+                    for divider in [column, row] where !out[i].dividers.contains(where: { $0.id == divider.id }) {
+                        out[i].dividers.append(divider)
+                    }
+                } else {
+                    out.append(DividerJunction(x: x, y: y, dividers: [column, row]))
+                }
+            }
+        }
+        return out
+    }
+
+    /// The junction handle around a meeting point: the gutter crossing plus
+    /// `dividerReach` into the panes around it.
+    static func junctionRect(
+        _ junction: DividerJunction, gridSize: CGSize, gap: Double, scale: CGFloat
+    ) -> CGRect {
+        let half = CGFloat(max(0, gap)) / 2 + dividerReach
+        let center = CGPoint(
+            x: CGFloat(junction.x / layoutUnit) * gridSize.width,
+            y: CGFloat(junction.y / layoutUnit) * gridSize.height
+        )
+        return snap(CGRect(x: center.x - half, y: center.y - half, width: 2 * half, height: 2 * half), scale: scale)
     }
 
     /// Top-left ↔ bottom-left origin inside a container of `height`.

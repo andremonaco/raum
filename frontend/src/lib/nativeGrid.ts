@@ -3439,7 +3439,8 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
   let forceAnimate = false;
   let lastDividerMoveAt = Number.NEGATIVE_INFINITY;
   let dividerIdleTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingDividerMove: { binding: GridDividerBinding; boundary: number } | null = null;
+  // Keyed by divider: a junction handle moves two or three splits at once.
+  const pendingDividerMoves = new Map<string, { binding: GridDividerBinding; boundary: number }>();
   let dividerFrame = 0;
 
   const [bounds, setBounds] = createSignal<GridBounds>(readBounds(root), { equals: sameBounds });
@@ -3754,16 +3755,18 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
 
   function applyDividerMove(): void {
     dividerFrame = 0;
-    const move = pendingDividerMove;
-    pendingDividerMove = null;
-    if (!move || disposed) return;
-    setSplitRatiosByBoundary({
-      axis: move.binding.axis,
-      leftLeafIds: move.binding.leftLeafIds,
-      rightLeafIds: move.binding.rightLeafIds,
-      visibleLeafIds: move.binding.visibleLeafIds,
-      boundary: move.boundary,
-    });
+    const moves = [...pendingDividerMoves.values()];
+    pendingDividerMoves.clear();
+    if (disposed) return;
+    for (const move of moves) {
+      setSplitRatiosByBoundary({
+        axis: move.binding.axis,
+        leftLeafIds: move.binding.leftLeafIds,
+        rightLeafIds: move.binding.rightLeafIds,
+        visibleLeafIds: move.binding.visibleLeafIds,
+        boundary: move.boundary,
+      });
+    }
   }
 
   // Whether the grid's chrome may change pane `paneId`: a pane of the
@@ -3812,11 +3815,12 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         if (chromeEditable(event.pane)) closePane(event.pane);
         return;
       case "divider-move": {
-        const binding = bindings.get(dividerKey(pathOf(event), event.index));
+        const key = dividerKey(pathOf(event), event.index);
+        const binding = bindings.get(key);
         if (!binding || !Number.isFinite(event.position)) return;
         markDividerGesture();
-        // Coalesce to one store update per frame.
-        pendingDividerMove = { binding, boundary: event.position / LAYOUT_UNIT };
+        // Coalesce to one store update per divider per frame.
+        pendingDividerMoves.set(key, { binding, boundary: event.position / LAYOUT_UNIT });
         if (dividerFrame === 0) dividerFrame = requestAnimationFrame(applyDividerMove);
         return;
       }
