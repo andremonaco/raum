@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/andremonaco/raum/releases/tag/v0.2.1) - 2026-12-10
+
+### Added
+
+- feat(doppel): doppel gets its own space, a chat in place of the grid
+
+
 ## [0.2.0](https://github.com/andremonaco/raum/releases/tag/v0.2.0) - 2026-12-08
 
 **raum now needs macOS 26 or later.** Terminals are drawn natively (Ghostty), and raum no longer runs on macOS 15 or older. The updater in v0.1.23 and earlier does not check the macOS version: on macOS 15 or older it offers this update and installs it, and raum then does not start. If that happened to you, reinstall v0.1.23 ([Apple silicon](https://github.com/andremonaco/raum/releases/download/v0.1.23/raum_0.1.23_aarch64.dmg), [Intel](https://github.com/andremonaco/raum/releases/download/v0.1.23/raum_0.1.23_x64.dmg)); your sessions keep running in tmux meanwhile. Homebrew refuses the upgrade on older systems. Linux builds are no longer published; v0.1.23 is the last one.
