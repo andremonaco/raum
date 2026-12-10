@@ -581,9 +581,9 @@ enum LinkPolicy {
     }
 }
 
-/// Opens the links a terminal reports — Cmd+click on an OSC 8 hyperlink or
-/// on a URL Ghostty recognizes in the text (its `open_url` action) — in the
-/// system browser. Being the surface's open-URL delegate also tells Ghostty
+/// Opens a terminal's links in the system browser: the ones it reports —
+/// Cmd+click on an OSC 8 hyperlink or on a URL Ghostty recognizes in the text
+/// (its `open_url` action) — and the one under a plain click (`openLink`). Being the surface's open-URL delegate also tells Ghostty
 /// the link is handled, so it never runs `open` on one itself.
 @MainActor
 final class TerminalLinkOpener: TerminalSurfaceOpenURLDelegate {
@@ -800,6 +800,7 @@ final class GridTerminal {
         view.delegate = observer
         attach(observer)
         view.onSelectionReleased = { [weak self] in self?.copySelection() }
+        view.onClick = { [weak self] event in self?.openLink(under: event) }
         view.onUserScroll = { [weak self] in self?.noteUserScroll() }
         view.controller = controller
     }
@@ -1179,6 +1180,7 @@ final class GridTerminal {
         oldObserver.onScrollbar = { _ in }
         old.onContextMenu = nil
         old.onSelectionReleased = nil
+        old.onClick = nil
         old.onUserScroll = nil
         old.dropScrolls()
         if old.window?.firstResponder === old { old.window?.makeFirstResponder(nil) }
@@ -1267,6 +1269,17 @@ final class GridTerminal {
               let found = TerminalLinks.link(in: row, column: cell.column)
         else { return nil }
         return LinkPolicy.openableURL(found)?.absoluteString
+    }
+
+    /// A plain click: the link under it, if any, opens in the browser. The
+    /// press itself still went to Ghostty (and to a program tracking the
+    /// mouse); a drag never gets here, so selecting a link's text opens
+    /// nothing.
+    private func openLink(under event: NSEvent) {
+        let local = view.convert(event.locationInWindow, from: nil)
+        let topLeft = CGPoint(x: local.x, y: view.isFlipped ? local.y : view.bounds.height - local.y)
+        guard let link = link(at: topLeft), let url = LinkPolicy.openableURL(link) else { return }
+        links.open(url)
     }
 
     /// The viewport's rows as text, top first, and a cell's size in points
@@ -1606,6 +1619,7 @@ final class GridTerminal {
         view.onUserScroll = nil
         view.onContextMenu = nil
         view.onSelectionReleased = nil
+        view.onClick = nil
         if view.window?.firstResponder === view {
             view.window?.makeFirstResponder(nil)
         }
