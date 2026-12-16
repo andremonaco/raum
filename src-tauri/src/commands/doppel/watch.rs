@@ -91,6 +91,9 @@ pub struct DependabotPr {
     pub created_ms: u64,
     pub conflicting: bool,
     pub failing: Vec<FailingCheck>,
+    /// Every commit on it was written by Dependabot: nobody else touched
+    /// it. False when its commits could not be read.
+    pub bot_only: bool,
 }
 
 impl DependabotPr {
@@ -134,6 +137,10 @@ pub struct WatchReport {
     /// nothing they left out reads as gone.
     pub capped: Vec<String>,
     pub dependabot: Vec<DependabotPr>,
+    /// Dependabot pull requests doppel asked something of (a rebase, a
+    /// re-run) after `dependabot` was read: what is listed for them is
+    /// from before the ask, so maintain's sync leaves them for next beat.
+    pub asked: Vec<u64>,
     /// The open Dependabot alerts read, every severity: what maintain's
     /// sync reads (`duties::maintain`).
     pub alerts: Vec<AlertRow>,
@@ -419,7 +426,7 @@ async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
             "30",
             "--json",
             "number,title,url,headRefOid,headRefName,createdAt,mergeable,isDraft,\
-             statusCheckRollup",
+             statusCheckRollup,commits",
         ],
     )
     .await;
@@ -1029,9 +1036,35 @@ pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
                     .unwrap_or(0),
                 conflicting: str_at(pr, &["mergeable"]) == "CONFLICTING",
                 failing: failing_checks(checks),
+                bot_only: written_by_dependabot(pr.get("commits")),
             })
         })
         .collect()
+}
+
+/// Every commit in `commits` (`gh pr list --json commits`) has Dependabot
+/// as its only author. None listed is not "only the bot".
+fn written_by_dependabot(commits: Option<&Value>) -> bool {
+    let is_bot = |author: &Value| {
+        str_at(author, &["login"]) == "dependabot[bot]"
+            || str_at(author, &["name"]) == "dependabot[bot]"
+            || str_at(author, &["email"]).ends_with("+dependabot[bot]@users.noreply.github.com")
+    };
+    let mut commits = commits
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .peekable();
+    commits.peek().is_some()
+        && commits.all(|commit| {
+            let mut authors = commit
+                .get("authors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .peekable();
+            authors.peek().is_some() && authors.all(is_bot)
+        })
 }
 
 fn rollup(rollup: Option<&Value>) -> Checks {
@@ -1484,14 +1517,17 @@ pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
 }
 
 fn mergeable_dependabot_bump(pr: &DependabotPr, policy: DependabotMerge) -> bool {
-    !pr.draft
-        && pr.mergeable
-        && !pr.head_sha.is_empty()
-        && matches!(
-            (policy, bump_of(&pr.title)),
-            (DependabotMerge::Patch, Some(Bump::Patch))
-                | (DependabotMerge::Minor, Some(Bump::Patch | Bump::Minor))
-        )
+    !pr.draft && pr.mergeable && !pr.head_sha.is_empty() && in_merge_range(pr, policy)
+}
+
+/// Its version bump is one doppel may merge under `policy`, whatever its
+/// checks and conflicts say now.
+pub fn in_merge_range(pr: &DependabotPr, policy: DependabotMerge) -> bool {
+    matches!(
+        (policy, bump_of(&pr.title)),
+        (DependabotMerge::Patch, Some(Bump::Patch))
+            | (DependabotMerge::Minor, Some(Bump::Patch | Bump::Minor))
+    )
 }
 
 #[cfg(test)]
@@ -1512,7 +1548,31 @@ mod tests {
             created_ms: 0,
             conflicting: false,
             failing: Vec::new(),
+            bot_only: true,
         }
+    }
+
+    #[test]
+    fn an_update_counts_as_the_bots_only_while_nobody_else_wrote_a_commit() {
+        let listed = |commits: Value| {
+            parse_dependabot_prs(&json!([{ "number": 4, "commits": commits }]))[0].bot_only
+        };
+        let bot = json!({ "authors": [{
+            "login": "",
+            "name": "dependabot[bot]",
+            "email": "49699333+dependabot[bot]@users.noreply.github.com"
+        }]});
+        let person =
+            json!({ "authors": [{ "login": "alice", "name": "Alice", "email": "a@x.test" }]});
+        assert!(listed(json!([bot.clone(), bot.clone()])));
+        assert!(!listed(json!([bot.clone(), person.clone()])));
+        assert!(!listed(
+            json!([{ "authors": [bot["authors"][0].clone(), person["authors"][0].clone()] }])
+        ));
+        // Unread is not the bot's.
+        assert!(!listed(json!([])));
+        assert!(!listed(json!([{ "authors": [] }])));
+        assert!(!parse_dependabot_prs(&json!([{ "number": 4 }]))[0].bot_only);
     }
 
     #[test]

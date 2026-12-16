@@ -982,6 +982,49 @@ fn a_red_major_bump_on_recorded_json_opens_one_duty_and_says_it_once() {
     );
 }
 
+/// An update doppel re-ran this beat is listed as it was before the re-run:
+/// it opens nothing now, and opens its duty on a later beat that still
+/// reads it red.
+#[test]
+fn an_update_doppel_just_asked_of_waits_for_the_next_beat() {
+    let fx = Fixture::with(&["a"]);
+    let now = now_ms();
+    let prs = super::super::watch::parse_dependabot_prs(&serde_json::json!([{
+        "number": 31,
+        "title": "Bump serde from 1.0.210 to 1.0.211",
+        "url": "https://github.com/acme/app/pull/31",
+        "headRefOid": "a".repeat(40),
+        "headRefName": "dependabot/cargo/serde-1.0.211",
+        "mergeable": "MERGEABLE",
+        "statusCheckRollup": [{ "name": "test", "conclusion": "FAILURE",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/77/job/1" }]
+    }]));
+    let mut report = WatchReport {
+        collected: vec!["dependabot_prs".into(), "security_alerts".into()],
+        dependabot: prs,
+        asked: vec![31],
+        ..WatchReport::default()
+    };
+    let root = std::env::temp_dir();
+    let sync = |report: &WatchReport| {
+        tauri::async_runtime::block_on(super::maintain::sync(
+            &fx.svc,
+            "a",
+            &root,
+            super::maintain::Switches::default(),
+            report,
+            now,
+        ));
+    };
+    sync(&report);
+    assert!(fx.svc.store().duties("a", DutyFilter::All).is_empty());
+    report.asked.clear();
+    sync(&report);
+    let duties = fx.svc.store().duties("a", DutyFilter::Live);
+    assert_eq!(duties.len(), 1);
+    assert_eq!(duties[0].subject, "update:serde");
+}
+
 /// The first hour with a project full of alerts and stale pull requests
 /// (2026-12-09): one line for all of it, not one per alert.
 #[test]
@@ -1010,6 +1053,7 @@ fn a_project_s_alerts_and_stale_pull_requests_are_told_in_one_message() {
         draft: false,
         head_ref: String::new(),
         failing: Vec::new(),
+        bot_only: true,
     };
     let report = WatchReport {
         collected: vec!["dependabot_prs".into(), "security_alerts".into()],

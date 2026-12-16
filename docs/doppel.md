@@ -599,9 +599,11 @@ settled:
   error for 3 hours over enough lines, and until then doppel never says all
   clear. See [Observing the running system](#observing-the-running-system).
 
-doppel never writes to GitHub and never deletes anything without your
-click: a draft reply is copied for you to post, and branches go only on
-Delete merged branches. The judging steps of these five use the budget
+doppel never writes to GitHub without your click, apart from what you
+let it handle in maintenance (merging, and asking Dependabot to rebase or
+re-run, see [Dependency updates](#watches)), and never deletes anything
+without your click: a draft reply is copied for you to post, and branches
+go only on Delete merged branches. The judging steps of these five use the budget
 (see [Budget](#budget)); plain following up does not. The steps for an
 issue, an update and an error answer the same way: one choice from that
 kind's own list, one sentence for you, and only what that choice needs (why,
@@ -1358,8 +1360,8 @@ and Not needed. It moves on by itself when you answer ("you answered;
 waiting for @ana"), when the author replies (it looks again), when the
 issue gets a milestone or is assigned to you (scheduled), and it is done
 when the issue is closed (with GitHub's reason), when a fix it led to is
-merged, or when you switch the `issues` watch off. doppel never writes to
-GitHub: an issue you call not needed is yours to close.
+merged, or when you switch the `issues` watch off. doppel never writes on
+an issue: one you call not needed is yours to close.
 
 **Dependency updates.** doppel does not repeat GitHub's lists to you. What
 needs no judgment is one message per project. Code decides what is in it,
@@ -1375,7 +1377,9 @@ from numbers, checked package names and checked versions:
   (see [What it may do on its own](#what-it-may-do-on-its-own)) doppel
   starts it itself. **Investigate** asks a stronger agent first.
 - **Rebase**: pull requests that have conflicted with the base branch for
-  a day, with the comment that brings them up to date.
+  a day, with the comment that brings them up to date. Where doppel
+  handles maintenance it asks Dependabot itself (below), so only the ones
+  the rebase did not settle are left here.
 - **Waiting**: alerts with no fixed version yet. Alone they are followed
   without a message.
 
@@ -2014,8 +2018,25 @@ checks and every one is green, and its title is a single-package bump of plain r
 prerelease) within
 the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
 require a merge queue, grouped updates, `0.x` minor bumps and anything
-doppel cannot classify are left for you. At most three merges per heartbeat,
-each logged in the thread.
+doppel cannot classify are left for you. At most three merges per heartbeat;
+what one heartbeat merged is one line in the thread, on the project's
+dependency updates job when it has one.
+
+Where you set Maintain to **Handle it** in the setup, doppel also keeps
+those updates moving. For a Dependabot pull request it would merge once
+green (its bump is within the allowed range) and that only Dependabot
+wrote, it asks two things on GitHub, each at most once per head commit:
+
+- the comment `@dependabot rebase` once the pull request has conflicted
+  with the base branch for two hours (Dependabot often rebases on its own
+  first);
+- one re-run of the failed jobs when every failing check ran in GitHub
+  Actions (a flaky test then passes without you).
+
+It writes no other comment, review or label anywhere. At most three such
+asks per heartbeat, each checked against your settings again right before
+it is sent; they show in no line of their own, the merge that follows
+does. An update that fails again after its re-run is followed as below.
 
 ### Pushing a fix
 

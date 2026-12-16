@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::agent_state::{AgentStateChanged, PromptUpdated};
 use raum_core::config::{
-    Autonomy, DependabotMerge, DoppelConfig, TrackedSession, WorkStage, resolve_doppel_config,
+    Autonomy, DependabotMerge, DoppelConfig, Level, TrackedSession, WorkStage,
+    resolve_doppel_config,
 };
 use raum_core::doppel::PromptAuthor;
 use raum_core::doppel::approval::{self, ProjectText};
@@ -30,6 +31,7 @@ use raum_core::doppel::deps::{
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
     parse_requirements, resolve,
 };
+use raum_core::doppel::duty::maintain::{Nudge, nudge};
 use raum_core::doppel::duty::{Tell, evolve};
 use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect, answering};
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
@@ -119,6 +121,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PASS_GAP: Duration = Duration::from_secs(2);
 /// Dependabot PRs merged per heartbeat, at most.
 const MAX_MERGES_PER_BEAT: usize = 3;
+/// Most Dependabot pull requests doppel asks something of (a rebase, a
+/// re-run) in one beat of one project.
+const MAX_NUDGES_PER_BEAT: usize = 3;
 /// Newest thread messages searched for the one a new message probably
 /// answers.
 const PROBABLE_WINDOW: usize = 20;
@@ -1764,6 +1769,128 @@ impl DoppelService {
         Some(dependabot_policy(&cfg, &ledger))
     }
 
+    /// Whether doppel still handles maintenance in `slug` (the setup's level
+    /// for it, a merge policy in force), read fresh: checked again right
+    /// before anything is asked of GitHub.
+    fn handles_maintenance(&self, store: &ConfigStore, slug: &str, root: &Path) -> bool {
+        let _io = self.inner.io.lock();
+        let Ok(Some(project)) = store.read_project(slug) else {
+            return false;
+        };
+        let Ok(global) = store.read_config().map(|c| c.doppel) else {
+            return false;
+        };
+        if !global.enabled || project.hidden || project.root_path != root {
+            return false;
+        }
+        let repo = store
+            .read_raum_toml(root)
+            .ok()
+            .flatten()
+            .and_then(|r| r.doppel);
+        let cfg = resolve_doppel_config(&global, project.doppel.as_ref(), repo.as_ref()).0;
+        let Ok(ledger) = self.store.try_load_ledger(slug) else {
+            return false;
+        };
+        cfg.level(WorkStage::Maintain) == Some(Level::Handle)
+            && dependabot_policy(&cfg, &ledger) != DependabotMerge::Off
+    }
+
+    /// One line for what one beat merged, on the project's dependency
+    /// updates job when it has one: not a line per pull request.
+    fn tell_merged(&self, slug: &str, merged: &[String]) {
+        let Some(text) = merged_line(merged) else {
+            return;
+        };
+        let duty_id = self
+            .store
+            .duties(slug, DutyFilter::Live)
+            .into_iter()
+            .find(raum_core::doppel::duty::maintain::batch::is_batch)
+            .map(|d| d.id);
+        self.post_message(
+            slug,
+            ThreadMessage {
+                at_ms: now_ms(),
+                role: ThreadRole::Event,
+                text,
+                duty_id,
+                ..ThreadMessage::default()
+            },
+        );
+    }
+
+    /// Ask of the listed Dependabot pull requests what [`nudges_due`] says
+    /// (a rebase, a re-run). Recorded before it is asked, so a crash never
+    /// asks twice, and re-checked against the configuration right before
+    /// each call. Says nothing in the thread: the merge that follows does.
+    /// Returns the numbers asked of.
+    async fn nudge_updates<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        root: &Path,
+        prs: &[watch::DependabotPr],
+        policy: DependabotMerge,
+    ) -> Vec<u64> {
+        let mut due = Vec::new();
+        self.mutate(slug, |ledger, now| {
+            let before = ledger.nudged.clone();
+            due = nudges_due(ledger, prs, policy, now);
+            ledger.nudged != before
+        });
+        let state = app.state::<AppHandleState>();
+        let allowed = || {
+            state
+                .config_store
+                .lock()
+                .is_ok_and(|store| self.handles_maintenance(&store, slug, root))
+        };
+        let mut asked = Vec::new();
+        for (number, nudge) in due {
+            let Some(pr) = prs.iter().find(|pr| pr.number == number) else {
+                continue;
+            };
+            let result = match &nudge {
+                Nudge::Rebase => {
+                    crate::commands::github::ask_dependabot_rebase(root, number, &pr.url, allowed)
+                        .await
+                        .map(usize::from)
+                }
+                Nudge::Rerun(runs) => {
+                    let mut ran = Ok(0);
+                    for run in runs {
+                        match crate::commands::github::rerun_failed_jobs(
+                            root, number, &pr.url, *run, allowed,
+                        )
+                        .await
+                        {
+                            Ok(done) => ran = ran.map(|n| n + usize::from(done)),
+                            Err(e) => ran = Err(e),
+                        }
+                    }
+                    ran
+                }
+            };
+            match result {
+                Ok(0) => {}
+                Ok(_) => {
+                    info!(
+                        project = slug,
+                        pr = number,
+                        ?nudge,
+                        "doppel: asked of a Dependabot PR"
+                    );
+                    asked.push(number);
+                }
+                Err(e) => {
+                    warn!(project = slug, pr = number, ?nudge, error = %e, "doppel: Dependabot PR ask failed");
+                }
+            }
+        }
+        asked
+    }
+
     /// One heartbeat for one project: poll the watches, journal what is new,
     /// and merge what the user allowed. Scheduled beats also handle routine
     /// background work while requests go directly from polling to triage.
@@ -1919,6 +2046,7 @@ impl DoppelService {
                 self.begin_activity(app, slug, ActivityKind::Merging, None, None, !manual)
             });
             let mut attempts = 0;
+            let mut merged: Vec<String> = Vec::new();
             for pr in candidates {
                 if let Some(activity) = &activity {
                     activity.set_detail(Some(format!("#{}", pr.number)));
@@ -1949,15 +2077,7 @@ impl DoppelService {
                             pr = pr.number,
                             "doppel: merged Dependabot PR"
                         );
-                        self.post(
-                            slug,
-                            ThreadRole::Event,
-                            &format!(
-                                "Merged Dependabot PR #{} — {} (all checks green).",
-                                pr.number, title
-                            ),
-                            None,
-                        );
+                        merged.push(format!("#{} {title}", pr.number));
                         self.mutate(slug, |ledger, now| {
                             ledger.note_merged(pr.number, &url, &title, now)
                         });
@@ -1978,6 +2098,16 @@ impl DoppelService {
                     break;
                 }
             }
+            drop(activity);
+            self.tell_merged(slug, &merged);
+        }
+        // Maintenance the developer let doppel handle: it asks Dependabot to
+        // rebase what conflicts and re-runs what failed, once per head, for
+        // the updates it would merge once green.
+        if merging && cfg.level(WorkStage::Maintain) == Some(Level::Handle) {
+            report.asked = self
+                .nudge_updates(app, slug, root, &report.dependabot, merge_policy)
+                .await;
         }
 
         // Operate: run the probes the user allowed and tell triage when the
@@ -5916,6 +6046,49 @@ fn generates(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
 }
 
 /// The harness doppel's own runs use in this project.
+/// The line for what one beat merged; `None` for nothing.
+fn merged_line(merged: &[String]) -> Option<String> {
+    match merged {
+        [] => None,
+        [one] => Some(format!("Merged {one} once its checks passed.")),
+        many => Some(format!(
+            "Merged {} Dependabot updates once their checks passed: {}.",
+            many.len(),
+            many.join(", ")
+        )),
+    }
+}
+
+/// What to ask of the listed Dependabot pull requests now, at most
+/// [`MAX_NUDGES_PER_BEAT`]: only of one doppel would merge once green
+/// (its bump within `policy`) and that only Dependabot wrote. Tracks each
+/// in `ledger.nudged` (forgetting the ones no longer listed) and marks
+/// what it returns as asked; one over the cap is asked on a later beat.
+fn nudges_due(
+    ledger: &mut Ledger,
+    prs: &[watch::DependabotPr],
+    policy: DependabotMerge,
+    now: u64,
+) -> Vec<(u64, Nudge)> {
+    ledger
+        .nudged
+        .retain(|number, _| prs.iter().any(|pr| pr.number == *number));
+    let mut due = Vec::new();
+    for pr in prs {
+        let seen = ledger.nudged.entry(pr.number).or_default();
+        let mut next = seen.clone();
+        let may = pr.bot_only && watch::in_merge_range(pr, policy);
+        match nudge(&pr.update(), &mut next, may, now) {
+            Some(ask) if due.len() < MAX_NUDGES_PER_BEAT => due.push((pr.number, ask)),
+            Some(Nudge::Rebase) => next.rebase = false,
+            Some(Nudge::Rerun(_)) => next.rerun = false,
+            None => {}
+        }
+        *seen = next;
+    }
+    due
+}
+
 fn dependabot_policy(cfg: &DoppelConfig, ledger: &Ledger) -> DependabotMerge {
     // Only the user's own mute revokes explicit consent to merge.
     let muted = cfg.is_muted(WATCH_DEPENDABOT_PRS) || ledger.switched_off(WATCH_DEPENDABOT_PRS);
@@ -9617,5 +9790,141 @@ mod tests {
         settings.doppel.enabled = false;
         config.write_config(&settings).unwrap();
         assert_eq!(policy(), None);
+    }
+
+    /// The check right before each ask: only while the setup hands
+    /// maintenance over and merging is allowed, read fresh.
+    #[test]
+    fn asks_of_github_wait_for_maintenance_handed_over_and_merging_allowed() {
+        use raum_core::config::Lifecycle;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let config = ConfigStore::new(dir.path().join("config"));
+        config.ensure_layout().unwrap();
+        config
+            .write_project(&raum_core::project::project_with_defaults(
+                "Repo",
+                root.clone(),
+            ))
+            .unwrap();
+        let svc = DoppelService::with_root(&dir.path().join("doppel"));
+        let mut settings = config.read_config().unwrap();
+        settings.doppel.enabled = true;
+        settings.doppel.auto_merge_dependabot = DependabotMerge::Patch;
+        config.write_config(&settings).unwrap();
+        let handles = || svc.handles_maintenance(&config, "repo", &root);
+        // Before the setup ran: nothing is asked.
+        assert!(!handles());
+        settings.doppel.set_lifecycle(Lifecycle::default());
+        config.write_config(&settings).unwrap();
+        assert!(handles());
+        // Maintenance only got ready: nothing is asked.
+        let mut ready = Lifecycle::default();
+        ready.set(WorkStage::Maintain, Level::Prepare);
+        settings.doppel.lifecycle = Some(ready);
+        config.write_config(&settings).unwrap();
+        assert!(!handles());
+        settings.doppel.lifecycle = Some(Lifecycle::default());
+        config.write_config(&settings).unwrap();
+        // Paused, or the project's committed file lowers it.
+        svc.mutate("repo", |ledger, _| {
+            ledger.paused = true;
+            true
+        });
+        assert!(!handles());
+        svc.mutate("repo", |ledger, _| {
+            ledger.paused = false;
+            true
+        });
+        std::fs::write(
+            root.join(".raum.toml"),
+            "[doppel.lifecycle]\nmaintain = \"tell\"\n",
+        )
+        .unwrap();
+        assert!(!handles());
+        std::fs::remove_file(root.join(".raum.toml")).unwrap();
+        assert!(handles());
+        assert!(!svc.handles_maintenance(&config, "repo", &dir.path().join("elsewhere")));
+    }
+
+    use raum_core::doppel::duty::maintain::Checks;
+
+    fn update(number: u64, title: &str, checks: Checks) -> watch::DependabotPr {
+        watch::DependabotPr {
+            number,
+            title: title.into(),
+            url: format!("https://github.com/o/r/pull/{number}"),
+            head_sha: format!("{number:040}"),
+            mergeable: false,
+            draft: false,
+            checks,
+            head_ref: format!("dependabot/npm_and_yarn/pkg-{number}"),
+            created_ms: 0,
+            conflicting: false,
+            failing: if checks == Checks::Red {
+                vec![raum_core::doppel::duty::maintain::FailingCheck {
+                    name: "test".into(),
+                    run_id: Some(number * 10),
+                }]
+            } else {
+                Vec::new()
+            },
+            bot_only: true,
+        }
+    }
+
+    #[test]
+    fn doppel_asks_only_of_updates_it_would_merge_and_only_the_bot_wrote() {
+        const PATCH: &str = "Bump vite from 5.0.1 to 5.0.2";
+        const MINOR: &str = "Bump vite from 5.0.1 to 5.1.0";
+        let mut ledger = Ledger::default();
+        let mut touched = update(3, PATCH, Checks::Red);
+        touched.bot_only = false;
+        let prs = vec![
+            update(1, PATCH, Checks::Red),
+            update(2, MINOR, Checks::Red),
+            touched,
+        ];
+        let due = nudges_due(&mut ledger, &prs, DependabotMerge::Patch, 1_000);
+        assert_eq!(due, vec![(1, Nudge::Rerun(vec![10]))]);
+        // Asked once per head.
+        assert!(nudges_due(&mut ledger, &prs, DependabotMerge::Patch, 2_000).is_empty());
+        // Minor allowed: #2 now.
+        let due = nudges_due(&mut ledger, &prs, DependabotMerge::Minor, 3_000);
+        assert_eq!(due, vec![(2, Nudge::Rerun(vec![20]))]);
+        // A pull request no longer listed is forgotten.
+        nudges_due(&mut ledger, &prs[..1], DependabotMerge::Minor, 4_000);
+        assert_eq!(ledger.nudged.keys().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn past_the_cap_an_ask_waits_for_a_later_beat() {
+        const PATCH: &str = "Bump vite from 5.0.1 to 5.0.2";
+        let mut ledger = Ledger::default();
+        let prs: Vec<_> = (1..=5).map(|n| update(n, PATCH, Checks::Red)).collect();
+        let first = nudges_due(&mut ledger, &prs, DependabotMerge::Patch, 1_000);
+        assert_eq!(first.len(), MAX_NUDGES_PER_BEAT);
+        let second = nudges_due(&mut ledger, &prs, DependabotMerge::Patch, 2_000);
+        assert_eq!(
+            second.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(nudges_due(&mut ledger, &prs, DependabotMerge::Patch, 3_000).is_empty());
+    }
+
+    #[test]
+    fn what_one_beat_merged_is_one_line() {
+        assert_eq!(merged_line(&[]), None);
+        assert_eq!(
+            merged_line(&["#4 Bump vite from 5.0.1 to 5.0.2".into()]).as_deref(),
+            Some("Merged #4 Bump vite from 5.0.1 to 5.0.2 once its checks passed.")
+        );
+        assert_eq!(
+            merged_line(&["#4 Bump vite".into(), "#5 Bump next".into()]).as_deref(),
+            Some(
+                "Merged 2 Dependabot updates once their checks passed: #4 Bump vite, #5 Bump next."
+            )
+        );
     }
 }

@@ -184,7 +184,15 @@ pub(super) async fn sync(
             .map(|d| d.subject)
             .collect()
     };
+    // doppel just asked these for a rebase or a re-run: their listed state
+    // is from before, so they wait for the next beat's.
+    let asked: Vec<String> = prs
+        .iter()
+        .filter(|pr| report.asked.contains(&pr.number))
+        .map(UpdatePr::subject)
+        .collect();
     let mut followed = own();
+    followed.extend(asked.iter().cloned());
     for pr in &prs {
         let subject = pr.subject();
         if followed.contains(&subject) {
@@ -218,7 +226,7 @@ pub(super) async fn sync(
     let members = batch::collect(
         &prs,
         alerts,
-        |subject| followed.iter().any(|s| s == subject),
+        |subject| followed.iter().chain(&asked).any(|s| s == subject),
         |pr| by_raum.contains(&pr.number),
         now,
     );

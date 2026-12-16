@@ -80,6 +80,17 @@ Each names the code that enforces it. Never loosen one without a test.
   answers or redirects the question. A click on another harness starts an
   ordinary session with the user's own flags, which raum never pushes
   (`dispatch::worker_for`).
+- On GitHub doppel merges a green Dependabot update within the user's
+  merge range, and, only where the setup hands it maintenance
+  (`service::handles_maintenance`, read again right before each call),
+  asks two things of a Dependabot pull request: the comment
+  `@dependabot rebase` (`github::DEPENDABOT_REBASE`, never other text) and
+  one re-run of its failed Actions jobs (`github::rerun_failed_jobs`). Each
+  at most once per pull request and head commit, only for an update it
+  would merge once green and that only Dependabot wrote
+  (`duty::maintain::nudge`, `service::nudges_due`). It writes no other
+  comment, review or label anywhere
+  (`github::merge::tests::doppel_writes_one_comment_and_only_on_dependabot_updates`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel never writes to a project's agent instruction files

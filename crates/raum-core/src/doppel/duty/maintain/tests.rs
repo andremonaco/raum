@@ -795,3 +795,84 @@ fn what_code_can_decide_alone_is_folded_into_the_batch() {
     // The pull-request watch did not run: nothing is known.
     assert!(!belongs_to_batch(&duty, None, NOW));
 }
+
+// ---- what doppel asks of a pull request on its own ---------------------------
+
+const PATCH: &str = "Bump serde from 1.0.210 to 1.0.211";
+
+#[test]
+fn a_conflicting_update_is_asked_to_rebase_once_after_a_while() {
+    let mut conflicting = pr(12, PATCH, Checks::Pending);
+    conflicting.conflicting = true;
+    conflicting.mergeable = false;
+    let mut seen = Nudged::default();
+    // Dependabot often rebases on its own first.
+    assert_eq!(nudge(&conflicting, &mut seen, true, NOW), None);
+    assert_eq!(seen.conflicting_since, NOW);
+    assert_eq!(nudge(&conflicting, &mut seen, true, NOW + HOUR), None);
+    assert_eq!(
+        nudge(&conflicting, &mut seen, true, NOW + REBASE_AFTER_MS),
+        Some(Nudge::Rebase)
+    );
+    // Once per head.
+    assert_eq!(nudge(&conflicting, &mut seen, true, NOW + 9 * HOUR), None);
+    // A new head that conflicts again starts over.
+    conflicting.head_sha = "f".repeat(40);
+    assert_eq!(nudge(&conflicting, &mut seen, true, NOW + 9 * HOUR), None);
+    assert_eq!(
+        nudge(
+            &conflicting,
+            &mut seen,
+            true,
+            NOW + 9 * HOUR + REBASE_AFTER_MS
+        ),
+        Some(Nudge::Rebase)
+    );
+}
+
+#[test]
+fn a_red_update_gets_its_failed_jobs_run_again_once() {
+    let mut red = pr(13, PATCH, Checks::Red);
+    red.failing.push(FailingCheck {
+        name: "lint".into(),
+        run_id: Some(9),
+    });
+    red.failing.push(FailingCheck {
+        name: "build".into(),
+        run_id: Some(11),
+    });
+    let mut seen = Nudged::default();
+    assert_eq!(
+        nudge(&red, &mut seen, true, NOW),
+        Some(Nudge::Rerun(vec![9, 11]))
+    );
+    assert_eq!(nudge(&red, &mut seen, true, NOW + HOUR), None);
+    // A check outside Actions cannot be re-run: nothing is.
+    let mut outside = pr(14, PATCH, Checks::Red);
+    outside.failing[0].run_id = None;
+    assert_eq!(nudge(&outside, &mut Nudged::default(), true, NOW), None);
+}
+
+#[test]
+fn nothing_is_asked_of_an_update_doppel_would_not_merge() {
+    let mut conflicting = pr(15, RED_MAJOR, Checks::Red);
+    conflicting.conflicting = true;
+    let mut seen = Nudged::default();
+    for at in [NOW, NOW + REBASE_AFTER_MS] {
+        assert_eq!(nudge(&conflicting, &mut seen, false, at), None);
+    }
+    // Nor of a draft, or of a branch Dependabot does not own.
+    let mut draft = pr(16, PATCH, Checks::Red);
+    draft.draft = true;
+    assert_eq!(nudge(&draft, &mut Nudged::default(), true, NOW), None);
+    let mut someone = pr(17, PATCH, Checks::Red);
+    someone.head_ref = "fix/serde".into();
+    assert_eq!(nudge(&someone, &mut Nudged::default(), true, NOW), None);
+    // Green or pending: nothing to ask.
+    for checks in [Checks::Green, Checks::Pending, Checks::None] {
+        assert_eq!(
+            nudge(&pr(18, PATCH, checks), &mut Nudged::default(), true, NOW),
+            None
+        );
+    }
+}
