@@ -86,6 +86,8 @@ import {
   doppelClock,
   doppelDay,
   doppelEntrySide,
+  doppelJobState,
+  doppelJobStateLabel,
   doppelTimeline,
   DOPPEL_CAPABILITY_LABEL,
   setDoppelPermission,
@@ -1763,7 +1765,7 @@ describe("the conversation", () => {
     lastOutput: "",
   });
 
-  it("is in time order: messages, cards where they were raised, closed items where they closed", () => {
+  it("is in time order: messages, and each piece of work where it last changed", () => {
     const v = view({
       thread: [
         { seq: 1, atMs: NOW - 5000, role: "user", text: "Anything?" },
@@ -1778,7 +1780,13 @@ describe("the conversation", () => {
       ],
     });
     const t = doppelTimeline([v]);
-    expect(t.map((e) => e.key)).toEqual(["p:m:1", "p:m:2", "p:i:card11", "p:i:gone11", "p:m:3"]);
+    expect(t.map((e) => e.key)).toEqual([
+      "p:m:1",
+      "p:m:2",
+      "p:j:i:card11",
+      "p:j:i:gone11",
+      "p:m:3",
+    ]);
     expect(t.map((e) => e.atMs)).toEqual([
       NOW - 5000,
       NOW - 4000,
@@ -1786,9 +1794,28 @@ describe("the conversation", () => {
       NOW - 2000,
       NOW - 1000,
     ]);
-    expect(t.map((e) => e.kind)).toEqual(["message", "message", "card", "closed", "message"]);
-    // Cards are doppel speaking; a closed item is a note between the bubbles.
-    expect(t.map(doppelEntrySide)).toEqual(["user", "doppel", "doppel", "event", "doppel"]);
+    expect(t.map((e) => e.kind)).toEqual(["message", "message", "job", "job", "message"]);
+    expect(t.map(doppelEntrySide)).toEqual(["user", "doppel", "doppel", "doppel", "doppel"]);
+
+    // A line doppel writes about a card moves its job to then; it is no
+    // row of its own.
+    const later = doppelTimeline([
+      {
+        ...v,
+        thread: [
+          ...v.thread,
+          { seq: 4, atMs: NOW - 500, role: "event", text: "Opened #3", itemId: "card11" },
+        ],
+      },
+    ]);
+    expect(later.map((e) => e.key)).toEqual([
+      "p:m:1",
+      "p:m:2",
+      "p:j:i:gone11",
+      "p:m:3",
+      "p:j:i:card11",
+    ]);
+    expect(later.at(-1)!.atMs).toBe(NOW - 500);
   });
 
   it("doppelTimeline: older pages merge in order without duplicates", () => {
@@ -1856,27 +1883,84 @@ describe("the conversation", () => {
       thread: [{ seq: 1, atMs: NOW, role: "doppel", text: "From b." }],
     });
     const t = doppelTimeline([a, b]);
-    expect(t.map((e) => e.key)).toEqual(["b:i:bcard1", "a:m:1", "b:m:1"]);
+    expect(t.map((e) => e.key)).toEqual(["b:j:i:bcard1", "a:m:1", "b:m:1"]);
     expect(t.map((e) => e.slug)).toEqual(["b", "a", "b"]);
   });
 
-  it("leaves out the thread's “New: …” line for a card it shows, and only that", () => {
+  it("puts what doppel wrote about a piece of work into it, and keeps the conversation", () => {
+    const followed = (over: Partial<DoppelDuty>): DoppelDuty => ({
+      id: "d1",
+      kind: "verify",
+      state: "open",
+      nextActor: "doppel",
+      title: "cargo test on main",
+      result: null,
+      dueMs: null,
+      retryAtMs: null,
+      itemId: null,
+      createdAtMs: NOW - 9000,
+      updatedAtMs: NOW - 9000,
+      closedAtMs: null,
+      link: null,
+      checkedAtMs: NOW,
+      actions: [],
+      standing: false,
+      coveredBy: null,
+      ...over,
+    });
     const v = view({
       items: [item({ id: "card11", title: "CI is red", createdAtMs: NOW - 2000 })],
       closed: [item({ id: "gone11", status: "dismissed", updatedAtMs: NOW - 100 })],
+      duties: [followed({ id: "d1" })],
       thread: [
         { seq: 1, atMs: NOW - 2000, role: "event", text: "New: CI is red", itemId: "card11" },
         { seq: 2, atMs: NOW - 1500, role: "event", text: "New: Old thing", itemId: "gone11" },
         // A card no longer shown (pruned): its line is all that is left of it.
         { seq: 3, atMs: NOW - 1200, role: "event", text: "New: Pruned", itemId: "pruned" },
-        // Not an announcement.
         { seq: 4, atMs: NOW - 1000, role: "event", text: "Claimed: CI is red", itemId: "card11" },
-        // doppel's own words about the card are kept.
-        { seq: 5, atMs: NOW - 900, role: "doppel", text: "New: a finding", itemId: "card11" },
+        { seq: 5, atMs: NOW - 900, role: "doppel", text: "The build fails.", itemId: "card11" },
+        // doppel's answer to the user stays the conversation.
+        {
+          seq: 6,
+          atMs: NOW - 800,
+          role: "doppel",
+          text: "It is red.",
+          itemId: "card11",
+          replyTo: 0,
+        },
+        // A duty doppel follows, live or settled.
+        { seq: 7, atMs: NOW - 700, role: "doppel", text: "Running it.", dutyId: "d1" },
+        { seq: 8, atMs: NOW - 600, role: "doppel", text: "Not confirmed.", dutyId: "d2" },
       ],
     });
-    const seqs = doppelTimeline([v]).flatMap((e) => (e.kind === "message" ? [e.message.seq] : []));
-    expect(seqs).toEqual([3, 4, 5]);
+    const t = doppelTimeline([v]);
+    expect(t.flatMap((e) => (e.kind === "message" ? [e.message.seq] : []))).toEqual([3, 6]);
+    const jobs = new Map(t.flatMap((e) => (e.kind === "job" ? [[e.job.id, e.job] as const] : [])));
+    // Each where it last changed: the closed card where it closed.
+    expect([...jobs.keys()]).toEqual(["i:card11", "d:d1", "d:d2", "i:gone11"]);
+    expect(jobs.get("i:card11")!.messages.map((m) => m.seq)).toEqual([1, 4, 5]);
+    expect(jobs.get("i:gone11")!.messages.map((m) => m.seq)).toEqual([2]);
+    expect(jobs.get("d:d1")!.duty?.id).toBe("d1");
+    expect(jobs.get("d:d2")!.duty).toBeUndefined();
+
+    // Where each stands.
+    const state = (id: string) => doppelJobState(jobs.get(id)!, v);
+    expect(["i:card11", "i:gone11", "d:d1", "d:d2"].map(state)).toEqual([
+      "needs",
+      "closed",
+      "working",
+      "settled",
+    ]);
+    expect(doppelJobStateLabel(jobs.get("i:gone11")!, "closed")).toBe("Dismissed");
+    expect(doppelJobStateLabel(jobs.get("d:d2")!, "settled")).toBe("");
+    const claimed = { ...jobs.get("i:card11")!, item: item({ id: "card11", status: "claimed" }) };
+    expect(doppelJobState(claimed, v)).toBe("working");
+    const investigated = doppelJobState(jobs.get("i:card11")!, { ...v, researching: ["card11"] });
+    expect(investigated).toBe("working");
+    const owed = { ...jobs.get("d:d1")!, duty: followed({ nextActor: "developer" }) };
+    expect(doppelJobState(owed, v)).toBe("needs");
+    const agent = { ...jobs.get("d:d1")!, duty: followed({ nextActor: "agent" }) };
+    expect(doppelJobStateLabel(agent, doppelJobState(agent, v))).toBe("Waiting on the agent");
   });
 
   it("puts what the repository asks to run last, and has no row for a proposed check", () => {
@@ -1897,7 +1981,7 @@ describe("the conversation", () => {
       knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p4", "proposed")] },
     });
     const t = doppelTimeline([a, b]);
-    expect(t.map((e) => e.key)).toEqual(["b:i:ab12cd", "a:m:1", "a:c:custom.migrations"]);
+    expect(t.map((e) => e.key)).toEqual(["b:j:i:ab12cd", "a:m:1", "a:c:custom.migrations"]);
     expect(t.map((e) => e.kind)).not.toContain("probe");
     expect(doppelEntrySide(t[2]!)).toBe("doppel");
     // An allowed watch asks nothing, and a proposed check asks only through

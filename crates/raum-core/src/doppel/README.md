@@ -93,14 +93,17 @@ Each names the code that enforces it. Never loosen one without a test.
 
 - "doppel" is lowercase in anything a user reads.
 - Keep the "Preview" mark in the chat header and the docs.
-- One chat for all projects (`doppel-chat.tsx`), plain bubbles, actions in a
-  message's ⋯ menu. It is doppel's space: it fills the grid area in place
+- One chat for all projects (`doppel-chat.tsx`): the user's messages and
+  doppel's answers as plain bubbles, and doppel's work as jobs, one entry
+  per card or duty that changes in place (`doppelTimeline`, `DoppelJob`),
+  never a message per event. Each job carries its project's mark in the
+  project's colour; actions sit in its ⋯ menu. It is doppel's space: it fills the grid area in place
   of the terminals, opened from doppel's tab ahead of the project tabs, and
   any navigation or spawn goes back to the terminals (`lib/doppelSpace.ts`).
   While the space is shown, its panel takes the left sidebar in place of
   the worktrees (`lib/doppelSpace.ts`, drawn there through a portal): doppel
-  large, what waits for the user, the projects and what doppel does; it
-  holds no setting. With the sidebar collapsed or hidden, the chat's header
+  large, what waits for the user, what it is working on, the projects and
+  what doppel does; it holds no setting. Never a strip above the chat. With the sidebar collapsed or hidden, the chat's header
   and pinned line stand in for it.
 - The chat can show one project alone (`doppelChatProject`): from the
   panel's projects, or the header's menu without the panel. Then all it

@@ -225,7 +225,9 @@ describe("<DoppelChat> the conversation", () => {
         sources: [source({ origin: "repo", status: "needs_consent", consentHash: "h" })],
       }),
     );
-    expect(rowKinds()).toEqual(["message", "card", "message", "checks", "closed", "consent"]);
+    // Each card is a job: the open one where it was raised, the closed one
+    // where it closed.
+    expect(rowKinds()).toEqual(["message", "job", "message", "checks", "job", "consent"]);
   });
 
   it("the timeline has no probe rows, and the check question sits under its overview", () => {
@@ -280,7 +282,7 @@ describe("<DoppelChat> the conversation", () => {
     expect(rows[4]!.textContent).toBe(`thanks${doppelClock(now - 1000)}`);
   });
 
-  it("renders messages with roles, inline code and the card they are about", () => {
+  it("renders messages with roles and inline code, and what doppel says of a card in its job", () => {
     chat(
       view({
         items: [item()],
@@ -292,15 +294,19 @@ describe("<DoppelChat> the conversation", () => {
       }),
     );
     const messages = screen.getAllByTestId("doppel-message");
-    expect(messages.map((m) => m.dataset.role)).toEqual(["user", "doppel", "event"]);
-    expect(messages[1]!.textContent).toContain("Cover the retry path with a test");
-    expect(messages[0]!.textContent).not.toContain("Cover the retry path");
-    expect(messages[1]!.querySelector("code")!.textContent).toBe("fly status -a web");
-    expect(messages[1]!.textContent).not.toContain("`");
-    expect(messages[2]!.textContent).toBe("Learned: you merge on Fridays");
+    expect(messages.map((m) => m.dataset.role)).toEqual(["user", "event"]);
+    expect(messages[1]!.textContent).toBe("Learned: you merge on Fridays");
+    // What doppel wrote about the card is the card's text now.
+    const job = screen.getByTestId("doppel-job");
+    expect(within(job).getByTestId("doppel-job-title").textContent).toContain(
+      "Cover the retry path with a test",
+    );
+    const text = within(job).getByTestId("doppel-job-text");
+    expect(text.querySelector("code")!.textContent).toBe("fly status -a web");
+    expect(text.textContent).not.toContain("`");
   });
 
-  it("leaves out the thread's “New: …” line for a card it shows, and keeps the rest", () => {
+  it("puts a card's lines into its job, folded as its steps", async () => {
     chat(
       view({
         items: [item()],
@@ -316,9 +322,19 @@ describe("<DoppelChat> the conversation", () => {
     );
     expect(screen.getAllByTestId("doppel-message").map((m) => m.textContent)).toEqual([
       "New: Long gone",
-      "Investigated: reachable",
     ]);
-    expect(screen.getAllByTestId("doppel-item")).toHaveLength(1);
+    const cards = screen.getAllByTestId("doppel-item");
+    expect(cards.map((c) => c.dataset.status)).toEqual(["open", "done"]);
+    const open = cards[0]!;
+    expect(within(open).queryByTestId("doppel-job-steps")).toBeNull();
+    const toggle = within(open).getByTestId("doppel-job-steps-toggle");
+    expect(toggle.textContent).toBe("2 steps");
+    await fireEvent.click(toggle);
+    const steps = within(open).getAllByTestId("doppel-job-step");
+    expect(steps.map((st) => st.textContent)).toEqual([
+      `New: Cover the retry path${doppelClock(1)}`,
+      `Investigated: reachable${doppelClock(4)}`,
+    ]);
   });
 
   it("sends a message on Enter and clears the box", async () => {
@@ -520,7 +536,20 @@ describe("<DoppelChat> cards", () => {
     );
     const cards = screen.getAllByTestId("doppel-item");
     expect(cards.map((c) => c.dataset.status)).toEqual(["open", "claimed", "landed", "open"]);
-    expect(cards[0]!.textContent).toContain("Loose end in build");
+    // Where each stands, beside its title.
+    const states = cards.map((c) => within(c).getByTestId("doppel-job-state"));
+    expect(states.map((st) => st.dataset.state)).toEqual([
+      "needs",
+      "working",
+      "working",
+      "working",
+    ]);
+    expect(states.map((st) => st.textContent)).toEqual([
+      "Needs you",
+      "Working",
+      "Working",
+      "Working",
+    ]);
     expect(within(cards[1]!).getByTestId("doppel-working").textContent).toBe(
       "Codex is working on it",
     );
@@ -819,13 +848,12 @@ describe("<DoppelChat> cards", () => {
         ],
       }),
     );
-    // Why it matters is always said; the rest waits behind "More details".
+    // Why it matters is always said; the rest waits behind "Details".
     expect(screen.getByText("The agent said it did not run the e2e suite.")).toBeTruthy();
-    expect(screen.getByTestId("doppel-item").textContent).toContain("investigated");
     expect(screen.queryByText("src/retry.rs:40")).toBeNull();
     expect(screen.queryByTestId("doppel-details")).toBeNull();
     const toggle = screen.getByLabelText("Show details of: Cover the retry path with a test");
-    expect(toggle.textContent).toBe("More details");
+    expect(toggle.textContent).toBe("Details");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
 
     await fireEvent.click(toggle);
@@ -835,6 +863,10 @@ describe("<DoppelChat> cards", () => {
       "Hide details of: Cover the retry path with a test",
     );
     const details = screen.getByTestId("doppel-details");
+    // What it is and where in the work, then the rest.
+    expect(within(details).getByTestId("doppel-card-kind").textContent).toBe(
+      "Loose end in build, investigated",
+    );
     expect(details.textContent).toContain("Seen twice this week.");
     expect(within(details).getByText("src/retry.rs:40").tagName).toBe("LI");
     expect(within(details).getByTestId("doppel-research").textContent).toBe(
@@ -934,12 +966,13 @@ describe("<DoppelChat> cards", () => {
     await choose(screen.getByLabelText("Actions for: Cover the retry path with a test"), "Dismiss");
     // The backend closed it.
     setView(view({ closed: [item({ status: "dismissed", dismissReason: "not_wanted" })] }));
-    expect(screen.queryByTestId("doppel-item")).toBeNull();
-    const line = screen.getByTestId("doppel-closed-item");
-    expect(line.textContent).toContain("dismissed · Cover the retry path with a test");
-    // Where the card was, not at the end.
-    expect(rowOf(line)).toBe(row);
-    await fireEvent.click(within(line).getByLabelText("Restore: Cover the retry path with a test"));
+    const card = screen.getByTestId("doppel-item");
+    expect(card.dataset.status).toBe("dismissed");
+    expect(within(card).getByTestId("doppel-job-state").textContent).toBe("Dismissed");
+    expect(within(card).getByTestId("doppel-closed-item").textContent).toBe("dismissed");
+    // The same entry, changed in place.
+    expect(rowOf(card)).toBe(row);
+    await fireEvent.click(within(card).getByLabelText("Restore: Cover the retry path with a test"));
     expect(called("doppel_item_restore")).toEqual([{ projectSlug: "p", id: "ab12cd" }]);
   });
 
@@ -1006,23 +1039,26 @@ describe("<DoppelChat> cards", () => {
         ],
       }),
     );
-    // A closed item only links a pull request that is still open.
-    const lines = screen.getAllByTestId("doppel-pr");
-    expect(lines.map((l) => l.textContent)).toEqual([
-      "PR #412 · checks failing",
-      "PR #412 · checks passing",
-      "PR #412 · merged",
-      "PR #42 · checks running",
+    // Each job carries its pull request as its receipt: number, title once
+    // GitHub said it, size, and where it is.
+    const receipts = screen.getAllByTestId("doppel-pr");
+    expect(receipts.map((l) => l.textContent)).toEqual([
+      "#412Pull requestchecks failing",
+      "#412Pull requestchecks passing",
+      "#412Pull requestmerged",
+      "#412Pull requestmerged",
+      "#42Pull requestchecks running",
     ]);
-    expect(lines[0]!.querySelector(".text-destructive")!.textContent).toBe("checks failing");
-    expect(lines[1]!.querySelector(".text-destructive")).toBeNull();
-    await fireEvent.click(within(lines[0]!).getByText("PR #412"));
+    expect(receipts[0]!.querySelector(".text-destructive")!.textContent).toBe("checks failing");
+    expect(receipts[1]!.querySelector(".text-destructive")).toBeNull();
+    expect(receipts[1]!.querySelector(".text-success")!.textContent).toBe("checks passing");
+    await fireEvent.click(receipts[0]!);
     expect(openUrl).toHaveBeenCalledWith("https://github.com/o/r/pull/412");
-    await fireEvent.click(lines[3]!);
+    await fireEvent.click(receipts[4]!);
     expect(openUrl).toHaveBeenLastCalledWith("https://github.com/o/r/pull/42");
-    expect(screen.getAllByTestId("doppel-closed-item")[0]!.textContent).toContain(
-      "Handled · PR #412 merged",
-    );
+    // A merged fix is done.
+    const done = screen.getAllByTestId("doppel-item").find((c) => c.dataset.status === "done")!;
+    expect(within(done).getByTestId("doppel-job-state").textContent).toBe("Done");
   });
 
   it("names the branch a fix runs on and whether doppel started it by itself", () => {
@@ -1054,7 +1090,7 @@ describe("<DoppelChat> cards", () => {
 });
 
 describe("<DoppelChat> what was closed", () => {
-  it("says what was closed as a line where it was closed, each restorable", async () => {
+  it("keeps what was closed as its job where it was closed, each restorable", async () => {
     chat(
       view({
         closed: [
@@ -1064,10 +1100,16 @@ describe("<DoppelChat> what was closed", () => {
         ],
       }),
     );
+    const cards = screen.getAllByTestId("doppel-item");
+    expect(cards.map((c) => within(c).getByTestId("doppel-job-state").textContent)).toEqual([
+      "Done",
+      "Dismissed",
+      "Snoozed",
+    ]);
+    // What the user put away says how, in a quiet line.
     expect(screen.getAllByTestId("doppel-closed-item").map((l) => l.textContent)).toEqual([
-      "done — merged · Old gaprestore",
-      "dismissed as wrong · Bad callrestore",
-      "snoozed · Laterrestore",
+      "dismissed as wrong",
+      "snoozed",
     ]);
     // Nothing closed waits for the user.
     expect(screen.queryByTestId("doppel-pinned")).toBeNull();
@@ -1690,21 +1732,28 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(screen.getAllByTestId("doppel-item").map((c) => c.textContent)).toEqual([
       expect.stringContaining("Here"),
       expect.stringContaining("There"),
+      expect.stringContaining("Old"),
     ]);
-    // Each run of bubbles says once whose it is: the other project's
-    // message, this project's card, the other project's card.
+    // A message says once whose it is; each job names its project, its mark
+    // in the project's colour in the gutter.
     expect(
       screen.getAllByTestId("doppel-project-tag").map((t) => [t.dataset.project, t.textContent]),
-    ).toEqual([
-      ["q", "αOther"],
-      ["p", "αProject"],
-      ["q", "αOther"],
+    ).toEqual([["q", "αOther"]]);
+    expect(screen.getAllByTestId("doppel-job-project").map((t) => t.textContent)).toEqual([
+      "Project",
+      "Other",
+      "Other",
     ]);
-    // Its card says it is new, so the thread's line does not; lines say whose they are.
+    const marks = screen.getAllByTestId("doppel-job-sigil");
+    expect(marks.map((m) => [m.textContent, m.style.color])).toEqual([
+      ["α", "rgb(136, 136, 136)"],
+      ["α", "rgb(136, 136, 136)"],
+      ["α", "rgb(136, 136, 136)"],
+    ]);
+    // The card's own line is one of its steps, not a message.
     expect(screen.getAllByTestId("doppel-message").map((m) => m.textContent)).toEqual([
       "CI went red on main",
     ]);
-    expect(screen.getByTestId("doppel-closed-item").textContent).toContain("Other · done · Old");
     expect(screen.getByTestId("doppel-pinned").textContent).toContain("2need you");
   });
 
@@ -2433,8 +2482,11 @@ describe("<DoppelChat> what a message changed", () => {
 });
 
 describe("<DoppelChat> what doppel owes", () => {
+  /** Where doppel said it: a duty it follows is a job, the rest a message. */
   const said = (text: string) =>
-    screen.getAllByTestId("doppel-message").find((m) => m.textContent?.includes(text))!;
+    [...screen.queryAllByTestId("doppel-job"), ...screen.queryAllByTestId("doppel-message")].find(
+      (m) => m.textContent?.includes(text),
+    )!;
   const menuOf = (el: Element) => within(rowOf(el)).queryByTestId("doppel-message-menu");
   const duty = (over: Partial<DoppelDuty> = {}): DoppelDuty => ({
     id: "d1",
@@ -2638,7 +2690,7 @@ describe("<DoppelChat> what doppel owes", () => {
       return null;
     });
     chat(errors(operate));
-    const rows = screen.getAllByTestId("doppel-message").length;
+    const rows = screen.queryAllByTestId("doppel-message").length;
     await fireEvent.keyDown(menuOf(said("logged 47 errors"))!, { key: "Enter" });
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
       "Reply",
@@ -2653,7 +2705,7 @@ describe("<DoppelChat> what doppel owes", () => {
       { projectSlug: "p", target: "t1", sig: "TypeError@src/api/user.ts:88" },
     ]);
     // Never in the conversation, never sent, nothing started.
-    const shown = screen.getAllByTestId("doppel-message");
+    const shown = screen.queryAllByTestId("doppel-message");
     expect(shown.length).toBe(rows);
     expect(shown.some((m) => m.textContent?.includes("reading 'plan'"))).toBe(false);
     expect(called("doppel_send")).toEqual([]);
@@ -2741,6 +2793,44 @@ describe("doppel's panel in the sidebar", () => {
     unmount();
     expect(doppelRailWanted()).toBe(false);
     expect(host.childElementCount).toBe(0);
+    host.remove();
+  });
+
+  it("lists what doppel is working on beside what needs you, each in its project's colour", async () => {
+    openDoppelInbox();
+    const host = document.createElement("div");
+    document.body.append(host);
+    setDoppelRailHost(host);
+    chat(
+      view({
+        researching: ["bbbbbb"],
+        items: [
+          item({ id: "aaaaaa", title: "Waits" }),
+          item({ id: "bbbbbb", title: "Investigated" }),
+          item({ id: "cccccc", title: "Fixing", status: "claimed", claimedHarness: "codex" }),
+        ],
+      }),
+    );
+    const rail = await screen.findByTestId("doppel-rail");
+    const working = within(rail).getAllByTestId("doppel-working-item");
+    expect(working.map((b) => b.textContent)).toEqual(["αFixing", "αInvestigated"]);
+    expect((working[0]!.firstElementChild as HTMLElement).style.color).toBe("rgb(136, 136, 136)");
+    expect(
+      within(rail)
+        .getAllByTestId("doppel-needs-item")
+        .map((b) => b.textContent),
+    ).toEqual(["αWaits"]);
+    host.remove();
+  });
+
+  it("has no working list while doppel is quiet", async () => {
+    openDoppelInbox();
+    const host = document.createElement("div");
+    document.body.append(host);
+    setDoppelRailHost(host);
+    chat(view({ items: [item({ id: "aaaaaa", title: "Waits" })] }));
+    const rail = await screen.findByTestId("doppel-rail");
+    expect(within(rail).queryByTestId("doppel-working-on")).toBeNull();
     host.remove();
   });
 });
