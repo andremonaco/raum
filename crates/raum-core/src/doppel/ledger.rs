@@ -1495,6 +1495,16 @@ impl Ledger {
         Ok(id)
     }
 
+    /// The live card with `title`, compared as [`Self::add_requested`]
+    /// compares a new one: the card asking for it again would land on.
+    #[must_use]
+    pub fn live_titled(&self, title: &str) -> Option<&DoppelItem> {
+        let key = title_key(&clip(&redact_text(title.trim()), MAX_TITLE_CHARS));
+        self.items
+            .iter()
+            .find(|i| i.status.is_live() && title_key(&i.title) == key)
+    }
+
     /// Take back a card added from the chat: retired with "Taken back.",
     /// only while it is open and nothing was started on it (no session, no
     /// investigation, no fix).

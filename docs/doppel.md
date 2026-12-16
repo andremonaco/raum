@@ -309,26 +309,47 @@ are the answers under a question doppel asks. Everything it has to say is a mess
 - **The briefing** from your last return, and once the note on what doppel
   costs.
 
-The conversation runs in a column of reading width. Where the space is wide
-enough, a **panel** stands beside it: doppel itself, large and alive, with
-its status words; **Needs you**, everything that still waits for you, a
-click bringing it into view however far up it is; **Projects**, each with
-its status words, a click addressing your next message to it (`@project`);
-and **What doppel does**, one line each on what it watches, reads,
-investigates and fixes, what waits for your click and how it learns.
-Narrower, a header carries the face and the status words, and what waits
-for you is **pinned** above the conversation with a count; a click brings
-the next one into view. While doppel
+The conversation runs in a column of reading width. While the space is
+shown, doppel's **panel** takes the left sidebar in place of the worktrees:
+doppel itself, large and alive, with its status words; **Needs you**,
+everything that still waits for you, a click bringing it into view however
+far up it is; **Projects**, each with its status words, a click showing
+that project alone (see below); and **What doppel does**, one line
+each on what it watches, reads, investigates and fixes, what waits for your
+click and how it learns. Going back to the terminals brings the worktrees
+back as you left them. With the sidebar collapsed or hidden, a header
+carries the face and the status words, and what waits for you is
+**pinned** above the conversation with a count; a click brings the next
+one into view. While doppel
 works, the conversation ends in its typing dots with what it is doing.
 
-There is one chat, not one per project and no project filter: doppel writes
+There is one chat, not one per project: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. What you write goes to the
-active project. Start a message with **@** and a project's name to send it there
+its project, in the project's colour. To read one project, show it
+alone: click it under **Projects** in the panel, or pick it from the
+header's menu (**All projects**) where the sidebar has no room. The chat
+then holds only that project: its messages, cards and questions, what of it
+needs you, its all clear, and older messages as you scroll up. A line over
+the conversation says so ("Only my-app · Show all projects"); clicking the
+project again, **All projects** or **Show all projects** shows every
+project again. The briefing, which speaks for all projects, waits for that.
+The choice stays while raum runs, also when you go back to the terminals;
+a toast or banner about another project shows every project again, so what
+it is about is in view. A message you write to all projects stays with the
+project it was written in.
+
+What you write goes to the
+project shown alone, else to the active project. Start a message with **@** and a project's name to send it there
 (`@my-app is the release ready?`; an **@** at the start opens the list of
-projects), or with **@all** for all your projects; a name later in the text
+projects; while one project is shown alone, the one you name is shown
+instead), or with **@all** for all your projects; a name later in the text
 does not move it, and a line above the message box says where it goes ("To
-doppel · my-app", "To doppel · all projects"). **Reply**, in a message's
+doppel · my-app", "To doppel · all projects"). Work you ask for in every
+project ("… in every project", "… for all my projects") goes to each one
+also without **@all**: a task becomes a card in each project with the
+start you asked for, and the line under your message names the projects
+("Starting a fix for "Add a license file" in my-app and shop, each in a
+new worktree."). **Reply**, in a message's
 **⋯** menu, answers that message and goes to its project, whatever the
 message names; choosing another project from the **@** list stops replying.
 Each answer is to one message: doppel answers the message you replied to, or the
@@ -351,16 +372,34 @@ never applied twice. What you typed applies at once, also when it makes
 doppel do less ("stop flagging lint warnings", "stop watching Dependabot",
 "nobody relies on that release"): the line says what changed ("Stopped
 watching Dependabot pull requests in my-app: …") and **Undo** is in its
-**⋯** menu. Starting an investigation or a fix waits for your click as a
-question, and so does everything in a message that looks pasted (very long,
-many lines, or code) or that answers a card written from text outside your
-team. Asking it to
+**⋯** menu. An investigation or a fix you ask for starts at once, as your
+click on its card would, and the line says so ("Starting a fix for "Fix the
+parser" in a new worktree."); one that did not start says why under it.
+Everything in a message that looks pasted (very long, many lines, or code)
+or that answers a card written from text outside your team waits for your
+click as a question instead, a start included: those words are not your
+own orders. Asking it to
 check with you again only ever takes a permission back; switched off stays
 off. Telling it to stay off the web ("don't search the web on your own")
 does the same for the investigations it starts on its own: they then read
 only the project. That holds for the project, or for every project with
 `@all`. No message switches the web back on: **Undo** on that line does, or
 the config (see [What it may do on its own](#what-it-may-do-on-its-own)).
+
+**Dependency updates.** Ask doppel to take care of them ("handle the
+Dependabot PRs", "get the dependency updates green in every project") and
+it starts a fix in a worktree for each update it follows that a fix
+settles: a Dependabot pull request that is red, a major or unclassified
+one, a security alert with a fixed version, the routine updates one fix
+brings together (see [What doppel follows](#what-doppel-follows)). An
+update a fix is already at work on, and one you held, is left alone; at
+most five start in a project for one message. Each fix says in its
+project that it started, and one line there says the rest ("No dependency
+update here waits for a fix.", "2 more dependency updates wait: ask again
+once these are done."). Each fix is followed to its pull request, and the
+thread says when it is green and ready for you to merge. A fix raum runs
+in its sandbox still asks before it is pushed (see
+[Pushing a fix](#pushing-a-fix)).
 
 You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it notes what you said, close to your words, with your
@@ -382,9 +421,10 @@ watching" / "Keep watching" for pasted text, and for an instruction that
 sounds like it is meant everywhere "Only my-app" / "All projects" /
 "Don't", which always asks). A question is
 answered once; after that its answer shows under it ("Saved.", "Saved for
-all projects.", "Started.", "Not now."). Starting from a question counts as
-your own click on the card, the same as **Investigate** or **Fix in a
-worktree** there; a start that did not happen says why under the question.
+all projects.", "Started.", "Not now."). Starting from a question, or from
+your own words, counts as your own click on the card, the same as
+**Investigate** or **Fix in a worktree** there; a start that did not happen
+says why under the question or the line.
 What a message changed can be taken back with **Undo** in the **⋯** menu
 of the line that says so, one Undo per change ("Undo: remove the card",
 "Undo: forget this aim"). Undo puts back only what is still as the message left it: a card
@@ -446,8 +486,8 @@ an investigation, an answer, a look or a step in something it follows, a
 scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
-next to the face stays readable; the chat's header (its panel, where there is
-room) shows the activity
+next to the face stays readable; the chat's header (its panel in the sidebar,
+where the sidebar is open) shows the activity
 anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
 Quitting raum stops everything doppel runs in the background (looks,
@@ -1902,7 +1942,8 @@ card starts on its own.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
-green, and the card is done when the pull request is merged — not when a
+green (then it is ready for you to merge), and the card is done when the
+pull request is merged — not when a
 later look thinks so. A pull request closed without merging reopens the
 card. A claimed card whose session went quiet for 48
 hours goes back to open. A full ledger never swallows a risk: it takes the
@@ -2220,7 +2261,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
 - `frontend/src/components/doppel.tsx` (the face, doppel's tab, and its
-  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown),
+  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown,
+  the project the chat shows alone, and the sidebar slot its panel is
+  drawn into),
   `doppel-chat.tsx` (the chat), `doppel-samples.tsx` (Show examples, a
   popover never posted to the chat), `settings-modal/doppel.tsx` and
   `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`

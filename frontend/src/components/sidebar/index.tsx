@@ -24,7 +24,16 @@
  * root file stays scannable.
  */
 
-import { Component, For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
+import {
+  Component,
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ALL_WORKTREES_SCOPE,
@@ -38,6 +47,7 @@ import { harnessCountsForProject, harnessCountsForWorktree } from "../../stores/
 import { AlertCircleIcon, CheckIcon, GridEqualIcon, LoaderIcon } from "../icons";
 import { useKeymapAction } from "../../lib/keymapContext";
 import { sidebarHidden } from "../../lib/sidebarVisibility";
+import { doppelRailWanted, setDoppelRailHost } from "../../lib/doppelSpace";
 import { SIDEBAR_COLLAPSED_PX } from "./constants";
 import { ResizeHandle } from "./resize-handle";
 import { UsageStrip } from "./usage-strip";
@@ -46,6 +56,21 @@ import { WorktreeAccordion } from "./worktree-accordion";
 // Re-exported so consumers that imported from `./components/sidebar` (e.g.
 // the unit-test suite) don't need to know the file split happened.
 export { buildCommitCommand, shellQuote } from "./git-commands";
+
+/** The element doppel's chat draws its panel into while its space is shown. */
+const DoppelRailSlot: Component<{ width: number }> = (props) => {
+  let el: HTMLDivElement | undefined;
+  onMount(() => setDoppelRailHost(el ?? null));
+  onCleanup(() => setDoppelRailHost(null));
+  return (
+    <div
+      ref={(node) => (el = node)}
+      class="flex min-h-0 flex-1 flex-col animate-in fade-in-0 duration-200"
+      style={{ width: `${props.width}px` }}
+      data-testid="doppel-rail-host"
+    />
+  );
+};
 
 export const Sidebar: Component = () => {
   const [width, setWidth] = createSignal(280);
@@ -127,6 +152,11 @@ export const Sidebar: Component = () => {
   });
 
   const renderedWidth = createMemo(() => (collapsed() ? SIDEBAR_COLLAPSED_PX : width()));
+
+  // While doppel's space is shown, the expanded sidebar holds doppel's panel
+  // in place of the worktrees. The worktrees stay mounted, only hidden, so
+  // the open worktree and its detail tab are as they were on the way back.
+  const doppelRail = () => doppelRailWanted() && !collapsed();
 
   return (
     <Show when={!sidebarHidden()}>
@@ -261,8 +291,12 @@ export const Sidebar: Component = () => {
           {/* contents are revealed by the collapse/expand slide instead of    */}
           {/* re-wrapping on every frame of it.                                */}
           <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <Show when={doppelRail()}>
+              <DoppelRailSlot width={width()} />
+            </Show>
             <div
               class="flex min-h-0 flex-1 flex-col animate-in fade-in-0 duration-200"
+              classList={{ hidden: doppelRail() }}
               style={{ width: `${width()}px` }}
             >
               <WorktreeAccordion
@@ -282,7 +316,7 @@ export const Sidebar: Component = () => {
             onDragChange={setDragging}
           />
         </Show>
-        <Show when={!collapsed()}>
+        <Show when={!collapsed() && !doppelRail()}>
           <UsageStrip />
         </Show>
       </aside>

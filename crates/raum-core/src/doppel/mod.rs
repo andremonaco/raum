@@ -164,7 +164,7 @@ pub fn watch_label(watch: &str) -> &'static str {
 
 pub use activity::{ActivityBoard, ActivityToken};
 pub use duty::{Actor, Duty, DutyKind, DutyState, DutyView};
-pub use effects::{Effect, EffectState, MessageEffect, SaidVerdict};
+pub use effects::{Effect, EffectState, MessageEffect, ProjectRef, SaidVerdict};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, fix_harness,
     harness_for, worker_git_dirs,

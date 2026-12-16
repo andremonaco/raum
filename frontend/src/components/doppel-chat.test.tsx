@@ -22,6 +22,12 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: (...a: unknown[]) => open
 
 import { DoppelChat } from "./doppel-chat";
 import {
+  doppelChatProject,
+  doppelRailWanted,
+  setDoppelRailHost,
+  showDoppelProject,
+} from "../lib/doppelSpace";
+import {
   __resetDoppelForTests,
   doppelClock,
   doppelInbox,
@@ -2694,5 +2700,232 @@ describe("<DoppelChat> what doppel owes", () => {
         { projectSlug: "p", dutyId: "d1", action: "investigate", arg: null },
       ]),
     );
+  });
+});
+
+describe("doppel's panel in the sidebar", () => {
+  afterEach(() => setDoppelRailHost(null));
+
+  it("asks for the sidebar while shown and draws its panel there, not a header", async () => {
+    openDoppelInbox();
+    expect(doppelRailWanted()).toBe(false);
+    const { unmount } = chat(view({ items: [item({ id: "aaaaaa", title: "First" })] }), {
+      others: [{ view: view({ projectSlug: "q" }), project: OTHER }],
+    });
+    expect(doppelRailWanted()).toBe(true);
+    // No sidebar to draw into: the header and the pinned line say it short.
+    expect(screen.getByTestId("doppel-pinned")).toBeInTheDocument();
+    expect(screen.queryByTestId("doppel-rail")).toBeNull();
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    setDoppelRailHost(host);
+    const rail = await screen.findByTestId("doppel-rail");
+    expect(host.contains(rail)).toBe(true);
+    expect(screen.getByTestId("doppel-panel").contains(rail)).toBe(false);
+    expect(screen.queryByTestId("doppel-pinned")).toBeNull();
+    expect(
+      within(rail)
+        .getAllByTestId("doppel-needs-item")
+        .map((b) => b.textContent),
+    ).toEqual(["αFirst"]);
+    // A project there shows it alone, and what is written next goes there.
+    const other = within(rail)
+      .getAllByTestId("doppel-project")
+      .find((b) => b.dataset.project === "q")!;
+    await fireEvent.click(other);
+    expect(screen.getByTestId("doppel-narrowed").textContent).toContain("Only Other");
+    expect(within(rail).queryAllByTestId("doppel-needs-item")).toHaveLength(0);
+    expect(screen.getByTestId("doppel-to").textContent).toBe("To doppel · Other");
+
+    unmount();
+    expect(doppelRailWanted()).toBe(false);
+    expect(host.childElementCount).toBe(0);
+    host.remove();
+  });
+});
+
+describe("<DoppelChat> one project alone", () => {
+  const here = () =>
+    view({
+      items: [item({ id: "aaaaaa", title: "Here" })],
+      thread: [message({ seq: 1, atMs: 4, text: "Two Dependabot PRs wait." })],
+    });
+  const there = (over: Partial<DoppelView> = {}) =>
+    view({
+      projectSlug: "q",
+      items: [item({ id: "ffffff", title: "There", watch: "ci" })],
+      thread: [message({ seq: 2, atMs: 6, text: "CI went red on main" })],
+      ...over,
+    });
+  const both = (p = here(), q = there()) => chat(p, { others: [{ project: OTHER, view: q }] });
+  const titles = () => screen.queryAllByTestId("doppel-item").map((c) => c.textContent);
+  const said = () => screen.queryAllByTestId("doppel-message").map((m) => m.textContent);
+  const box = () => screen.getByLabelText("Message doppel") as HTMLTextAreaElement;
+  /** Send `text` and wait until doppel has taken it. */
+  const sendNow = async (text: string) => {
+    const before = called("doppel_send").length;
+    await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
+    await fireEvent.input(box(), { target: { value: text } });
+    await fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(called("doppel_send")).toHaveLength(before + 1));
+    return called("doppel_send")[before];
+  };
+  let host: HTMLDivElement | undefined;
+  /** The sidebar, open: doppel's panel is drawn there. */
+  const sidebar = () => {
+    host = document.createElement("div");
+    document.body.append(host);
+    setDoppelRailHost(host);
+  };
+  afterEach(() => {
+    setDoppelRailHost(null);
+    host?.remove();
+    host = undefined;
+  });
+
+  it("shows one project from the panel: its messages, its cards, what waits there", async () => {
+    markDoppelIntroRead();
+    openDoppelInbox();
+    sidebar();
+    both();
+    const rail = await screen.findByTestId("doppel-rail");
+    const project = (slug: string) =>
+      within(rail)
+        .getAllByTestId("doppel-project")
+        .find((b) => b.dataset.project === slug)!;
+    const all = within(rail).getByTestId("doppel-project-all");
+    expect(all.getAttribute("aria-pressed")).toBe("true");
+    expect(titles()).toHaveLength(2);
+
+    await fireEvent.click(project("q"));
+    expect(doppelChatProject()).toBe("q");
+    expect(project("q").getAttribute("aria-pressed")).toBe("true");
+    expect(all.getAttribute("aria-pressed")).toBe("false");
+    expect(titles()).toEqual([expect.stringContaining("There")]);
+    expect(said()).toEqual(["CI went red on main"]);
+    // One project's messages: none needs to say whose it is.
+    expect(screen.queryByTestId("doppel-project-tag")).toBeNull();
+    expect(
+      within(rail)
+        .getAllByTestId("doppel-needs-item")
+        .map((b) => b.textContent),
+    ).toEqual(["αThere"]);
+    expect(screen.getByTestId("doppel-narrowed").textContent).toContain("Only Other");
+    // What is written goes to it, without naming it.
+    expect(screen.getByTestId("doppel-to").textContent).toBe("To doppel · Other");
+    expect(await sendNow("is it flaky?")).toEqual({
+      projectSlug: "q",
+      text: "is it flaky?",
+      scope: "project",
+      replyTo: null,
+    });
+
+    // The same project again shows every project; so does the line's link.
+    await fireEvent.click(project("q"));
+    expect(doppelChatProject()).toBeNull();
+    expect(titles()).toHaveLength(2);
+    expect(screen.queryByTestId("doppel-narrowed")).toBeNull();
+    await fireEvent.click(project("p"));
+    expect(titles()).toEqual([expect.stringContaining("Here")]);
+    expect(said()).toEqual(["Two Dependabot PRs wait."]);
+    await fireEvent.click(screen.getByTestId("doppel-show-all"));
+    expect(titles()).toHaveLength(2);
+    expect(screen.getByTestId("doppel-to").textContent).toBe("To doppel · Project");
+  });
+
+  it("picks the project from the header's menu where the sidebar has no room", async () => {
+    /** Pick `name` from the header's menu: the projects' names are in the
+     *  conversation too. */
+    const pick = async (name: string) => {
+      await fireEvent.keyDown(screen.getByTestId("doppel-shown"), { key: "Enter" });
+      await fireEvent.keyDown(await screen.findByRole("menuitem", { name }), { key: "Enter" });
+    };
+    markDoppelIntroRead();
+    both();
+    expect(screen.getByTestId("doppel-shown").textContent).toContain("All projects");
+    await pick("Other");
+    expect(doppelChatProject()).toBe("q");
+    expect(titles()).toEqual([expect.stringContaining("There")]);
+    expect(screen.getByTestId("doppel-shown").textContent).toContain("Other");
+    expect(screen.getByTestId("doppel-pinned").textContent).toContain("1needs you");
+    // The header's menu says which: no second line for it.
+    expect(screen.queryByTestId("doppel-narrowed")).toBeNull();
+    await pick("All projects");
+    expect(doppelChatProject()).toBeNull();
+    expect(titles()).toHaveLength(2);
+  });
+
+  it("offers no choice where it speaks for one project, and forgets one it stopped watching", () => {
+    markDoppelIntroRead();
+    chat(here());
+    expect(screen.queryByTestId("doppel-shown")).toBeNull();
+    cleanup();
+    showDoppelProject("q");
+    both(here(), there({ enabled: false }));
+    expect(titles()).toEqual([expect.stringContaining("Here")]);
+    expect(screen.queryByTestId("doppel-shown")).toBeNull();
+    cleanup();
+    showDoppelProject("gone");
+    both();
+    expect(titles()).toHaveLength(2);
+    expect(screen.getByTestId("doppel-shown").textContent).toContain("All projects");
+  });
+
+  it("shows the project a message names with @ instead, and keeps @all where it is", async () => {
+    both();
+    showDoppelProject("q");
+    expect(await sendNow("@p and here?")).toMatchObject({ projectSlug: "p", scope: "project" });
+    expect(doppelChatProject()).toBe("p");
+    expect(await sendNow("@all no lint warnings")).toMatchObject({
+      projectSlug: "p",
+      scope: "all",
+    });
+    expect(doppelChatProject()).toBe("p");
+  });
+
+  it("keeps the briefing, which speaks for every project, for when every project is shown", async () => {
+    setDoppelBriefing({
+      sinceMs: 0,
+      untilMs: 3 * 3600_000,
+      looks: 9,
+      costMicros: 0,
+      raised: [],
+      handled: [{ projectSlug: "p", id: "h1", title: "Bump tauri", kind: "risk", status: "done" }],
+      merged: [],
+      checked: [{ projectSlug: "p", watch: "ci" }],
+      blind: [],
+      duties: [],
+      closed: [],
+    });
+    showDoppelProject("q");
+    both();
+    expect(screen.queryByTestId("doppel-chat-briefing")).toBeNull();
+    showDoppelProject(null);
+    expect(await screen.findByTestId("doppel-chat-briefing")).toBeInTheDocument();
+  });
+
+  it("marks nothing seen of a project that is not shown", async () => {
+    const io = fakeIntersection();
+    showDoppelProject("q");
+    both(view({ unseen: 1, items: [item({ id: "aaaaaa", title: "Here" })] }), there({ unseen: 1 }));
+    expect(titles()).toEqual([expect.stringContaining("There")]);
+    io.reveal(rowOf(screen.getByTestId("doppel-item")));
+    await waitFor(() =>
+      expect(called("doppel_mark_seen")).toEqual([{ projectSlug: "q", itemIds: ["ffffff"] }]),
+    );
+  });
+
+  it("is never narrowed to another project than a toast or banner opens it for", () => {
+    showDoppelProject("q");
+    openDoppelInbox();
+    expect(doppelChatProject()).toBe("q");
+    openDoppelInbox({ about: { project: "q" } });
+    expect(doppelChatProject()).toBe("q");
+    openDoppelInbox({ about: { project: "p" } });
+    expect(doppelChatProject()).toBeNull();
+    showDoppelProject("q");
+    openDoppelInbox({ about: "all" });
+    expect(doppelChatProject()).toBeNull();
   });
 });

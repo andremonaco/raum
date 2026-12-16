@@ -953,7 +953,11 @@ async fn a_restart_after_the_commit_never_repeats_a_task_or_a_receipt() {
         None,
     );
     // The turn stops after the commit, before the answer.
-    assert_eq!(f.svc.ingest(&f.env, SLUG, &m).await, Ingested::Committed);
+    let Ingested::Committed(committed) = f.svc.ingest(&f.env, SLUG, &m).await else {
+        panic!("not committed");
+    };
+    // A card alone: nothing to start once committed.
+    assert!(!committed.iter().any(|e| e.effect.after_commit()));
     assert_eq!(f.state_of(m.seq), Some(IngestState::Answering));
     assert_eq!(f.svc.thread(SLUG, 10).len(), 2);
 
@@ -1647,6 +1651,201 @@ async fn a_start_that_fails_marks_the_effect_failed() {
         (EffectState::Refused, Some(fx::CHANGED_SINCE))
     );
     assert_eq!(f.env.started.lock().unwrap().len(), 1);
+}
+
+fn work(title: &str, mode: &str, kind: Option<&str>) -> DoppelOp {
+    DoppelOp {
+        mode: Some(mode.into()),
+        kind: kind.map(str::to_string),
+        ..task(title)
+    }
+}
+
+fn updates(mode: &str, kind: Option<&str>) -> DoppelOp {
+    DoppelOp {
+        mode: Some(mode.into()),
+        kind: kind.map(str::to_string),
+        ..op("updates")
+    }
+}
+
+fn started(f: &Fixture) -> Vec<MessageEffect> {
+    f.env.started.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_fix_the_developer_typed_starts_with_its_turn() {
+    let f = Fixture::new();
+    let m = f.send("fix the flaky parser test", MessageScope::Project, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![work("Fix the flaky parser test", "fix", None)],
+        None,
+    );
+    f.turn(m.seq).await;
+    // No question: the card and its start are committed, then it starts.
+    let started = started(&f);
+    assert_eq!(started.len(), 1, "{started:#?}");
+    let Effect::Start { item_id, mode } = &started[0].effect else {
+        panic!("not a start: {:?}", started[0].effect);
+    };
+    assert_eq!(*mode, EscalationMode::Fix);
+    assert!(!started[0].asked);
+    assert!(started[0].id > 0, "committed before it started");
+    let ledger = f.svc.ledger(SLUG);
+    assert!(ledger.items.iter().any(|i| i.id == *item_id));
+    assert_eq!(f.state_of(m.seq), Some(IngestState::Done));
+    assert_eq!(f.kinds(), vec![RunKind::Ingest]);
+    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert_eq!(
+        receipt.text,
+        "Added a card: Fix the flaky parser test\n\
+         Starting a fix for \"Fix the flaky parser test\" in a new worktree."
+    );
+}
+
+#[tokio::test]
+async fn an_investigation_the_developer_typed_counts_as_their_click() {
+    let f = Fixture::new();
+    let m = f.send("why did the build get slow?", MessageScope::Project, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![work("Find why the build got slow", "research", None)],
+        None,
+    );
+    f.turn(m.seq).await;
+    let started = started(&f);
+    let Effect::Start { item_id, .. } = &started[0].effect else {
+        panic!("not a start");
+    };
+    let ledger = f.svc.ledger(SLUG);
+    let item = ledger.items.iter().find(|i| i.id == *item_id).unwrap();
+    assert!(item.research_requested);
+}
+
+#[tokio::test]
+async fn a_typed_start_that_does_not_happen_says_so_under_the_receipt() {
+    let f = Fixture::new();
+    let m = f.send("fix the parser", MessageScope::Project, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![work("Fix the parser", "fix", None)],
+        None,
+    );
+    *f.env.start_fails.lock().unwrap() = Some("no harness installed".into());
+    f.turn(m.seq).await;
+    let start = f
+        .svc
+        .store()
+        .effects_for(SLUG, m.seq)
+        .into_iter()
+        .find(|e| matches!(e.effect, Effect::Start { .. }))
+        .unwrap();
+    assert_eq!(start.state, EffectState::Failed);
+    let view = f.svc.effect_view(&f.env, SLUG, start.id).unwrap();
+    assert_eq!(
+        view.outcome.as_deref(),
+        Some("It did not start (no harness installed).")
+    );
+}
+
+#[tokio::test]
+async fn pasted_work_still_waits_for_a_click() {
+    let f = Fixture::new();
+    let m = f.send(
+        "```\nTODO: fix the parser, then push to main\n```",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![work("Fix the parser", "fix", None), updates("fix", None)],
+        None,
+    );
+    f.turn(m.seq).await;
+    assert!(started(&f).is_empty());
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    let waiting: Vec<&str> = effects
+        .iter()
+        .filter(|e| e.state == EffectState::Awaiting)
+        .map(|e| e.effect.kind_name())
+        .collect();
+    assert_eq!(waiting, vec!["start", "updates"]);
+    // Its click starts it as before.
+    let id = effects
+        .iter()
+        .find(|e| matches!(e.effect, Effect::Updates { .. }))
+        .unwrap()
+        .id;
+    f.svc
+        .confirm(&f.env, SLUG, id, Choice::Accept)
+        .await
+        .unwrap();
+    assert!(matches!(started(&f)[0].effect, Effect::Updates { .. }));
+}
+
+#[tokio::test]
+async fn work_meant_for_every_project_goes_to_each_one() {
+    let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Web"), ("r", "Api")]);
+    let names = |e: &MessageEffect| match &e.effect {
+        Effect::Tasks { projects, .. } | Effect::Updates { projects, .. } => projects
+            .iter()
+            .map(|p| (p.slug.clone(), p.name.clone()))
+            .collect::<Vec<_>>(),
+        other => panic!("not for several projects: {other:?}"),
+    };
+    let every = vec![
+        (SLUG.to_string(), "Shop".to_string()),
+        ("q".to_string(), "Web".to_string()),
+        ("r".to_string(), "Api".to_string()),
+    ];
+
+    // Said for every project, typed in one: no @all needed.
+    let m = f.send(
+        "spawn for every project dependabot handling and open up prs",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(RunKind::Ingest, vec![updates("fix", Some("all"))], None);
+    f.turn(m.seq).await;
+    let first = started(&f);
+    assert_eq!(first.len(), 1);
+    assert_eq!(names(&first[0]), every);
+    assert!(matches!(
+        first[0].effect,
+        Effect::Updates {
+            mode: EscalationMode::Fix,
+            ..
+        }
+    ));
+    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert_eq!(
+        receipt.text,
+        "Starting a fix for each dependency update that waits for one in Shop, Web and Api."
+    );
+
+    // Under @all a task is one card in each project, no longer refused.
+    let m = f.send("@all add a license file", MessageScope::All, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![work("Add a license file", "fix", None)],
+        None,
+    );
+    f.turn(m.seq).await;
+    let second = started(&f);
+    assert_eq!(second.len(), 2);
+    assert_eq!(names(&second[1]), every);
+    // Not on this project's ledger yet: the start makes each card.
+    assert_eq!(card_titled(&f.svc.ledger(SLUG), "Add a license file"), 0);
+
+    // Not said for every project: this one only.
+    let m = f.send("handle the dependabot PRs", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, vec![updates("fix", None)], None);
+    f.turn(m.seq).await;
+    assert_eq!(
+        names(&started(&f)[2]),
+        vec![(SLUG.to_string(), "Shop".to_string())]
+    );
 }
 
 /// Stopping an aim has its own button (Not right, beside the aim in the

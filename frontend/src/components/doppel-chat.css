@@ -1,11 +1,12 @@
 /*
- * doppel's space and its chat. A conversation reads as prose, so it is set
+ * doppel's space, its chat and its panel in the sidebar. A conversation reads as prose, so it is set
  * in the system font like Settings; commands, branches and numbers stay in
  * the mono face.
  */
 
 .doppel-space,
-.doppel-chat {
+.doppel-chat,
+.doppel-rail {
   font-family: system-ui, sans-serif;
   --doppel-bubble: color-mix(in oklab, var(--foreground) 8%, transparent);
   -webkit-font-smoothing: antialiased;
@@ -14,7 +15,8 @@
 .doppel-space :is(code, kbd, pre),
 .doppel-space .font-mono,
 .doppel-chat :is(code, kbd, pre),
-.doppel-chat .font-mono {
+.doppel-chat .font-mono,
+.doppel-rail .font-mono {
   font-family: var(--font-mono);
 }
 

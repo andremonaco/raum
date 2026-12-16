@@ -59,6 +59,8 @@ struct Given {
     message: String,
     understanding: crate::doppel::understanding::Understanding,
     probes: Vec<crate::doppel::knowledge::Probe>,
+    /// Every project doppel is on.
+    projects: Vec<ProjectRef>,
 }
 
 fn ingest(ops: Vec<DoppelOp>, g: &Given) -> IngestResult {
@@ -66,7 +68,9 @@ fn ingest(ops: Vec<DoppelOp>, g: &Given) -> IngestResult {
     let f = IngestFacts {
         message_seq: SEQ,
         scope: g.scope,
+        project_slug: "shop",
         project_name: "shop",
+        projects: &g.projects,
         pasted: g.pasted,
         certainty: g.certainty,
         answered_card: g.card.as_ref(),
@@ -391,23 +395,23 @@ fn unknown_rule_ids_and_watches_are_dropped() {
     assert!(r.wants_reply);
 }
 
+fn projects(names: &[&str]) -> Vec<ProjectRef> {
+    names
+        .iter()
+        .map(|n| ProjectRef {
+            slug: (*n).into(),
+            name: (*n).into(),
+        })
+        .collect()
+}
+
 #[test]
-fn tasks_need_a_project() {
+fn a_task_goes_to_the_messages_project_unless_meant_for_every_one() {
     let task = DoppelOp {
         title: Some("x".repeat(100)),
         ..op("task")
     };
-    let all = Given {
-        scope: MessageScope::All,
-        ..Given::default()
-    };
-    let r = ingest(vec![task.clone()], &all);
-    assert_eq!(states(&r), vec![EffectState::Refused]);
-    assert_eq!(
-        receipt_lines(&r.effects, "shop", |_| None, 0),
-        vec![TASKS_NEED_A_PROJECT]
-    );
-    let r = ingest(vec![task], &Given::default());
+    let r = ingest(vec![task.clone()], &Given::default());
     assert_eq!(states(&r), vec![EffectState::Applied]);
     let Effect::Task {
         title, why, prompt, ..
@@ -418,40 +422,100 @@ fn tasks_need_a_project() {
     assert_eq!(title.chars().count(), TASK_TITLE_CHARS);
     assert_eq!(why, ASKED_IN_THE_CHAT);
     assert_eq!(prompt, title);
+
+    // With only its own project on, @all is that project.
+    let alone = Given {
+        scope: MessageScope::All,
+        projects: projects(&["shop"]),
+        ..Given::default()
+    };
+    let r = ingest(vec![task.clone()], &alone);
+    assert!(matches!(r.effects[0].effect, Effect::Task { .. }));
+
+    // Under @all, or said for every project: one effect over all of them,
+    // the message's own project first.
+    let many = projects(&["web", "shop", "api"]);
+    let all = Given {
+        scope: MessageScope::All,
+        projects: many.clone(),
+        ..Given::default()
+    };
+    let everywhere = DoppelOp {
+        kind: Some(EVERYWHERE.into()),
+        mode: Some("fix".into()),
+        ..task.clone()
+    };
+    for (op, given) in [
+        (task.clone(), &all),
+        (
+            everywhere,
+            &Given {
+                projects: many.clone(),
+                ..Given::default()
+            },
+        ),
+    ] {
+        let r = ingest(vec![op], given);
+        assert_eq!(states(&r), vec![EffectState::Applied]);
+        let Effect::Tasks { projects, .. } = &r.effects[0].effect else {
+            panic!("not tasks: {:?}", r.effects[0].effect);
+        };
+        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["shop", "web", "api"]);
+    }
+
+    // Typed in one project and not said for every one: that project only.
+    let r = ingest(
+        vec![task],
+        &Given {
+            projects: many,
+            ..Given::default()
+        },
+    );
+    assert!(matches!(r.effects[0].effect, Effect::Task { .. }));
 }
 
 #[test]
-fn a_task_never_starts_a_run_without_a_click() {
+fn work_the_developer_typed_starts_without_a_question() {
     let task = |mode: &str| DoppelOp {
         title: Some("Look at the flaky test".into()),
         mode: Some(mode.into()),
         ..op("task")
     };
     let mut r = ingest(vec![task("fix")], &Given::default());
-    assert_eq!(
-        states(&r),
-        vec![EffectState::Applied, EffectState::Awaiting]
-    );
+    assert_eq!(states(&r), vec![EffectState::Applied, EffectState::Applied]);
+    assert!(!r.effects[1].asked);
     let mut l = Ledger::default();
     let m = message("look at the flaky test and fix it");
     apply_all(&mut r.effects, &mut l, &ctx(&m, false), now());
     let id = r.effects[0].effect.item_id().unwrap().to_string();
     assert_eq!(l.items[0].id, id);
     assert_eq!(l.items[0].requested_seq, Some(SEQ));
+    // Applying only records it: the caller starts it once committed.
     assert!(!l.items[0].dispatched);
     let start = &r.effects[1];
-    assert_eq!(start.state, EffectState::Awaiting);
+    assert_eq!(start.state, EffectState::Applied);
+    assert!(start.effect.after_commit());
     assert_eq!(start.effect.item_id(), Some(id.as_str()));
     assert_eq!(
-        question_text(start, "shop", titles(&l), 0),
-        "Start a fix for \"Look at the flaky test\" in a new worktree now? \
-         Nothing is published before raum's review passes."
+        receipt_lines(&r.effects, "shop", titles(&l), 0),
+        vec![
+            "Added a card: Look at the flaky test",
+            "Starting a fix for \"Look at the flaky test\" in a new worktree.",
+        ]
     );
-    let labels: Vec<String> = choices(start, "shop")
-        .into_iter()
-        .map(|c| c.label)
-        .collect();
-    assert_eq!(labels, vec!["Fix it", "Not now"]);
+    assert!(choices(start, "shop").is_empty());
+    let shown = view(start, "shop", titles(&l), 0);
+    assert_eq!(shown.outcome, None);
+    assert_eq!(shown.undo_label, None);
+    // A start that did not happen says so under the receipt.
+    let mut failed = start.clone();
+    failed.state = EffectState::Failed;
+    failed.note = Some("no harness installed".into());
+    assert_eq!(
+        view(&failed, "shop", titles(&l), 0).outcome.as_deref(),
+        Some("It did not start (no harness installed).")
+    );
 
     let r = ingest(vec![task("research")], &Given::default());
     assert!(matches!(
@@ -461,6 +525,7 @@ fn a_task_never_starts_a_run_without_a_click() {
             ..
         }
     ));
+    assert_eq!(r.effects[1].state, EffectState::Applied);
     // The same task again adds no card, so nothing could start.
     let mut again = r.effects;
     apply_all(&mut again, &mut l, &ctx(&m, false), now());
@@ -471,6 +536,148 @@ fn a_task_never_starts_a_run_without_a_click() {
     );
     assert_eq!(again[1].state, EffectState::Refused);
     assert_eq!(l.items.len(), 1);
+}
+
+#[test]
+fn work_from_pasted_or_outside_text_still_asks() {
+    let task = DoppelOp {
+        title: Some("Look at the flaky test".into()),
+        mode: Some("fix".into()),
+        ..op("task")
+    };
+    let updates = DoppelOp {
+        mode: Some("fix".into()),
+        ..op("updates")
+    };
+    for given in [
+        Given {
+            pasted: true,
+            ..Given::default()
+        },
+        Given {
+            outside: true,
+            ..Given::default()
+        },
+    ] {
+        let r = ingest(vec![task.clone(), updates.clone()], &given);
+        assert_eq!(
+            states(&r),
+            vec![
+                EffectState::Applied,
+                EffectState::Awaiting,
+                EffectState::Awaiting
+            ]
+        );
+        let mut l = Ledger::default();
+        let mut effects = r.effects;
+        apply_all(&mut effects, &mut l, &ctx(&message("x"), false), now());
+        assert_eq!(
+            question_text(&effects[1], "shop", titles(&l), 0),
+            "Start a fix for \"Look at the flaky test\" in a new worktree now? \
+             Nothing is published before raum's review passes."
+        );
+        let labels: Vec<String> = choices(&effects[1], "shop")
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(labels, vec!["Fix it", "Not now"]);
+        assert_eq!(
+            question_text(&effects[2], "shop", titles(&l), 0),
+            "Start a fix for each dependency update that waits for one in shop?"
+        );
+    }
+}
+
+#[test]
+fn dependency_updates_go_to_the_project_or_to_every_one() {
+    let many = projects(&["shop", "web", "api"]);
+    let updates = |kind: Option<&str>, mode: Option<&str>| DoppelOp {
+        kind: kind.map(str::to_string),
+        mode: mode.map(str::to_string),
+        ..op("updates")
+    };
+    let given = Given {
+        projects: many.clone(),
+        ..Given::default()
+    };
+    let r = ingest(vec![updates(None, None)], &given);
+    assert_eq!(states(&r), vec![EffectState::Applied]);
+    assert_eq!(
+        r.effects[0].effect,
+        Effect::Updates {
+            mode: EscalationMode::Fix,
+            projects: projects(&["shop"]),
+        }
+    );
+    assert_eq!(
+        receipt_lines(&r.effects, "shop", |_| None, 0),
+        vec!["Starting a fix for each dependency update that waits for one in shop."]
+    );
+    let r = ingest(vec![updates(Some(EVERYWHERE), Some("research"))], &given);
+    assert_eq!(
+        r.effects[0].effect,
+        Effect::Updates {
+            mode: EscalationMode::Research,
+            projects: many.clone(),
+        }
+    );
+    assert_eq!(
+        receipt_lines(&r.effects, "shop", |_| None, 0),
+        vec![
+            "Asking a stronger agent to look into the dependency updates that wait for one \
+             in shop, web and api."
+        ]
+    );
+    let all = Given {
+        scope: MessageScope::All,
+        projects: many.clone(),
+        ..Given::default()
+    };
+    let r = ingest(vec![updates(None, Some("fix"))], &all);
+    let Effect::Updates { projects, .. } = &r.effects[0].effect else {
+        panic!("not updates");
+    };
+    assert_eq!(projects, &many);
+    // Nothing to undo: what started cannot be taken back.
+    assert_eq!(view(&r.effects[0], "shop", |_| None, 0).undo_label, None);
+}
+
+#[test]
+fn a_task_for_every_project_says_where_it_goes() {
+    let task = |mode: Option<&str>| DoppelOp {
+        title: Some("Add a license file".into()),
+        kind: Some(EVERYWHERE.into()),
+        mode: mode.map(str::to_string),
+        ..op("task")
+    };
+    let given = Given {
+        projects: projects(&["shop", "web"]),
+        ..Given::default()
+    };
+    let lines = |mode| {
+        let r = ingest(vec![task(mode)], &given);
+        receipt_lines(&r.effects, "shop", |_| None, 0)
+    };
+    assert_eq!(
+        lines(Some("fix")),
+        vec!["Starting a fix for \"Add a license file\" in shop and web, each in a new worktree."]
+    );
+    assert_eq!(
+        lines(Some("research")),
+        vec!["Asking a stronger agent to look into \"Add a license file\" in shop and web."]
+    );
+    assert_eq!(
+        lines(None),
+        vec!["Adding a card in shop and web: Add a license file"]
+    );
+    // Applying it changes nothing on this project's ledger: the caller makes
+    // each card once the turn is committed.
+    let mut r = ingest(vec![task(Some("fix"))], &given);
+    let mut l = Ledger::default();
+    apply_all(&mut r.effects, &mut l, &ctx(&message("x"), false), now());
+    assert_eq!(r.effects[0].state, EffectState::Applied);
+    assert!(l.items.is_empty());
+    assert!(r.effects[0].effect.after_commit());
 }
 
 #[test]

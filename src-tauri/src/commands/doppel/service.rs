@@ -4953,6 +4953,7 @@ impl Applying {
     }
 }
 
+mod asked;
 mod chat;
 pub use chat::{Outgoing, ReplyTarget, SentMessage, ThreadPage};
 #[cfg(test)]
@@ -5836,7 +5837,9 @@ fn fix_pr_line(
         E::Merged => format!("Handled: {title} — pull request #{number} was merged."),
         E::Closed => format!("Pull request #{number} for “{title}” was closed without merging."),
         E::ChecksFailed => format!("Pull request #{number} for “{title}” has failing checks."),
-        E::ChecksPassed => format!("Pull request #{number} for “{title}” is green."),
+        E::ChecksPassed => {
+            format!("Pull request #{number} for “{title}” is green: ready for you to merge.")
+        }
     }
 }
 
@@ -8002,7 +8005,9 @@ mod tests {
         let facts = IngestFacts {
             message_seq: 1,
             scope: MessageScope::Project,
+            project_slug: "demo",
             project_name: "demo",
+            projects: &[],
             pasted: false,
             certainty: None,
             answered_card: None,
