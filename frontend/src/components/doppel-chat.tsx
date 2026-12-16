@@ -2,10 +2,11 @@
  * doppel's chat: the whole of doppel's space, shown in place of the grid from
  * the face in the top row, the `open-doppel` shortcut or a toast. One
  * conversation, the way a messenger shows one: you write on the right,
- * doppel on the left, in a column of reading width. Where the space is wide
- * enough, a panel beside it shows doppel itself, large and alive, what waits
- * for you, the projects it speaks for (a click addresses one) and what it
- * can do; narrower, a header and a pinned line say the same in short.
+ * doppel on the left, in a column of reading width. While the space is
+ * shown, doppel's panel takes the left sidebar in place of the worktrees:
+ * doppel itself, large and alive, what waits for you, the projects it speaks
+ * for (a click shows one alone) and what it can do. With the sidebar
+ * collapsed or hidden, a header and a pinned line say the same in short.
  *
  * It is bubbles only, back and forth: no suggestions, and no buttons except
  * the answers under a question doppel asks (Allow / Not this one). Everything doppel has to say is a message in it: what it
@@ -17,7 +18,9 @@
  *
  * It is one chat for every project doppel watches: each run of messages
  * says whose it is in the project's colour, and what you write goes to the
- * project you name with `@`, else to the active one.
+ * project you name with `@`, else to the active one. To read one project,
+ * the chat shows it alone (`doppelChatProject`), and what you write goes
+ * there.
  *
  * Nothing is configured here: every setting, per project too, is in
  * Settings → doppel.
@@ -38,7 +41,7 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
-import { Dynamic } from "solid-js/web";
+import { Dynamic, Portal } from "solid-js/web";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type { ProjectListItem } from "../stores/projectStore";
@@ -135,6 +138,12 @@ import {
   snoozeDoppelItem,
 } from "../lib/doppel";
 import { writePendingText } from "../lib/sessionReference";
+import {
+  askDoppelRail,
+  doppelChatProject,
+  doppelRailHost,
+  showDoppelProject,
+} from "../lib/doppelSpace";
 import { openSettingsSection } from "../lib/settingsNav";
 import { DoppelFigure } from "./doppel-figure";
 import { DoppelSamples, type DoppelSamplesShown } from "./doppel-samples";
@@ -172,8 +181,6 @@ const NEAR_END_PX = 64;
 const NEAR_TOP_PX = 40;
 /** Messages a page holds. */
 const PAGE = 40;
-/** From this width on, doppel's panel stands beside the conversation. */
-const WIDE_PX = 960;
 
 /** What doppel does, as its panel says it: one line each, in the order the
  *  work goes. Nothing here is a setting; Settings → doppel holds those. */
@@ -1178,7 +1185,7 @@ const Notice: Component<{
 );
 
 /** The chat. `view` is the active project's; `others` are the remaining
- *  projects doppel watches. Exported for tests; mounted inside the popover. */
+ *  projects doppel watches. Exported for tests; mounted in doppel's space. */
 export const DoppelChat: Component<{
   view: DoppelView;
   project: ProjectListItem;
@@ -1230,10 +1237,32 @@ export const DoppelChat: Component<{
     const here = { view: v(), project: props.project };
     return [here, ...(props.others ?? []).filter((o) => o.view.enabled)];
   });
-  /** More than one project talks here, so each message says whose it is. */
+  /** More than one project talks here: the chat can show one alone. */
   const multi = () => sources().length > 1;
   const sourceOf = (s: string) => sources().find((src) => src.view.projectSlug === s);
-  const tag = (s: string) => (multi() ? sourceOf(s)?.project.name : undefined);
+  const viewOf = (s: string) =>
+    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
+  // ── One project alone ────────────────────────────────────────────────
+  // The chat speaks for every project, or shows one of them alone: its
+  // messages, cards and questions, what waits there, and what is written
+  // goes there unless it names another (`lib/doppelSpace.ts`).
+  /** The project shown alone, while doppel speaks for it among others. */
+  const narrowed = createMemo(() => {
+    const only = doppelChatProject();
+    return only !== null && multi() && sourceOf(only) ? only : null;
+  });
+  /** The projects whose conversation is shown. */
+  const shown = createMemo(() => {
+    const only = narrowed();
+    return only ? sources().filter((src) => src.view.projectSlug === only) : sources();
+  });
+  /** The project the conversation is about: the one shown alone, else the
+   *  active one. */
+  const here = () => narrowed() ?? slug();
+  const hereView = () => viewOf(here()) ?? v();
+  /** More than one project's messages are shown, so each says whose it is. */
+  const mixed = () => shown().length > 1;
+  const tag = (s: string) => (mixed() ? sourceOf(s)?.project.name : undefined);
   /** What doppel is doing right now, the active project's work first. */
   const busyAt = createMemo(() => {
     for (const src of sources()) {
@@ -1243,29 +1272,41 @@ export const DoppelChat: Component<{
     return null;
   });
   const busy = () => busyAt()?.activity ?? null;
+  /** What doppel is doing for the projects shown: the conversation's typing line. */
+  const busyHere = createMemo(() => {
+    for (const src of shown()) {
+      const activity = doppelActivity(src.view);
+      if (activity) return activity;
+    }
+    return null;
+  });
   const meter = createMemo(() => doppelMeter(sources().map((s) => s.view)));
-  const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
+  const gettingToKnow = createMemo(() => doppelGettingToKnow(hereView()));
   const receipt = createMemo(() => {
     const names = new Map(sources().map((s) => [s.view.projectSlug, s.project.name]));
     return doppelReceipt(
-      sources().map((s) => s.view),
+      shown().map((s) => s.view),
       now(),
       (slug) => names.get(slug) ?? slug,
     );
   });
 
+  /** Every project's conversation: what is shown, and what waits in each. */
+  const timeline = createMemo(() =>
+    doppelTimeline(
+      sources().map((s) => s.view),
+      older(),
+    ),
+  );
   const rows = createMemo<Row[]>(() => {
-    const seeds: RowSeed[] = [
-      ...doppelTimeline(
-        sources().map((s) => s.view),
-        older(),
-      ),
-    ];
+    const only = narrowed();
+    const seeds: RowSeed[] = only ? timeline().filter((e) => e.slug === only) : [...timeline()];
     // The briefing belongs to when the user came back; the note on cost is
-    // the newest thing until it was read.
+    // the newest thing until it was read. The briefing speaks for every
+    // project, so it waits while one is shown alone.
     const extras: RowSeed[] = [];
     const b = doppelBriefing();
-    if (b) {
+    if (b && !only) {
       extras.push({
         kind: "briefing",
         key: "briefing",
@@ -1275,7 +1316,7 @@ export const DoppelChat: Component<{
       });
     }
     if (introShown) {
-      extras.push({ kind: "intro", key: "intro", atMs: openedAt, slug: slug() });
+      extras.push({ kind: "intro", key: "intro", atMs: openedAt, slug: here() });
     }
     // Questions that block (atMs at the far end) stay last.
     const merged = [...seeds, ...extras].sort((a, b2) => a.atMs - b2.atMs);
@@ -1305,26 +1346,32 @@ export const DoppelChat: Component<{
     });
   });
 
-  const viewOf = (s: string) =>
-    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
   /** The live duty a message is about while it waits for the user. */
-  const owedDuty = (r: Row): DoppelDuty | undefined => {
+  const owedDuty = (r: RowSeed): DoppelDuty | undefined => {
     if (r.kind !== "message") return undefined;
     const duty = doppelMessageDuty(r.message, viewOf(r.slug)?.duties);
     return duty?.nextActor === "developer" ? duty : undefined;
   };
-  /** What still waits for the user, oldest first: pinned above the chat. */
-  const pinned = createMemo(() =>
-    rows().filter(
-      (r) =>
-        (r.kind === "card" && r.item.status === "open") ||
-        r.kind === "checks" ||
-        r.kind === "consent" ||
-        r.kind === "offer" ||
-        r.kind === "situation_question" ||
-        r.kind === "text_approval" ||
-        owedDuty(r) !== undefined,
-    ),
+  /** Whether a row waits for the user. */
+  const waits = (r: RowSeed): boolean =>
+    (r.kind === "card" && r.item.status === "open") ||
+    r.kind === "checks" ||
+    r.kind === "consent" ||
+    r.kind === "offer" ||
+    r.kind === "situation_question" ||
+    r.kind === "text_approval" ||
+    owedDuty(r) !== undefined;
+  /** What still waits for the user where the chat shows, oldest first:
+   *  pinned above the chat. */
+  const pinned = createMemo(() => rows().filter(waits));
+  /** The projects where something waits for the user, shown or not. */
+  const waitingIn = createMemo(
+    () =>
+      new Set(
+        timeline()
+          .filter(waits)
+          .map((e) => e.slug),
+      ),
   );
   const pinTitle = (r: Row): string =>
     r.kind === "card"
@@ -1396,8 +1443,8 @@ export const DoppelChat: Component<{
   // Opening the chat is not reading it. A project counts as seen once its
   // content was on screen: one of its cards or questions, or (when it has
   // none) one of its messages. A card further up than the reader scrolled,
-  // or another project's card the "all projects" switch has not revealed,
-  // was not seen. Without IntersectionObserver (tests, old webviews)
+  // or another project's card while one project is shown alone, was not
+  // seen. Without IntersectionObserver (tests, old webviews)
   // whatever is rendered counts as seen.
   const sawCards = new Map<string, Set<string>>();
   const sawCard = new Set<string>();
@@ -1408,7 +1455,7 @@ export const DoppelChat: Component<{
     flushQueued = false;
     for (const s of due) {
       const view = viewOf(s);
-      const hasCards = pinned().some((r) => r.slug === s);
+      const hasCards = waitingIn().has(s);
       if (!view || (hasCards && !sawCard.has(s))) continue;
       // Once per opening, and again for whatever arrives while it is open.
       if (marked.has(s) && view.unseen === 0) continue;
@@ -1488,18 +1535,18 @@ export const DoppelChat: Component<{
     ].map((m) => m.seq);
     return seqs.length > 0 ? Math.min(...seqs) : 0;
   };
-  /** Every project's conversation is shown from its first message. */
+  /** Every shown project's conversation is shown from its first message. */
   const atStart = () =>
-    sources().every((src) => {
+    shown().every((src) => {
       const s = src.view.projectSlug;
       return startOf()[s] === true || oldestSeq(s) === 0;
     });
   let loadingOlder = false;
-  /** The page before what is shown, for each project that has more; the
-   *  reader stays where they were. */
+  /** The page before what is shown, for each shown project that has more;
+   *  the reader stays where they were. */
   const loadOlder = async () => {
     if (loadingOlder) return;
-    const due = sources()
+    const due = shown()
       .map((src) => src.view.projectSlug)
       .filter((s) => startOf()[s] !== true && oldestSeq(s) > 0)
       .map((s) => [s, oldestSeq(s)] as const);
@@ -1630,9 +1677,34 @@ export const DoppelChat: Component<{
   });
   createEffect(
     on(
-      () => [rows().length, outgoing(), sending(), busy()?.kind] as const,
+      () => [rows().length, outgoing(), sending(), busyHere()?.kind] as const,
       () => {
         if (atEnd()) queueMicrotask(() => toEnd());
+      },
+      { defer: true },
+    ),
+  );
+  /** Older pages, a few at most, while the conversation does not fill the
+   *  box: there is no scrolling up to load them then. */
+  const fillUp = async () => {
+    for (let i = 0; i < 4; i++) {
+      const box = scroller;
+      if (!box || box.scrollHeight - box.clientHeight >= NEAR_TOP_PX || atStart()) return;
+      await loadOlder();
+    }
+  };
+  /** Read from the newest message, the way the chat opens. */
+  const readFromEnd = () => {
+    toEnd();
+    void fillUp();
+  };
+  // Another project shown alone, or every project again.
+  createEffect(
+    on(
+      narrowed,
+      () => {
+        setPinIndex(0);
+        queueMicrotask(readFromEnd);
       },
       { defer: true },
     ),
@@ -1701,7 +1773,7 @@ export const DoppelChat: Component<{
   };
   /** Where what is written goes: see `doppelDestination`. */
   const destination = (text: string) =>
-    doppelDestination({ text, reply: replying(), active: slug(), projects: projects() });
+    doppelDestination({ text, reply: replying(), active: here(), projects: projects() });
   /** The line above the message box. */
   const toLine = () => {
     const to = destination(draft());
@@ -1734,6 +1806,9 @@ export const DoppelChat: Component<{
           ? { seq: answering.seq }
           : { itemId: answering.itemId }
         : undefined;
+    // Written to another project than the one shown alone: that one is
+    // shown now, so the answer is not out of sight.
+    if (narrowed() !== null && to !== narrowed()) showDoppelProject(to);
     setOutgoing({ text, to, afterSeq: lastSeq(to) });
     setDraft("");
     setReplying(null);
@@ -1751,7 +1826,7 @@ export const DoppelChat: Component<{
         setDraft(text);
         if (!replying()) setReplying(answering);
       } else setDoppelDraft(from, text);
-      const name = to === slug() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
+      const name = to === here() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
       setHint(`${name}${doppelSkipLabel(skip)}`);
     }
   };
@@ -1761,7 +1836,7 @@ export const DoppelChat: Component<{
     if (at) return `${multi() ? `${at.project.name} · ` : ""}${doppelActivityPhrase(at.activity)}`;
     return multi() ? `watching ${sources().length} projects` : doppelStatusLine(v());
   };
-  const paused = () => v().paused || v().projectConfig?.paused === true;
+  const paused = () => hereView().paused || hereView().projectConfig?.paused === true;
 
   // Rows are looked up by key, so a row keeps its element (and a card its
   // unfolded details) while the conversation around it changes.
@@ -1790,7 +1865,7 @@ export const DoppelChat: Component<{
           data-kind={row().kind}
         >
           {/* Whose message it is, where the project changes: one chat speaks for every project. */}
-          <Show when={row().tag && multi() && src()}>
+          <Show when={row().tag && mixed() && src()}>
             {(s) => (
               <p
                 class="mb-1 flex items-center gap-1 text-[11px] font-medium text-foreground-subtle"
@@ -2232,16 +2307,12 @@ export const DoppelChat: Component<{
     <Show when={rowByKey().get(key)}>{(row) => <RowView row={row()} />}</Show>
   );
 
-  // ── The space's width ──────────────────────────────────────────────
-  // Wide enough, doppel's panel stands beside the conversation; narrower,
-  // a header and the pinned line take its place.
-  const [wide, setWide] = createSignal(false);
-  const measure = (el: HTMLElement) => {
-    if (typeof ResizeObserver !== "function") return;
-    const observer = new ResizeObserver(() => setWide(el.clientWidth >= WIDE_PX));
-    observer.observe(el);
-    onCleanup(() => observer.disconnect());
-  };
+  // ── doppel's panel ─────────────────────────────────────────────────
+  // It takes the left sidebar while the chat is shown; with the sidebar
+  // collapsed or hidden there is no room for it, and a header and the
+  // pinned line take its place.
+  onMount(() => onCleanup(askDoppelRail()));
+  const railed = () => doppelRailHost() !== null;
 
   /** Bring a row into view, from the panel's list of what waits. */
   const showRow = (key: string) => {
@@ -2251,20 +2322,30 @@ export const DoppelChat: Component<{
     }
   };
 
-  /** A click on a project in the panel: what is written next goes there. */
-  const addressProject = (to: string) => {
-    const rest = draft().replace(/^\s*@[\w.-]*\s*/, "");
-    const text = `@${to} ${rest}`;
+  /** Show one project alone, or every project with `null`: from the
+   *  panel's projects or the header's menu. An answer to another project's
+   *  message is no longer one. */
+  const showProject = (only: string | null) => {
     const answering = replying();
-    if (answering && answering.slug !== to) setReplying(null);
-    setDraft(text);
-    setCaret(text.length);
-    setMentionClosed(true);
-    queueMicrotask(() => {
-      composer?.focus();
-      composer?.setSelectionRange(text.length, text.length);
-    });
+    if (only !== null && answering && answering.slug !== only) setReplying(null);
+    showDoppelProject(only);
   };
+  const narrowedProject = () => {
+    const only = narrowed();
+    return only ? sourceOf(only)?.project : undefined;
+  };
+  /** A project's mark, in its colour: in a column of marks, or `inline`
+   *  beside its name. */
+  const Sigil = (p: { project: ProjectListItem; inline?: boolean }) => (
+    <span
+      class="shrink-0 text-center font-mono font-semibold"
+      classList={{ "w-4": !p.inline }}
+      style={{ color: p.project.color }}
+      aria-hidden="true"
+    >
+      {p.project.sigil}
+    </span>
+  );
 
   const presence = () => doppelPresence(v());
   const faceMood = () => doppelMood(presence(), busy(), { activityFirst: true });
@@ -2288,14 +2369,13 @@ export const DoppelChat: Component<{
 
   return (
     <div
-      ref={measure}
       class="doppel-chat flex h-full w-full text-[14px]"
       data-testid="doppel-panel"
       data-project={props.project.slug}
-      data-wide={wide() ? "" : undefined}
+      data-rail={railed() ? "" : undefined}
     >
       <div class="flex min-w-0 flex-1 flex-col">
-        <Show when={!wide()}>
+        <Show when={!railed()}>
           <header class="flex shrink-0 items-center gap-3 border-b border-border-subtle px-4 py-2.5">
             <span
               class="grid size-10 shrink-0 place-items-center text-foreground"
@@ -2321,6 +2401,58 @@ export const DoppelChat: Component<{
                 <Elapsed />
               </p>
             </div>
+            {/* Which projects the chat shows, where the sidebar has no room
+                for doppel's panel. */}
+            <Show when={multi()}>
+              <DropdownMenu placement="bottom-end">
+                <DropdownMenuTrigger
+                  as="button"
+                  type="button"
+                  class="flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 rounded-md px-2 text-[12.5px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring"
+                  aria-label="Projects shown"
+                  data-testid="doppel-shown"
+                >
+                  <Show
+                    when={narrowedProject()}
+                    fallback={<span class="truncate">All projects</span>}
+                  >
+                    {(p) => (
+                      <>
+                        <Sigil project={p()} inline />
+                        <span class="truncate text-foreground">{p().name}</span>
+                      </>
+                    )}
+                  </Show>
+                  <ChevronDownIcon class="size-3.5 shrink-0" />
+                </DropdownMenuTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuContent class="ui-sans min-w-48">
+                    <DropdownMenuItem class="text-[13px]" onSelect={() => showProject(null)}>
+                      <span class="w-4 shrink-0" aria-hidden="true" />
+                      <span class="min-w-0 flex-1 truncate">All projects</span>
+                      <Show when={narrowed() === null}>
+                        <CheckIcon class="size-3.5" />
+                      </Show>
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <For each={sources()}>
+                      {(src) => (
+                        <DropdownMenuItem
+                          class="text-[13px]"
+                          onSelect={() => showProject(src.project.slug)}
+                        >
+                          <Sigil project={src.project} />
+                          <span class="min-w-0 flex-1 truncate">{src.project.name}</span>
+                          <Show when={narrowed() === src.project.slug}>
+                            <CheckIcon class="size-3.5" />
+                          </Show>
+                        </DropdownMenuItem>
+                      )}
+                    </For>
+                  </DropdownMenuContent>
+                </DropdownMenuPortal>
+              </DropdownMenu>
+            </Show>
             <SettingsButton />
           </header>
 
@@ -2349,6 +2481,30 @@ export const DoppelChat: Component<{
           </Show>
         </Show>
 
+        {/* One project shown alone, said over the conversation where the
+            panel in the sidebar picked it (without it, the header's menu
+            says it). */}
+        <Show when={railed() && narrowedProject()}>
+          {(p) => (
+            <p
+              class="flex shrink-0 items-center justify-center gap-1.5 border-b border-border-subtle px-4 py-1.5 text-[12px] text-muted-foreground"
+              data-testid="doppel-narrowed"
+            >
+              <Sigil project={p()} inline />
+              <span class="min-w-0 truncate">Only {p().name}</span>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                class={`shrink-0 ${LINK}`}
+                data-testid="doppel-show-all"
+                onClick={() => showProject(null)}
+              >
+                Show all projects
+              </button>
+            </p>
+          )}
+        </Show>
+
         <div class="relative min-h-0 flex-1">
           <div
             ref={(el) => (scroller = el)}
@@ -2365,7 +2521,7 @@ export const DoppelChat: Component<{
                 class="flex h-full flex-col items-center justify-center gap-3 px-8 text-center"
                 data-testid="doppel-empty-chat"
               >
-                <Show when={!wide()}>
+                <Show when={!railed()}>
                   <DoppelFigure class="w-20 text-foreground" depth={3} mood="idle" still />
                 </Show>
                 <p class="max-w-[340px] text-[14px] leading-relaxed text-muted-foreground">
@@ -2392,7 +2548,7 @@ export const DoppelChat: Component<{
                     </li>
                   )}
                 </Show>
-                <Show when={sending() || busy()}>
+                <Show when={sending() || busyHere()}>
                   <li
                     class="doppel-row mt-3 flex items-end gap-1.5"
                     data-arrived=""
@@ -2409,50 +2565,53 @@ export const DoppelChat: Component<{
                       </span>
                     </span>
                     <span class="mb-2 min-w-0 truncate text-[12px] text-muted-foreground">
-                      {sending() || !busy() ? "answering…" : doppelActivityPhrase(busy()!)}
+                      {sending() || !busyHere() ? "answering…" : doppelActivityPhrase(busyHere()!)}
                     </span>
                   </li>
                 </Show>
               </ol>
 
-              {/* What "nothing needs you" covers, and what doppel could not see. */}
-              <Show when={pinned().length === 0}>
-                <div
-                  ref={(el) => {
-                    // Nothing waits: there is nothing further up to miss, so
-                    // showing this is seeing the project.
-                    if (!observer) saw(slug(), {});
-                    else {
-                      observed.set(el, { slug: slug() });
-                      observer.observe(el);
-                    }
-                  }}
-                  class="mt-4 space-y-0.5 pb-1"
-                  data-testid="doppel-empty"
-                >
-                  <Show when={paused()}>
-                    <Notice testId="doppel-paused">
-                      Paused for this project ·{" "}
-                      <button type="button" class={LINK} onClick={openDoppelSettings}>
-                        resume in settings
-                      </button>
-                    </Notice>
-                  </Show>
-                  <Show when={gettingToKnow()}>
-                    {(line) => (
-                      <div
-                        data-testid="doppel-getting-to-know"
-                        data-state={doppelHydration(v().knowledge).state}
-                      >
-                        <Notice>{line()}</Notice>
-                      </div>
-                    )}
-                  </Show>
-                  <Notice testId="doppel-receipt">{receipt().line}</Notice>
-                  <Show when={receipt().blind}>
-                    {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
-                  </Show>
-                </div>
+              {/* What "nothing needs you" covers, and what doppel could not see.
+                  Keyed by the project it is about, which seeing it marks. */}
+              <Show when={pinned().length === 0 && here()} keyed>
+                {(about) => (
+                  <div
+                    ref={(el) => {
+                      // Nothing waits: there is nothing further up to miss, so
+                      // showing this is seeing the project.
+                      if (!observer) saw(about, {});
+                      else {
+                        observed.set(el, { slug: about });
+                        observer.observe(el);
+                      }
+                    }}
+                    class="mt-4 space-y-0.5 pb-1"
+                    data-testid="doppel-empty"
+                  >
+                    <Show when={paused()}>
+                      <Notice testId="doppel-paused">
+                        Paused for this project ·{" "}
+                        <button type="button" class={LINK} onClick={openDoppelSettings}>
+                          resume in settings
+                        </button>
+                      </Notice>
+                    </Show>
+                    <Show when={gettingToKnow()}>
+                      {(line) => (
+                        <div
+                          data-testid="doppel-getting-to-know"
+                          data-state={doppelHydration(hereView().knowledge).state}
+                        >
+                          <Notice>{line()}</Notice>
+                        </div>
+                      )}
+                    </Show>
+                    <Notice testId="doppel-receipt">{receipt().line}</Notice>
+                    <Show when={receipt().blind}>
+                      {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
+                    </Show>
+                  </div>
+                )}
               </Show>
             </div>
           </div>
@@ -2684,129 +2843,178 @@ export const DoppelChat: Component<{
         </footer>
       </div>
 
-      {/* doppel itself, beside the conversation: large and alive, what waits
-          for you, whom it speaks for, and what it does. */}
-      <Show when={wide()}>
-        <aside
-          class="flex w-[300px] shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
-          aria-label="About doppel"
-          data-testid="doppel-rail"
-        >
-          <div class="relative flex flex-col items-center px-6 pb-6 pt-9 text-center">
-            <SettingsButton class="absolute right-3 top-3" />
-            <div
-              class="text-foreground transition-opacity duration-300"
-              classList={{ "opacity-60": presence() === "paused" }}
-              data-testid="doppel-face"
-              data-presence={presence()}
-              aria-hidden="true"
+      {/* doppel itself, in the sidebar: large and alive, what waits for you,
+          whom it speaks for, and what it does. The portal's own box takes no
+          room, so the panel fills the sidebar's column. */}
+      <Show when={doppelRailHost()}>
+        {(host) => (
+          <Portal
+            mount={host()}
+            ref={(box: HTMLDivElement) => {
+              box.style.display = "contents";
+            }}
+          >
+            <aside
+              class="doppel-rail flex min-h-0 flex-1 flex-col overflow-y-auto"
+              aria-label="About doppel"
+              data-testid="doppel-rail"
             >
-              <DoppelFigure class="w-[176px]" stage depth={4} mood={faceMood()} reacts />
-            </div>
-            <p class="mt-3 flex items-center gap-2">
-              <span class="text-[26px] font-semibold leading-none tracking-[-0.02em] text-foreground">
-                doppel
-              </span>
-              <DoppelPreviewTag />
-            </p>
-            <p
-              class="mt-2 flex min-w-0 max-w-full items-center justify-center gap-1.5 text-[13px] text-muted-foreground"
-              aria-live="polite"
-            >
-              <span class="min-w-0 truncate" data-testid="doppel-status">
-                {statusLine()}
-              </span>
-              <Elapsed />
-            </p>
-          </div>
+              <div class="relative flex flex-col items-center px-6 pb-6 pt-9 text-center">
+                <SettingsButton class="absolute right-3 top-3" />
+                <div
+                  class="max-w-full text-foreground transition-opacity duration-300"
+                  classList={{ "opacity-60": presence() === "paused" }}
+                  data-testid="doppel-face"
+                  data-presence={presence()}
+                  aria-hidden="true"
+                >
+                  <DoppelFigure
+                    class="w-[176px] max-w-full"
+                    stage
+                    depth={4}
+                    mood={faceMood()}
+                    reacts
+                  />
+                </div>
+                <p class="mt-3 flex items-center gap-2">
+                  <span class="text-[26px] font-semibold leading-none tracking-[-0.02em] text-foreground">
+                    doppel
+                  </span>
+                  <DoppelPreviewTag />
+                </p>
+                <p
+                  class="mt-2 flex min-w-0 max-w-full items-center justify-center gap-1.5 text-[13px] text-muted-foreground"
+                  aria-live="polite"
+                >
+                  <span class="min-w-0 truncate" data-testid="doppel-status">
+                    {statusLine()}
+                  </span>
+                  <Elapsed />
+                </p>
+              </div>
 
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-needs">
-            <h3 class="flex items-center gap-2 text-[12.5px] font-medium text-muted-foreground">
-              Needs you
-              <Show when={pinned().length > 0}>
-                <span class="rounded-md bg-selected px-1.5 py-px text-[11px] tabular-nums text-foreground">
-                  {pinned().length}
-                </span>
-              </Show>
-            </h3>
-            <Show
-              when={pinned().length > 0}
-              fallback={<p class="mt-1.5 text-[13px] text-foreground-subtle">Nothing right now.</p>}
-            >
-              <ul class="-mx-2 mt-1.5 space-y-px">
-                <For each={pinned()}>
-                  {(r) => (
+              <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-needs">
+                <h3 class="flex items-center gap-2 text-[12.5px] font-medium text-muted-foreground">
+                  Needs you
+                  <Show when={pinned().length > 0}>
+                    <span class="rounded-md bg-selected px-1.5 py-px text-[11px] tabular-nums text-foreground">
+                      {pinned().length}
+                    </span>
+                  </Show>
+                </h3>
+                <Show
+                  when={pinned().length > 0}
+                  fallback={
+                    <p class="mt-1.5 text-[13px] text-foreground-subtle">Nothing right now.</p>
+                  }
+                >
+                  <ul class="-mx-2 mt-1.5 space-y-px">
+                    <For each={pinned()}>
+                      {(r) => (
+                        <li>
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
+                            data-testid="doppel-needs-item"
+                            onClick={() => showRow(r.key)}
+                          >
+                            <span
+                              class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
+                              style={{ color: sourceOf(r.slug)?.project.color }}
+                              aria-hidden="true"
+                            >
+                              {sourceOf(r.slug)?.project.sigil}
+                            </span>
+                            <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                          </button>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </section>
+
+              {/* The projects doppel speaks for. With more than one, a click
+                  shows that project alone, and again (or All projects) every
+                  project. */}
+              <section
+                class="border-t border-border-subtle px-5 py-4"
+                data-testid="doppel-projects"
+              >
+                <h3 class="text-[12.5px] font-medium text-muted-foreground">Projects</h3>
+                <ul class="-mx-2 mt-1.5 space-y-px">
+                  <Show when={multi()}>
                     <li>
                       <button
                         type="button"
-                        class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
-                        data-testid="doppel-needs-item"
-                        onClick={() => showRow(r.key)}
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover focus-ring"
+                        classList={{ "bg-selected": narrowed() === null }}
+                        aria-pressed={narrowed() === null}
+                        data-testid="doppel-project-all"
+                        onClick={() => showProject(null)}
                       >
-                        <span
-                          class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
-                          style={{ color: sourceOf(r.slug)?.project.color }}
-                          aria-hidden="true"
-                        >
-                          {sourceOf(r.slug)?.project.sigil}
-                        </span>
-                        <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                        <span class="w-4 shrink-0" aria-hidden="true" />
+                        All projects
                       </button>
                     </li>
-                  )}
-                </For>
-              </ul>
-            </Show>
-          </section>
+                  </Show>
+                  <For each={sources()}>
+                    {(src) => (
+                      <li>
+                        <Dynamic
+                          component={multi() ? "button" : "div"}
+                          type={multi() ? "button" : undefined}
+                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
+                          classList={{
+                            "hover:bg-hover focus-ring": multi(),
+                            "bg-selected": narrowed() === src.project.slug,
+                          }}
+                          aria-pressed={multi() ? narrowed() === src.project.slug : undefined}
+                          title={multi() ? `Show only ${src.project.name}` : undefined}
+                          data-testid="doppel-project"
+                          data-project={src.project.slug}
+                          onClick={
+                            multi()
+                              ? () =>
+                                  showProject(
+                                    narrowed() === src.project.slug ? null : src.project.slug,
+                                  )
+                              : undefined
+                          }
+                        >
+                          <Sigil project={src.project} />
+                          <span class="min-w-0 truncate text-foreground">{src.project.name}</span>
+                          <span class="ml-auto min-w-0 shrink truncate pl-2 text-[12px] text-muted-foreground">
+                            {doppelStatusLine(src.view)}
+                          </span>
+                        </Dynamic>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </section>
 
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-projects">
-            <h3 class="text-[12.5px] font-medium text-muted-foreground">Projects</h3>
-            <ul class="-mx-2 mt-1.5 space-y-px">
-              <For each={sources()}>
-                {(src) => (
-                  <li>
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] hover:bg-hover focus-ring"
-                      title={`Write to doppel about ${src.project.name}`}
-                      data-testid="doppel-project"
-                      data-project={src.project.slug}
-                      onClick={() => addressProject(src.project.slug)}
-                    >
-                      <span
-                        class="w-4 shrink-0 text-center font-mono font-semibold"
-                        style={{ color: src.project.color }}
-                        aria-hidden="true"
-                      >
-                        {src.project.sigil}
-                      </span>
-                      <span class="min-w-0 truncate text-foreground">{src.project.name}</span>
-                      <span class="ml-auto min-w-0 shrink truncate pl-2 text-[12px] text-muted-foreground">
-                        {doppelStatusLine(src.view)}
-                      </span>
-                    </button>
-                  </li>
-                )}
-              </For>
-            </ul>
-          </section>
-
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-abilities">
-            <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
-            <dl class="mt-2.5 space-y-3">
-              <For each={DOPPEL_ABILITIES}>
-                {(a) => (
-                  <div>
-                    <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
-                    <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
-                      {a.how}
-                    </dd>
-                  </div>
-                )}
-              </For>
-            </dl>
-          </section>
-        </aside>
+              <section
+                class="border-t border-border-subtle px-5 py-4"
+                data-testid="doppel-abilities"
+              >
+                <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
+                <dl class="mt-2.5 space-y-3">
+                  <For each={DOPPEL_ABILITIES}>
+                    {(a) => (
+                      <div>
+                        <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
+                        <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
+                          {a.how}
+                        </dd>
+                      </div>
+                    )}
+                  </For>
+                </dl>
+              </section>
+            </aside>
+          </Portal>
+        )}
       </Show>
     </div>
   );

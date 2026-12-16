@@ -35,7 +35,7 @@ import {
   setFocusedPaneId,
 } from "../stores/runtimeLayoutStore";
 import { terminalStore } from "../stores/terminalStore";
-import { closeDoppelInbox } from "./doppelSpace";
+import { closeDoppelInbox, showDoppelProject } from "./doppelSpace";
 import { activateView } from "./viewActivation";
 
 export type DoppelItemKind = "loose_end" | "gap" | "risk" | "next";
@@ -1348,9 +1348,11 @@ export function doppelItemForSession(
 export {
   type DoppelInboxState,
   closeDoppelInbox,
+  doppelChatProject,
   doppelInbox,
   doppelSpaceOpen,
   openDoppelInbox,
+  showDoppelProject,
   toggleDoppelInbox,
 } from "./doppelSpace";
 
@@ -3568,6 +3570,7 @@ export function doppelDay(atMs: number, now: number): string {
 export function __resetDoppelForTests(): void {
   setViews(reconcile({}));
   closeDoppelInbox();
+  showDoppelProject(null);
   setReaction(null);
   setBriefingSignal(null);
   memoryFlags.clear();

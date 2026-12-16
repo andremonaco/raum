@@ -11,9 +11,11 @@
 //!
 //! A message's ingest ([`effects_from_ingest`]) turns what the developer
 //! asked for into effects; the confirmation rule ([`needs_confirmation`])
-//! makes starting work, deleting a note and anything pasted or answering
-//! outside text wait for a click; everything else the developer typed
-//! applies at once with a receipt and Undo;
+//! makes deleting a note and anything pasted or answering outside text
+//! wait for a click; everything else the developer typed applies at once,
+//! with a receipt and Undo where there is something to undo. Work they
+//! asked for (a start, work in several projects) is committed first and
+//! started by the caller right after ([`Effect::after_commit`]);
 //! [`apply`] and [`undo`] change the in-memory ledger the caller commits;
 //! the wording ([`receipt_lines`], [`question_text`], [`view`]) is made
 //! from the stored effect only.
@@ -38,8 +40,8 @@ pub use apply::{
     TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, slot_missing, undo, writes_config,
 };
 pub use ingest::{
-    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
-    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, WEB_MODE, effects_from_ingest,
+    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, EVERYWHERE, IngestFacts, IngestResult,
+    MAX_DUE_DAYS, NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, WEB_MODE, effects_from_ingest,
     looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
@@ -119,6 +121,25 @@ pub enum Effect {
         item_id: String,
         mode: EscalationMode,
     },
+    /// A piece of work for several projects at once (one message under
+    /// `@all`, or one that says it is meant for every project): a card in
+    /// each and, with `mode`, the start they asked for. Code makes them
+    /// after the turn is committed ([`Self::after_commit`]); `projects` are
+    /// picked by code from where doppel is on, the message's own first.
+    Tasks {
+        title: String,
+        why: String,
+        prompt: String,
+        mode: Option<EscalationMode>,
+        projects: Vec<ProjectRef>,
+    },
+    /// The developer asked doppel to work on dependency updates now: in each
+    /// of `projects`, code starts a fix (or an investigation) of every update
+    /// doppel follows that one settles, after the turn is committed.
+    Updates {
+        mode: EscalationMode,
+        projects: Vec<ProjectRef>,
+    },
     Ask {
         capability: Capability,
         scope: MessageScope,
@@ -192,6 +213,8 @@ impl Effect {
             Self::Unrule { .. } => "unrule",
             Self::Task { .. } => "task",
             Self::Start { .. } => "start",
+            Self::Tasks { .. } => "tasks",
+            Self::Updates { .. } => "updates",
             Self::Ask { .. } => "ask",
             Self::WebOff { .. } => "web_off",
             Self::Verdict { .. } => "verdict",
@@ -213,6 +236,24 @@ impl Effect {
             _ => None,
         }
     }
+
+    /// Is it carried out after the turn is committed (a start, work in
+    /// several projects)? Committed first, so a crash can lose it but never
+    /// do it twice.
+    #[must_use]
+    pub fn after_commit(&self) -> bool {
+        matches!(
+            self,
+            Self::Start { .. } | Self::Tasks { .. } | Self::Updates { .. }
+        )
+    }
+}
+
+/// A project an effect names: its slug, and its name as the chat says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub slug: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

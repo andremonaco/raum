@@ -128,7 +128,7 @@ export const DoppelToast: Component<{ pick: DoppelToastPick; toastId: string }> 
     props.pick.kind === "item" ? props.pick.item.title : gist(props.pick.message.text);
 
   const open = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: { project: slug() } });
     toast.dismiss(props.toastId);
   };
 
@@ -207,7 +207,7 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
 ) => {
   const away = () => doppelBriefingLines(props.briefing, nameOf).away;
   const open = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: "all" });
     toast.dismiss(props.toastId);
   };
   return (
@@ -266,7 +266,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
   };
   const found = () => open().length;
   const openInbox = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: { project: props.slug } });
     toast.dismiss(props.toastId);
   };
   return (

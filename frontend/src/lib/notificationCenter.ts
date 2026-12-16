@@ -954,7 +954,7 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     });
     // doppel's banners name a project, not a session: they open the chat, which speaks for every project.
     const doppelSlug = doppelBannerProject(sessionId);
-    if (doppelSlug) openDoppelInbox();
+    if (doppelSlug) openDoppelInbox({ about: { project: doppelSlug } });
     else focusSession(sessionId);
   });
 

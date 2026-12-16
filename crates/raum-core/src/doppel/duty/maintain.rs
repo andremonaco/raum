@@ -763,6 +763,12 @@ pub fn belongs_to_batch(duty: &Duty, pr: Option<&UpdatePr>, now_ms: u64) -> bool
 pub const FOLDED: &str = "Followed with the project's other dependency updates.";
 
 /// The developer holds it until it changes (a new head, a fixed version).
+/// The developer put it on hold ([`hold`]), and nothing new joined it.
+#[must_use]
+pub fn held(duty: &Duty) -> bool {
+    duty.step == STEP_HELD
+}
+
 pub fn hold(duty: &mut Duty) {
     if batch::is_batch(duty) {
         return batch::hold(duty);

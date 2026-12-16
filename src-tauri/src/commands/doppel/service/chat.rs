@@ -13,6 +13,10 @@
 //! No model output grants a permission here: the ingestion can only ask
 //! doppel to ask again (`take_back`, which lowers `auto` to `ask` and never
 //! raises `off`), and the answering run may only keep `know` and `probe`.
+//! Work the developer typed themself (a fix, an investigation, work in
+//! every project, their dependency updates) is their click: committed
+//! with the turn, then started (`start_committed`); what was pasted or
+//! answers outside text asks first.
 
 use std::future::Future;
 
@@ -24,8 +28,8 @@ use raum_core::doppel::chat_prompt::{
 use raum_core::doppel::context::gather_context;
 use raum_core::doppel::duty::work;
 use raum_core::doppel::effects::{
-    ApplyCtx, Choice, EffectView, IngestFacts, VerdictKind, apply_all, effects_from_ingest,
-    looks_pasted, question_text, receipt_lines, writes_config,
+    ApplyCtx, Choice, EffectView, IngestFacts, ProjectRef, VerdictKind, apply_all,
+    effects_from_ingest, looks_pasted, question_text, receipt_lines, writes_config,
 };
 use raum_core::doppel::knowledge::Probe;
 use raum_core::doppel::prompt::held_back;
@@ -228,6 +232,28 @@ impl<R: Runtime> ChatEnv for AppEnv<R> {
         let (env, svc, slug, effect) =
             (self.clone(), svc.clone(), slug.to_string(), effect.clone());
         async move {
+            match &effect.effect {
+                Effect::Tasks {
+                    title,
+                    why,
+                    prompt,
+                    mode,
+                    projects,
+                } => {
+                    let task = super::asked::Task {
+                        title,
+                        why,
+                        prompt,
+                        mode: *mode,
+                        message_seq: effect.message_seq,
+                    };
+                    return super::asked::tasks(&env.app, &svc, &task, projects).await;
+                }
+                Effect::Updates { mode, projects } => {
+                    return super::asked::updates(&env.app, &svc, *mode, projects).await;
+                }
+                _ => {}
+            }
             let Some((item, mode)) = start else {
                 return Err("there is nothing to start".to_string());
             };
@@ -309,10 +335,13 @@ impl<R: Runtime> AppEnv<R> {
 }
 
 /// How far an ingestion got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Ingested {
-    /// Committed (now or before): read the message's state again.
-    Committed,
+    /// Committed (now or before): start what it committed now that the
+    /// developer typed themself (none when it was committed before: a
+    /// start is lost to a crash, never made twice), then read the message's
+    /// state again.
+    Committed(Vec<MessageEffect>),
     /// The run failed and that is committed: answer anyway.
     RunFailed,
     /// Nothing more to do in this turn.
@@ -333,6 +362,8 @@ struct IngestPrep {
     situation: Situation,
     offset_min: i32,
     about: Option<String>,
+    /// Every project doppel is on: where work meant for all of them goes.
+    projects: Vec<ProjectRef>,
     /// The project's model and checks, read with the situation (empty under
     /// all projects): what a note and `wrong` are checked against. The commit applies them to the ledger loaded then.
     understanding: Understanding,
@@ -795,7 +826,9 @@ impl DoppelService {
                 Some(IngestState::Pending) if !ingested => {
                     ingested = true;
                     match self.ingest(env, slug, &message).await {
-                        Ingested::Committed => {}
+                        Ingested::Committed(to_start) => {
+                            self.start_committed(env, slug, &to_start).await;
+                        }
                         Ingested::RunFailed => {
                             self.answer(env, slug, &message, true).await;
                             return;
@@ -912,6 +945,15 @@ impl DoppelService {
             MessageScope::All => (Understanding::default(), Vec::new()),
         };
         let entries = offered_entries(&understanding, &message.text);
+        let projects = env.with_state(|state| {
+            DoppelService::active_projects_in(state)
+                .into_iter()
+                .map(|(slug, _, _)| ProjectRef {
+                    name: project_name(&state.config_store, &slug),
+                    slug,
+                })
+                .collect::<Vec<_>>()
+        });
         let today = today_line(now, offset_min);
         let prompt = build_ingest_prompt(&IngestInput {
             project_name: &project.name,
@@ -958,6 +1000,7 @@ impl DoppelService {
             situation: ledger.situation,
             offset_min,
             about,
+            projects,
             understanding,
             probes,
             answered_duty: answered_duty.filter(|_| card_is_none).map(|d| d.id),
@@ -1016,7 +1059,9 @@ impl DoppelService {
         let facts = IngestFacts {
             message_seq: message.seq,
             scope: message.scope,
+            project_slug: slug,
             project_name: &prep.project_name,
+            projects: &prep.projects,
             pasted: prep.pasted,
             certainty: message.reply_certainty,
             answered_card: prep.card.as_ref(),
@@ -1062,6 +1107,19 @@ impl DoppelService {
                     {
                         ledger.keep_asking.push(capability.key().to_string());
                     }
+                    // An investigation they typed is their own click, as on
+                    // the card: trust counts it.
+                    if let (
+                        EffectState::Applied,
+                        Effect::Start {
+                            item_id,
+                            mode: EscalationMode::Research,
+                        },
+                    ) = (e.state, &e.effect)
+                        && let Some(item) = ledger.item_mut(item_id)
+                    {
+                        item.research_requested = true;
+                    }
                 }
                 let mut record = record;
                 record.outcome = if effects.iter().any(|e| e.state == EffectState::Applied) {
@@ -1092,9 +1150,9 @@ impl DoppelService {
                     env.with_state(|s| self.write_owed(&s.config_store, slug, &effects));
                     env.changed(slug);
                 }
-                Ingested::Committed
+                Ingested::Committed(effects)
             }
-            Ok(TurnWritten::Already) => Ingested::Committed,
+            Ok(TurnWritten::Already) => Ingested::Committed(Vec::new()),
             Err(TurnFailed { error, mut effects }) => {
                 warn!(project = slug, error = %error, "doppel: a message's changes could not be saved");
                 effects::mark_failed(&mut effects, &error, now_ms());
@@ -1247,7 +1305,7 @@ impl DoppelService {
                     Ingested::Stopped
                 }
             }
-            Ok(TurnWritten::Already) => Ingested::Committed,
+            Ok(TurnWritten::Already) => Ingested::Committed(Vec::new()),
             Err(TurnFailed { error, .. }) => {
                 warn!(project = slug, error = %error, "doppel: a message's failure could not be saved");
                 Ingested::Stopped
@@ -1727,15 +1785,30 @@ impl DoppelService {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))?
         };
-        if answered.state == EffectState::Applied && matches!(answered.effect, Effect::Start { .. })
-        {
-            if let Err(why) = env.start(self, slug, &answered).await {
-                warn!(project = slug, error = %why, "doppel: a start the developer accepted did not happen");
-                self.start_failed(slug, &answered, &why);
+        self.start_committed(env, slug, std::slice::from_ref(&answered))
+            .await;
+        self.effect_view(env, slug, id)
+    }
+
+    /// Start what a committed turn or answer asked for ([`Effect::after_commit`]):
+    /// a start, work in several projects, dependency updates. Each one that
+    /// does not happen is marked failed with the reason.
+    pub(super) async fn start_committed<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        effects: &[MessageEffect],
+    ) {
+        for e in effects {
+            if e.state != EffectState::Applied || !e.effect.after_commit() {
+                continue;
+            }
+            if let Err(why) = env.start(self, slug, e).await {
+                warn!(project = slug, error = %why, "doppel: work the developer asked for did not start");
+                self.start_failed(slug, e, &why);
                 env.changed(slug);
             }
         }
-        self.effect_view(env, slug, id)
     }
 
     /// [`Self::confirm`] up to the start: under the io lock the effect is

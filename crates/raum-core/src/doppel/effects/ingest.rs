@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS, PASTED_LINES, VerdictKind,
-    rule_text, watch_of,
+    Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS, PASTED_LINES, ProjectRef,
+    VerdictKind, rule_text, watch_of,
 };
 use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::ledger::{MAX_PROMPT_CHARS, MAX_WHY_CHARS, clip, title_key};
@@ -34,8 +34,6 @@ pub const MAX_DUE_DAYS: i64 = 400;
 
 /// What a task says it is for when the developer did not say.
 pub const ASKED_IN_THE_CHAT: &str = "You asked for this in the chat.";
-pub const TASKS_NEED_A_PROJECT: &str =
-    "Tasks need a project: start the message with @ and its name.";
 pub const ONE_PROJECT: &str = "This is about one project: start the message with @ and its name.";
 pub const NO_DATE: &str = "Not saved: I could not tell the date. Say it again with the date.";
 
@@ -49,11 +47,16 @@ pub fn not_in_message(value: &str) -> String {
 /// starts on its own ([`Effect::WebOff`]).
 pub const WEB_MODE: &str = "web";
 
+/// The `kind` of a `task` or `updates` op the developer meant for every
+/// project, also when they did not start the message with `@all`.
+pub const EVERYWHERE: &str = "all";
+
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 10] = [
+const RECOGNISED: [&str; 11] = [
     "instruction",
     "unrule",
     "task",
+    "updates",
     "ask",
     "verdict",
     "focus",
@@ -77,7 +80,11 @@ pub fn looks_pasted(text: &str) -> bool {
 pub struct IngestFacts<'a> {
     pub message_seq: u64,
     pub scope: MessageScope,
+    /// The project the message was written in.
+    pub project_slug: &'a str,
     pub project_name: &'a str,
+    /// Every project doppel is on, where work meant for all of them goes.
+    pub projects: &'a [ProjectRef],
     /// [`looks_pasted`] of the message.
     pub pasted: bool,
     /// How it answers a message, when it does.
@@ -114,7 +121,9 @@ impl fmt::Debug for IngestFacts<'_> {
         f.debug_struct("IngestFacts")
             .field("message_seq", &self.message_seq)
             .field("scope", &self.scope)
+            .field("project_slug", &self.project_slug)
             .field("project_name", &self.project_name)
+            .field("projects", &self.projects.len())
             .field("pasted", &self.pasted)
             .field("certainty", &self.certainty)
             .field("answered_card", &self.answered_card.map(|c| &c.id))
@@ -276,6 +285,33 @@ pub(crate) fn pauses_checks(probes: &[Probe], id: &str) -> bool {
     })
 }
 
+/// Where work the developer asked for goes: the message's own project,
+/// then, when they meant every project, each other one doppel is on.
+fn targets(f: &IngestFacts<'_>, everywhere: bool) -> Vec<ProjectRef> {
+    let mut out = vec![ProjectRef {
+        slug: f.project_slug.to_string(),
+        name: f.project_name.to_string(),
+    }];
+    if everywhere {
+        out.extend(
+            f.projects
+                .iter()
+                .filter(|p| p.slug != f.project_slug)
+                .cloned(),
+        );
+    }
+    out
+}
+
+/// The start a `task` or `updates` op asks for.
+fn start_mode(op: &DoppelOp) -> Option<EscalationMode> {
+    match word(op.mode.as_ref()).as_str() {
+        "research" => Some(EscalationMode::Research),
+        "fix" => Some(EscalationMode::Fix),
+        _ => None,
+    }
+}
+
 fn verdict_kind(op: &DoppelOp) -> Option<VerdictKind> {
     Some(match word(op.kind.as_ref()).as_str() {
         "agreed" => VerdictKind::Agreed,
@@ -386,19 +422,24 @@ fn effects_of(
             let prompt = Some(text_of(op.prompt.as_deref(), MAX_PROMPT_CHARS))
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| title.clone());
+            let start = start_mode(op);
+            // Meant for every project: one card in each, with its start.
+            let everywhere = project_only || word(op.kind.as_ref()) == EVERYWHERE;
+            let projects = targets(f, everywhere);
+            if projects.len() > 1 {
+                return Some(vec![new(Effect::Tasks {
+                    title,
+                    why,
+                    prompt,
+                    mode: start,
+                    projects,
+                })]);
+            }
             let task = Effect::Task {
                 title,
                 why,
                 prompt,
                 item_id: None,
-            };
-            if project_only {
-                return Some(vec![refused(task, TASKS_NEED_A_PROJECT)]);
-            }
-            let start = match word(op.mode.as_ref()).as_str() {
-                "research" => Some(EscalationMode::Research),
-                "fix" => Some(EscalationMode::Fix),
-                _ => None,
             };
             let mut effects = vec![new(task)];
             // Its card is filled in once the task is applied.
@@ -409,6 +450,13 @@ fn effects_of(
                 })
             }));
             effects
+        }
+        "updates" => {
+            let everywhere = project_only || word(op.kind.as_ref()) == EVERYWHERE;
+            vec![new(Effect::Updates {
+                mode: start_mode(op).unwrap_or(EscalationMode::Fix),
+                projects: targets(f, everywhere),
+            })]
         }
         "ask" => {
             let mode = word(op.mode.as_ref());
@@ -602,25 +650,30 @@ fn effects_of(
     })
 }
 
-/// Does this effect wait for the developer's click? Starting an
-/// investigation or a fix always does (it spends), and so does saying a
-/// note is wrong (it removes what doppel knows, and the model may name the
-/// wrong one) and an instruction the model read as meant for every project
-/// while it was typed in one (only the developer picks the scope). What the
-/// developer typed themself otherwise applies at once, with a receipt and
-/// Undo, also when it makes doppel do less ("stop flagging X", a watch
-/// switched off, an instruction dropped, "nobody relies on it"). What
-/// comes from pasted text, or answers text written outside the team, waits.
-/// Tasks, asking again, leaving the web out and verdicts never wait: they
-/// show themselves and Undo takes them back, and asking again (or leaving
-/// the web out) only lowers.
+/// Does this effect wait for the developer's click? Saying a note is wrong
+/// always does (it removes what doppel knows, and the model may name the
+/// wrong one), and so does an instruction the model read as meant for every
+/// project while it was typed in one (only the developer picks the scope
+/// of a standing instruction). What the developer typed themself otherwise
+/// applies at once, with a receipt and Undo, also when it makes doppel do
+/// less ("stop flagging X", a watch switched off, an instruction dropped,
+/// "nobody relies on it"), and work they asked for starts at once, as their
+/// click would: a fix, an investigation, work in every project. What comes
+/// from pasted text, or answers text written outside the team, waits:
+/// those words are not the developer's own orders. Tasks, asking again,
+/// leaving the web out and verdicts never wait: they show themselves and
+/// Undo takes them back, and asking again (or leaving the web out) only
+/// lowers.
 #[must_use]
 pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     let unsure = f.pasted || f.answered_outside;
     match e {
-        Effect::Start { .. } | Effect::Wrong { .. } => true,
+        Effect::Wrong { .. } => true,
         Effect::Instruction { global_hint, .. } => *global_hint || unsure,
-        Effect::Note { .. }
+        Effect::Start { .. }
+        | Effect::Tasks { .. }
+        | Effect::Updates { .. }
+        | Effect::Note { .. }
         | Effect::Unrule { .. }
         | Effect::Focus { .. }
         | Effect::Promise { .. }

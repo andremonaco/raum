@@ -203,6 +203,9 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
         // Recorded for learning, or decided on its duty by the caller:
         // nothing on the ledger.
         Effect::Verdict { .. } => {}
+        // Work in other projects than this ledger's, or on what doppel
+        // follows: nothing here; the caller does it once it is committed.
+        Effect::Tasks { .. } | Effect::Updates { .. } => applied(e, None, None, now_ms),
         Effect::Focus { text, work, due_ms } => {
             let evidence = FocusEvidence {
                 kind: EvidenceKind::Message,
@@ -288,25 +291,31 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
 }
 
 /// Apply every effect of one message in order ([`apply`] on each), then
-/// give each `Start` the card the task before it added; a start whose task
-/// added no card is refused with it.
+/// give each `Start` the card the task before it added, and apply it once
+/// it has one (a start the developer typed starts on that card); a start
+/// whose task added no card is refused with it.
 pub fn apply_all(
     effects: &mut [MessageEffect],
     ledger: &mut Ledger,
     ctx: &ApplyCtx<'_>,
     now_ms: u64,
 ) {
+    let waits_for_card = |e: &MessageEffect| matches!(&e.effect, Effect::Start { item_id, .. } if item_id.is_empty());
     for e in effects.iter_mut() {
-        if e.state == EffectState::Applied {
+        if e.state == EffectState::Applied && !waits_for_card(e) {
             apply(e, ledger, ctx, now_ms);
         }
     }
     let mut card: Option<String> = None;
     for e in effects.iter_mut() {
+        let mut given = false;
         match &mut e.effect {
             Effect::Task { item_id, .. } => card.clone_from(item_id),
             Effect::Start { item_id, .. } if item_id.is_empty() => match card.take() {
-                Some(id) => *item_id = id,
+                Some(id) => {
+                    *item_id = id;
+                    given = true;
+                }
                 None => {
                     e.state = EffectState::Refused;
                     e.note = None;
@@ -314,6 +323,9 @@ pub fn apply_all(
                 }
             },
             _ => card = None,
+        }
+        if given && e.state == EffectState::Applied {
+            apply(e, ledger, ctx, now_ms);
         }
     }
 }
@@ -435,6 +447,8 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
             }
         }
         Effect::Start { .. }
+        | Effect::Tasks { .. }
+        | Effect::Updates { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Verdict { .. } => false,
@@ -443,6 +457,8 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         let nothing = matches!(
             e.effect,
             Effect::Start { .. }
+                | Effect::Tasks { .. }
+                | Effect::Updates { .. }
                 | Effect::Verdict {
                     duty_id: Some(_),
                     ..

@@ -39,7 +39,9 @@ fn ingest_as(ops: Vec<DoppelOp>, text: &str, l: &Ledger, sent: Sent) -> IngestRe
     let f = IngestFacts {
         message_seq: SEQ,
         scope: sent.scope,
+        project_slug: "shop",
         project_name: "shop",
+        projects: &[],
         pasted: sent.pasted,
         certainty: None,
         answered_card: None,
