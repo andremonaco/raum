@@ -39,6 +39,7 @@ import {
 } from "../lib/githubAttention";
 import { describeRequest, isReplyable, requestSentence } from "../lib/harnessRequest";
 import { closedByPressElsewhere } from "../lib/toastPress";
+import { HEIGHT_FOLLOWING_CLASSES, followToastHeight, type ToastHeight } from "../lib/toastHeight";
 import { formatAge, stateVerb } from "./attention-rail";
 
 /** Completed / errored toasts auto-dismiss after this; waiting ones are sticky. */
@@ -50,7 +51,11 @@ function toastKey(item: AttentionItem): string {
   return `attention:${item.session.session_id ?? ""}:${item.session.state}`;
 }
 
-const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (props) => {
+const AttentionToast: Component<{
+  item: AttentionItem;
+  toastId: string;
+  height: ToastHeight;
+}> = (props) => {
   const id = () => props.item.session.session_id ?? "";
   const state = () => props.item.session.state;
   const project = () => {
@@ -97,6 +102,7 @@ const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (pro
 
   return (
     <div
+      ref={(el) => props.height.observe(el)}
       class="flex w-full flex-col gap-2"
       data-testid="attention-toast"
       // A toast must never take keyboard focus from the pane the user is
@@ -255,10 +261,13 @@ export const AttentionToasts: Component = () => {
       // are actually blocked deserve a toast on the first pass.
       if (first && item.session.state !== "waiting") continue;
       const sticky = item.session.state === "waiting";
-      toast(() => <AttentionToast item={item} toastId={key} />, {
+      // The request line and its buttons come and go while the toast is up.
+      const height = followToastHeight();
+      toast(() => <AttentionToast item={item} toastId={key} height={height} />, {
         id: key,
+        description: height.remeasure,
         duration: sticky ? Number.POSITIVE_INFINITY : DONE_TOAST_MS,
-        classNames: { content: "min-w-0 flex-1", title: "w-full" },
+        classNames: { content: "min-w-0 flex-1", title: "w-full", ...HEIGHT_FOLLOWING_CLASSES },
         // × on a done/errored toast acknowledges it (drops it from the
         // rail too); a waiting one can only be answered, so × just hides. A
         // press elsewhere only hides it, like its timer running out.
