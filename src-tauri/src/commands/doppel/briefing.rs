@@ -255,7 +255,8 @@ impl DoppelBriefing {
             ledger
                 .merged
                 .iter()
-                .filter(|m| within(m.at_ms))
+                // A fix doppel merged is listed with its card above.
+                .filter(|m| !m.fix && within(m.at_ms))
                 .map(|m| BriefPr {
                     project_slug: slug.to_string(),
                     number: m.number,
@@ -619,6 +620,7 @@ mod tests {
                 url: "https://x/pr/40".into(),
                 title: "Bump serde from 1.0.1 to 1.0.2".into(),
                 at_ms: 7_000,
+                fix: false,
             }],
             checked_at_ms: [("ci".to_string(), 8_000), ("issues".to_string(), 500)]
                 .into_iter()

@@ -94,6 +94,37 @@ fn requests_reviews_and_deploys_are_never_handled() {
 }
 
 #[test]
+fn merging_is_set_only_where_a_merge_lands_code() {
+    let r = ingest(
+        "merge the dependency updates yourself",
+        "maintain",
+        "merge",
+        false,
+    );
+    assert_eq!(r.effects[0].state, EffectState::Applied, "{r:?}");
+    for (text, stage) in [
+        ("merge the releases too", "release"),
+        ("merge fixes for production errors", "operate"),
+    ] {
+        let r = ingest(text, stage, "merge", false);
+        assert_eq!(r.effects[0].state, EffectState::Refused, "{text}");
+        assert_eq!(
+            r.effects[0].note.as_deref(),
+            Some(never_merged(WorkStage::parse(stage).unwrap()).as_str())
+        );
+    }
+    // Merging is above handling: never for requests, reviews or deploys.
+    let r = ingest("merge reviews", "review", "merge", false);
+    assert!(
+        r.effects[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("at most I get them ready")
+    );
+}
+
+#[test]
 fn pasted_text_waits_for_a_click() {
     let r = ingest("handle releases", "release", "handle", true);
     assert_eq!(r.effects[0].state, EffectState::Awaiting);

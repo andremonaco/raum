@@ -1122,3 +1122,146 @@ fn the_pull_request_number_is_read_from_gh() {
     );
     assert_eq!(pr_number("nothing"), None);
 }
+
+/// The approved merge of doppel's own fix: only where the developer said
+/// to merge that stage's work, and each guard alone holds it back.
+#[test]
+fn a_fix_is_merged_only_where_its_stage_is_merged_and_every_guard_holds() {
+    use raum_core::doppel::{FactState, FixPr, Ledger, MergedPr};
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    let mut cfg = DoppelConfig {
+        enabled: true,
+        ..DoppelConfig::default()
+    };
+    let pr = || FixPr {
+        number: 52,
+        url: "https://github.com/acme/app/pull/52".into(),
+        state: "open".into(),
+        checks: "green".into(),
+        head_sha: Some(HEAD.into()),
+        additions: Some(12),
+        deletions: Some(3),
+        files: vec!["src/parser.rs".into()],
+        ..FixPr::default()
+    };
+    let item = |watch: &str| DoppelItem {
+        id: ITEM.into(),
+        watch: Some(watch.into()),
+        dispatched: true,
+        fix_pushed: Some(HEAD.into()),
+        pr: Some(pr()),
+        ..DoppelItem::default()
+    };
+    let ledger = |item: DoppelItem| Ledger {
+        items: vec![item],
+        ..Ledger::default()
+    };
+    let now = 10 * DAY_MS;
+    let merges =
+        |cfg: &DoppelConfig, ledger: &Ledger| merge_refusal(cfg, ledger, ITEM, now).is_none();
+    // Before the setup, and where tests are only handled: never.
+    assert!(!merges(&cfg, &ledger(item("ci"))));
+    cfg.set_lifecycle(Lifecycle::default());
+    assert!(
+        !merges(&cfg, &ledger(item("ci"))),
+        "handled stops at the pull request"
+    );
+    cfg.set_lifecycle(Lifecycle {
+        test: Level::Merge,
+        ..Lifecycle::default()
+    });
+    assert!(merges(&cfg, &ledger(item("ci"))));
+    assert_eq!(mergeable_fixes(&cfg, &ledger(item("ci")), now), [ITEM]);
+    // Dependency fixes merge by default; production never, whatever was
+    // set (a merge there can deploy).
+    assert!(merges(&cfg, &ledger(item("dependencies"))));
+    cfg.set_lifecycle(Lifecycle {
+        test: Level::Merge,
+        operate: Level::Merge,
+        ..Lifecycle::default()
+    });
+    assert!(!merges(&cfg, &ledger(item("operations"))));
+    // Each guard alone.
+    let with_pr = |f: &dyn Fn(&mut FixPr)| {
+        let mut card = item("ci");
+        f(card.pr.as_mut().unwrap());
+        ledger(card)
+    };
+    let held: Vec<(&str, Ledger)> = vec![
+        ("red", with_pr(&|p| p.checks = "red".into())),
+        ("pending", with_pr(&|p| p.checks = "pending".into())),
+        ("closed", with_pr(&|p| p.state = "closed".into())),
+        (
+            "someone pushed",
+            with_pr(&|p| p.head_sha = Some("f".repeat(40))),
+        ),
+        ("large", with_pr(&|p| p.additions = Some(SMALL_FIX_LINES))),
+        ("size unknown", with_pr(&|p| p.deletions = None)),
+        ("files unknown", with_pr(&|p| p.files.clear())),
+        (
+            "changes CI",
+            with_pr(&|p| p.files.push(".github/workflows/ci.yml".into())),
+        ),
+        ("agent file", with_pr(&|p| p.files.push("AGENTS.md".into()))),
+        (
+            "taken over",
+            ledger(DoppelItem {
+                fix_taken_over: true,
+                ..item("ci")
+            }),
+        ),
+        (
+            "declined",
+            ledger(DoppelItem {
+                fix_declined: true,
+                ..item("ci")
+            }),
+        ),
+        (
+            "outside text",
+            ledger(DoppelItem {
+                outside_input: true,
+                ..item("ci")
+            }),
+        ),
+    ];
+    for (why, ledger) in &held {
+        assert!(!merges(&cfg, ledger), "{why}");
+    }
+    // Something red on the default branch or in a deploy holds every merge.
+    for key in ["ci:CI", "deployments:production"] {
+        let mut red = ledger(item("ci"));
+        red.facts.insert(key.into(), FactState::default());
+        assert!(!merges(&cfg, &red), "{key}");
+    }
+    let mut security = ledger(item("ci"));
+    security
+        .facts
+        .insert("security_alerts:4".into(), FactState::default());
+    assert!(merges(&cfg, &security), "an alert is not red CI");
+    // The day's cap counts its own merges only.
+    let mut busy = ledger(item("ci"));
+    for n in 0..OWN_MERGES_PER_DAY {
+        busy.merged.push(MergedPr {
+            number: n as u64,
+            at_ms: now - DAY_MS / 2,
+            fix: true,
+            ..MergedPr::default()
+        });
+    }
+    assert!(!merges(&cfg, &busy));
+    for m in &mut busy.merged {
+        m.fix = false;
+    }
+    assert!(merges(&cfg, &busy), "Dependabot merges do not count");
+    let mut yesterday = ledger(item("ci"));
+    yesterday.merged = vec![
+        MergedPr {
+            at_ms: now - DAY_MS - 1,
+            fix: true,
+            ..MergedPr::default()
+        };
+        OWN_MERGES_PER_DAY
+    ];
+    assert!(merges(&cfg, &yesterday));
+}

@@ -20,7 +20,7 @@
 
 use std::future::Future;
 
-use raum_core::config::{Level, WorkStage};
+use raum_core::config::{DependabotMerge, Level, WorkStage};
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt, build_ingest_prompt,
     chat_schema, chat_system_prompt, ingest_focus, ingest_schema, offered_commitments,
@@ -553,6 +553,19 @@ pub(super) fn set_stage(
             let mut set = would.lifecycle.unwrap_or(levels);
             set.set(stage, level);
             would.lifecycle = Some(set);
+            // Merging Dependabot updates is a switch for every project: a
+            // project's stage never turns it on.
+            if level == Level::Merge
+                && stage == WorkStage::Maintain
+                && would.auto_merge_dependabot == DependabotMerge::Off
+            {
+                e.state = EffectState::Refused;
+                e.note = Some(format!(
+                    "Not changed: I merge Dependabot updates in no project now, so I could not \
+                     start in {project} alone. Say it for all projects to change both."
+                ));
+                return;
+            }
             let held = match level {
                 Level::Tell => false,
                 Level::Prepare => {
@@ -560,6 +573,7 @@ pub(super) fn set_stage(
                         || (stage.can_be_handled() && would.fix_for(stage) != Autonomy::Auto)
                 }
                 Level::Handle => !would.pushes_for(stage),
+                Level::Merge => !would.merges_for(stage),
             };
             if held {
                 e.state = EffectState::Refused;

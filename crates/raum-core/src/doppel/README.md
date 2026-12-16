@@ -80,17 +80,29 @@ Each names the code that enforces it. Never loosen one without a test.
   answers or redirects the question. A click on another harness starts an
   ordinary session with the user's own flags, which raum never pushes
   (`dispatch::worker_for`).
-- On GitHub doppel merges a green Dependabot update within the user's
-  merge range, and, only where the setup hands it maintenance
-  (`service::handles_maintenance`, read again right before each call),
-  asks two things of a Dependabot pull request: the comment
-  `@dependabot rebase` (`github::DEPENDABOT_REBASE`, never other text) and
-  one re-run of its failed Actions jobs (`github::rerun_failed_jobs`). Each
-  at most once per pull request and head commit, only for an update it
-  would merge once green and that only Dependabot wrote
-  (`duty::maintain::nudge`, `service::nudges_due`). It writes no other
-  comment, review or label anywhere
-  (`github::merge::tests::doppel_writes_one_comment_and_only_on_dependabot_updates`).
+- doppel merges on GitHub only where the setup says **Merge it** for that
+  stage (`Level::Merge`, `DoppelConfig::merges_for`), and only for what a
+  merge lands as code: what sessions leave, checks and dependency updates
+  (`WorkStage::can_be_merged`); releases and production at most get a
+  pull request, requests, reviews and deploys at most get ready. There it
+  merges, at exactly the head it polled, a green Dependabot update within
+  the merge range (`watch::can_auto_merge`), and the pull request of its
+  own fix only when `publish::merge_refusal` finds nothing: pushed unasked,
+  nobody took it over, open and green at the commit raum pushed, at most
+  `SMALL_FIX_LINES` lines, nothing `publish::asks_first` names, at most
+  `OWN_MERGES_PER_DAY` a day, and no failing CI on the default branch or
+  failed deploy. Each merge reads the configuration again right before the
+  call (`service::may_merge_fix`, `current_merge_policy`). Where maintenance
+  is merged it also asks two things of a Dependabot pull request: the
+  comment `@dependabot rebase` (`github::DEPENDABOT_REBASE`, never other
+  text) and one re-run of its failed Actions jobs
+  (`github::rerun_failed_jobs`), each at most once per pull request and
+  head commit, only for an update it would merge once green and that only
+  Dependabot wrote (`duty::maintain::nudge`, `service::nudges_due`). It
+  writes no other comment, review or label anywhere, and nothing else calls
+  a merge
+  (`github::merge::tests::doppel_writes_one_comment_and_only_on_dependabot_updates`,
+  `publish::tests::a_fix_is_merged_only_where_its_stage_is_merged_and_every_guard_holds`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel never writes to a project's agent instruction files

@@ -161,7 +161,7 @@ describe("<OnboardingDoppelStep>", () => {
         "ReleaseGet it ready",
         "DeployTell me",
         "OperateGet it ready",
-        "MaintainHandle it",
+        "MaintainMerge it",
       ]);
       // Requests are other people's words: at most prepared.
       expect(choices()).toEqual([
@@ -181,9 +181,12 @@ describe("<OnboardingDoppelStep>", () => {
     it("shows what the developer would see at the level they pick, and saves on a click", async () => {
       await on();
       await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-stage")[1]!);
-      expect(choices().map((c) => c.level)).toEqual(["tell", "prepare", "handle"]);
+      expect(choices().map((c) => c.level)).toEqual(["tell", "prepare", "handle", "merge"]);
       const see = () => screen.getByText(/fix\/booking/).textContent ?? "";
-      expect(see()).toContain("in #54");
+      expect(see()).toContain("yours to merge");
+      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-level")[3]!);
+      expect(see()).toContain("merged #54 once its checks passed");
+      expect(stages()[1]).toBe("BuildMerge it");
       await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-level")[0]!);
       expect(see()).toContain("stopped without testing");
       expect(stages()[1]).toBe("BuildTell me");
@@ -198,7 +201,7 @@ describe("<OnboardingDoppelStep>", () => {
           release: "prepare",
           deploy: "tell",
           operate: "prepare",
-          maintain: "handle",
+          maintain: "merge",
         },
       });
       expect(screen.getByTestId("doppel-lifecycle-save").textContent).toBe("Saved");
@@ -228,6 +231,42 @@ describe("<OnboardingDoppelStep>", () => {
       await screen.findByTestId("onboarding-doppel-setup");
       expect(stages()[0]).toBe("PlanTell me");
       expect(stages()[7]).toBe("MaintainHandle it");
+    });
+
+    it("offers merging only where a merge lands code", async () => {
+      invoke.mockImplementation(async (cmd: unknown) =>
+        cmd === "config_get"
+          ? {
+              doppel: {
+                enabled: true,
+                lifecycle: {
+                  plan: "merge",
+                  build: "merge",
+                  review: "merge",
+                  test: "merge",
+                  release: "merge",
+                  deploy: "merge",
+                  operate: "merge",
+                  maintain: "merge",
+                },
+              },
+            }
+          : null,
+      );
+      render(() => <OnboardingDoppelStep heading="2. doppel" />);
+      await screen.findByTestId("onboarding-doppel-setup");
+      expect(stages()).toEqual([
+        "PlanGet it ready",
+        "BuildMerge it",
+        "ReviewGet it ready",
+        "TestMerge it",
+        "ReleaseHandle it",
+        "DeployGet it ready",
+        "OperateHandle it",
+        "MaintainMerge it",
+      ]);
+      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-stage")[4]!);
+      expect(choices().map((c) => c.level)).toEqual(["tell", "prepare", "handle"]);
     });
 
     it("walks the stages with Next", async () => {

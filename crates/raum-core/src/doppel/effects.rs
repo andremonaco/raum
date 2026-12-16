@@ -43,8 +43,8 @@ pub use apply::{
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, EVERYWHERE, IngestFacts, IngestResult,
     MAX_DUE_DAYS, NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, WEB_MODE, at_most_prepared,
-    effects_from_ingest, looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
-    stage_not_named,
+    effects_from_ingest, looks_pasted, needs_confirmation, never_merged, not_in_message, parse_due,
+    said_in, stage_not_named,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 

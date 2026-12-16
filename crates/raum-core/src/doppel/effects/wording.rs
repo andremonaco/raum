@@ -204,7 +204,12 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                     Level::Prepare => {
                         format!("From now on I get {work} ready in {place}, and you make the call.")
                     }
-                    Level::Handle => format!("From now on I handle {work} in {place} end to end."),
+                    Level::Handle => format!(
+                        "From now on I handle {work} in {place} up to the pull request, and you merge it."
+                    ),
+                    Level::Merge => format!(
+                        "From now on I handle {work} in {place} and merge my fix once its checks pass."
+                    ),
                 }
             }
         }
@@ -462,7 +467,14 @@ fn question<F: Fn(&str) -> Option<String>>(
                 Level::Prepare => {
                     format!("Get {work} ready in {place}, and leave the call to you?")
                 }
-                Level::Handle => format!("Handle {work} in {place} end to end?"),
+                Level::Handle => {
+                    format!(
+                        "Handle {work} in {place} up to the pull request, and leave the merge to you?"
+                    )
+                }
+                Level::Merge => {
+                    format!("Handle {work} in {place} and merge my fix once its checks pass?")
+                }
             }
         }
         Effect::Task { .. }

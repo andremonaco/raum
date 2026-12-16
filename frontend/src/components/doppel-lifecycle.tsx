@@ -1,9 +1,10 @@
 /**
  * doppel's one-time setup: how much it takes off the developer's hands in
- * each stage of their work, from a request to production. Three levels per
- * stage (Tell me, Get it ready, Handle it); requests, reviews and deploys
- * offer only the first two. Each level shows what the developer would see
- * at it, and each stage what doppel never does there.
+ * each stage of their work, from a request to production: the degree of
+ * autonomy, one of four levels per stage (Tell me, Get it ready, Handle it,
+ * Merge it). Requests, reviews and deploys offer only the first two;
+ * releases and production stop at Handle it. Each level shows what the
+ * developer would see at it, and each stage what doppel never does there.
  *
  * Shown in onboarding once doppel is switched on, and once in doppel's
  * space while the setup has not run. Saving is a click: handing doppel work
@@ -19,6 +20,7 @@ import {
   type DoppelLifecycle,
   type DoppelWorkStage,
   doppelStageCanBeHandled,
+  doppelStageCanBeMerged,
   setDoppelLifecycle,
 } from "../lib/doppel";
 import "./doppel-lifecycle.css";
@@ -37,7 +39,12 @@ const LEVELS: readonly { level: DoppelLevel; name: string; means: string }[] = [
   {
     level: "handle",
     name: "Handle it",
-    means: "I do it end to end and tell you what I did.",
+    means: "I push my fix and open the pull request. You merge it.",
+  },
+  {
+    level: "merge",
+    name: "Merge it",
+    means: "I also merge it once its checks pass, when it is small and leaves CI alone.",
   },
 ];
 
@@ -70,7 +77,9 @@ const STAGES: Record<DoppelWorkStage, StageCopy> = {
       prepare:
         "fix/booking left the empty calendar untested, and it fails. My fix is committed in a sandbox; pushing it waits for you.",
       handle:
-        "fix/booking left the empty calendar untested. I added the test and the fix in #54; its checks pass.",
+        "fix/booking left the empty calendar untested. I added the test and the fix in #54; its checks pass, and it is yours to merge.",
+      merge:
+        "fix/booking left the empty calendar untested. I added the test and the fix, and merged #54 once its checks passed.",
     },
     never: "Changing a branch an agent works on.",
   },
@@ -91,7 +100,10 @@ const STAGES: Record<DoppelWorkStage, StageCopy> = {
       tell: "The hooks job fails on main since the action update.",
       prepare:
         "The hooks job fails on the new action version. My fix is committed in a sandbox; pushing it waits for you.",
-      handle: "The hooks job failed on the new action version. My fix is in #93; its checks pass.",
+      handle:
+        "The hooks job failed on the new action version. My fix is in #93; its checks pass, and it is yours to merge.",
+      merge:
+        "The hooks job failed on the new action version. I merged my fix, #93, once its checks passed.",
     },
     never: "Skipping or switching off a check.",
   },
@@ -135,7 +147,9 @@ const STAGES: Record<DoppelWorkStage, StageCopy> = {
       prepare:
         "js-yaml and zod are updated in a sandbox to close two high alerts; pushing it waits for you.",
       handle:
-        "Merged 6 patch updates once their checks passed. js-yaml and zod are updated in #18 to close two high alerts.",
+        "Six patch updates are green and wait for you to merge. js-yaml and zod are updated in #18 to close two high alerts.",
+      merge:
+        "Merged six patch updates once their checks passed, and #18, which updates js-yaml and zod to close two high alerts.",
     },
     never: "Merging a major upgrade, or any update whose checks fail.",
   },
@@ -143,9 +157,14 @@ const STAGES: Record<DoppelWorkStage, StageCopy> = {
 
 const levelName = (level: DoppelLevel) => LEVELS.find((l) => l.level === level)!.name;
 
-/** The level a stage can take: one that cannot be handled stays prepared. */
-const fit = (stage: DoppelWorkStage, level: DoppelLevel): DoppelLevel =>
-  level === "handle" && !doppelStageCanBeHandled(stage) ? "prepare" : level;
+/** The level a stage can take: one that cannot be handled stays prepared,
+ *  one that cannot be merged stays handled. */
+const fit = (stage: DoppelWorkStage, level: DoppelLevel): DoppelLevel => {
+  if ((level === "handle" || level === "merge") && !doppelStageCanBeHandled(stage)) {
+    return "prepare";
+  }
+  return level === "merge" && !doppelStageCanBeMerged(stage) ? "handle" : level;
+};
 
 export const DoppelLifecycleSetup: Component<{
   /** The levels in force; the suggestion when the setup never ran. */
@@ -262,9 +281,10 @@ export const DoppelLifecycleSetup: Component<{
 
       <div class="doppel-lifecycle-foot">
         <p>
-          Whatever the level, nothing is pushed to your main branch or forced, and all of it stays
-          inside your budget. Change it any time in the chat: “handle releases”, “only tell me about
-          deploys”, or ask “what do you handle?”.
+          Whatever the level, I never push to your main branch or force anything: what I merge goes
+          through a pull request whose checks passed, and all of it stays inside your budget. Change
+          it any time in the chat: “merge dependency updates”, “only tell me about deploys”, or ask
+          “what do you handle?”.
         </p>
         <div class="doppel-lifecycle-actions">
           <Show when={failed()}>

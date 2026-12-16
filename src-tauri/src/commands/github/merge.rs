@@ -39,10 +39,33 @@ pub(crate) async fn merge_dependabot_pr(
     head: &str,
     allowed: impl Fn() -> bool,
 ) -> Result<DependabotMergeOutcome, String> {
+    merge_at_head(root, number, url, head, allowed).await
+}
+
+/// Merge the pull request of doppel's own fix at exactly `head`, the commit
+/// raum pushed, if `allowed` still says so when it runs (squash; GitHub
+/// enforces the branch's protection).
+pub(crate) async fn merge_own_fix(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
+    merge_at_head(root, number, url, head, allowed).await
+}
+
+async fn merge_at_head(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
     if head.is_empty() {
-        return Err("Dependabot pull request has no polled head".to_string());
+        return Err("pull request has no polled head".to_string());
     }
-    let remote = dependabot_remote(url, number).ok_or("invalid Dependabot pull request URL")?;
+    let remote = dependabot_remote(url, number).ok_or("invalid pull request URL")?;
     if !allowed() {
         return Ok(DependabotMergeOutcome::Waiting);
     }
@@ -317,6 +340,15 @@ mod tests {
             .find(|(path, _)| path.ends_with("doppel/service.rs"))
             .map(|(_, text)| text.as_str())
             .unwrap();
+        // A merge of doppel's own fix is asked only from the one place that
+        // checks the developer's setup again right before it.
+        let callers = calls("merge_own_fix");
+        assert_eq!(callers.len(), 1, "merge_own_fix is called from {callers:?}");
+        assert!(callers[0].ends_with("doppel/service.rs"));
+        let merging = &service[service.find("async fn merge_own_fix").unwrap()..];
+        let merging = &merging[..merging.find("\n    }\n").unwrap()];
+        assert!(merging.contains("self.may_merge_fix(&store, slug, root, &id)"));
+        assert!(merging.contains("::merge_own_fix(root, pr.number"));
         let nudging = &service[service.find("async fn nudge_updates").unwrap()..];
         let nudging = &nudging[..nudging.find("\n    }\n").unwrap()];
         assert!(

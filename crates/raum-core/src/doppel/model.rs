@@ -327,6 +327,10 @@ pub struct FixPr {
     pub additions: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<u64>,
+    /// The paths it changes, as GitHub lists them: what decides whether
+    /// doppel may merge it on its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// What changed about an item's pull request since it was last seen.
@@ -1038,6 +1042,9 @@ pub struct MergedPr {
     pub url: String,
     pub title: String,
     pub at_ms: u64,
+    /// The pull request of doppel's own fix, not a Dependabot update.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix: bool,
 }
 
 /// Something doppel learned about what this developer wants from it, in a
