@@ -10,6 +10,7 @@ use super::{
     Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS, PASTED_LINES, ProjectRef,
     VerdictKind, rule_text, watch_of,
 };
+use crate::config::{Level, WorkStage};
 use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::ledger::{MAX_PROMPT_CHARS, MAX_WHY_CHARS, clip, title_key};
 use crate::doppel::model::{
@@ -43,6 +44,24 @@ pub fn not_in_message(value: &str) -> String {
     format!("Not noted: `{value}` is not in your message, and I do not guess names.")
 }
 
+/// A stage the message's own words do not name.
+#[must_use]
+pub fn stage_not_named(stage: WorkStage) -> String {
+    format!(
+        "Not changed: your message does not name {}, so I left how I treat it as it was.",
+        stage.work()
+    )
+}
+
+/// A stage doppel at most prepares.
+#[must_use]
+pub fn at_most_prepared(stage: WorkStage) -> String {
+    format!(
+        "Not changed: {} stay with you; at most I get them ready.",
+        stage.work()
+    )
+}
+
 /// The `ask` op's `mode` that takes the web back from research doppel
 /// starts on its own ([`Effect::WebOff`]).
 pub const WEB_MODE: &str = "web";
@@ -52,12 +71,13 @@ pub const WEB_MODE: &str = "web";
 pub const EVERYWHERE: &str = "all";
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 11] = [
+const RECOGNISED: [&str; 12] = [
     "instruction",
     "unrule",
     "task",
     "updates",
     "ask",
+    "stage",
     "verdict",
     "focus",
     "promise",
@@ -471,6 +491,22 @@ fn effects_of(
                 scope: f.scope,
             })]
         }
+        "stage" => {
+            let stage = WorkStage::parse(&word(op.mode.as_ref()))?;
+            let level = Level::parse(&word(op.kind.as_ref()))?;
+            let effect = Effect::Stage {
+                stage,
+                level,
+                scope: f.scope,
+            };
+            if !stage.named_in(f.message) {
+                return Some(vec![refused(effect, &stage_not_named(stage))]);
+            }
+            if level == Level::Handle && !stage.can_be_handled() {
+                return Some(vec![refused(effect, &at_most_prepared(stage))]);
+            }
+            vec![new(effect)]
+        }
         "verdict" => {
             let Some(certainty) = f.certainty else {
                 return Some(Vec::new());
@@ -677,7 +713,8 @@ pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
         | Effect::Unrule { .. }
         | Effect::Focus { .. }
         | Effect::Promise { .. }
-        | Effect::Support { .. } => unsure,
+        | Effect::Support { .. }
+        | Effect::Stage { .. } => unsure,
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }

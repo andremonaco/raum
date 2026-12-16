@@ -366,7 +366,7 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
           {item()?.title ?? "a card"}
         </span>
         <span class="truncate font-mono text-[11px] text-muted-foreground">
-          in the background on {props.started.branch}; raum pushes it only after you allow it
+          in the background on {props.started.branch}
         </span>
       </span>
       <div class="flex gap-1.5">

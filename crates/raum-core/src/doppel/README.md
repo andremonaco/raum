@@ -20,6 +20,13 @@ Each names the code that enforces it. Never loosen one without a test.
   spends. Code offers a permission (`trust::permission_offers`), only the
   user's click sets it (`doppel_permission_set`), and a chat turn can only
   take one back (`service.rs::ask_changes`, `service/chat.rs::take_back`).
+  The one exception (owner's decision, 2026-12-16): the user's own typed
+  words set a stage of the setup (`Effect::Stage`, "handle releases"),
+  only once the setup ran, only when the message's own words name the
+  stage (`WorkStage::named_in`), never to handle requests, reviews or
+  deploys (`WorkStage::can_be_handled`), with pasted text or a reply to
+  outside text waiting for a click, and always with a receipt and Undo
+  (`service/chat.rs::set_stage`, `effects/tests/stage.rs`).
   Work starts from the user's click or from their own typed words: the
   chat's tool-less ingest only sorts a message, and a start it read starts
   at once only when the message is the user's own
@@ -54,14 +61,19 @@ Each names the code that enforces it. Never loosen one without a test.
   model sees them.
 - A fix doppel starts on its own runs sandboxed without network
   (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
-  pushes a fix only after the user's Allow on that fix's question, always:
-  one click per fix, and no setting, offer (`trust` has no push
-  capability) or model output pushes one otherwise
-  (`commands/doppel/publish.rs`, where only `answer` pushes). The question
-  is written by code from stored state (`publish::push_question`) and
-  names what the fix changes beyond its own code
-  (`publish::asks_first`: "it changes CI"); a fix whose brief came from
-  outside text asks like every other. raum pushes exactly the commit the
+  pushes a fix in two cases only (`commands/doppel/publish.rs`): the
+  user's Allow on that fix's question (`answer`), or, without a question,
+  a fix in a stage of the work the user said to handle in the setup
+  (`DoppelConfig::pushes_for`, `publish::unasked`) that changes nothing
+  `publish::asks_first` names (CI, publishing, what agents read, hooks,
+  doppel's own files) and whose card came from the project, not from
+  outside text or a web-informed report, and was not declined before.
+  Requests, reviews and deploys are never handled
+  (`WorkStage::can_be_handled`). No offer (`trust` has no push capability)
+  or model output pushes one, and a chat turn never sets a stage higher.
+  The question is written by code from stored state
+  (`publish::push_question`) and names what the fix changes beyond its own
+  code (`publish::asks_first`: "it changes CI"). raum pushes exactly the commit the
   question named, to the destination recorded when the fix started, with
   hooks off, never forced, never to the default branch, and never over a
   branch already on the remote at another commit. No model output raises,

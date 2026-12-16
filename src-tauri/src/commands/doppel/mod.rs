@@ -25,7 +25,7 @@ pub mod watch;
 use raum_core::ConfigStore;
 use raum_core::agent::AgentKind;
 use raum_core::config::{
-    Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
+    Autonomy, DependabotMerge, DoppelConfig, Lifecycle, OverlayReport, resolve_doppel_config,
 };
 use raum_core::doppel::DutyFilter;
 use raum_core::doppel::effects::{Choice, EffectView};
@@ -64,6 +64,9 @@ pub struct DoppelSettings {
     pub auto_merge_dependabot: DependabotMerge,
     pub heartbeat_minutes: u32,
     pub ideas_days: u32,
+    /// How much doppel does in each stage of the work; absent until the
+    /// one-time setup ran.
+    pub lifecycle: Option<Lifecycle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,6 +318,7 @@ fn settings_of(cfg: &DoppelConfig) -> DoppelSettings {
         auto_merge_dependabot: cfg.auto_merge_dependabot,
         heartbeat_minutes: cfg.heartbeat_minutes,
         ideas_days: cfg.ideas_days,
+        lifecycle: cfg.lifecycle,
     }
 }
 
@@ -1381,6 +1385,21 @@ pub fn doppel_configure<R: Runtime>(
         cfg.daily_budget_cents = patch.daily_budget_cents.unwrap_or(cfg.daily_budget_cents);
         cfg.banners = patch.banners.unwrap_or(cfg.banners);
     })?;
+    notify(&app, "");
+    Ok(())
+}
+
+/// The one-time setup's answer, or the developer changing it later: how
+/// much doppel does in each stage of their work, for every project. Raises
+/// the switches to what the levels allow; each stage's level then caps its
+/// own (`DoppelConfig::set_lifecycle`).
+#[tauri::command(async)]
+pub fn doppel_lifecycle_set<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    levels: Lifecycle,
+) -> Result<(), String> {
+    update_config(&state, |cfg| cfg.set_lifecycle(levels))?;
     notify(&app, "");
     Ok(())
 }

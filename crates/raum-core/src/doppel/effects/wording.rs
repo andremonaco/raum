@@ -7,6 +7,7 @@ use super::{
     CHANGED_SINCE, Choice, Effect, EffectChoice, EffectState, EffectView, MessageEffect,
     ProjectRef, VerdictKind, doing, failed_line,
 };
+use crate::config::Level;
 use crate::doppel::model::{EscalationMode, MessageScope};
 use crate::doppel::situation::{FILES_SERVICE_ID, RELEASE_ID};
 use crate::doppel::sources::source_label;
@@ -186,6 +187,25 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 )
             } else {
                 format!("I already don't search the web on my own in {place}.")
+            }
+        }
+        Effect::Stage {
+            stage,
+            level,
+            scope,
+        } => {
+            let place = w.place(*scope);
+            let work = stage.work();
+            if e.before.is_none() {
+                format!("That is already how I treat {work} in {place}.")
+            } else {
+                match level {
+                    Level::Tell => format!("From now on I only tell you about {work} in {place}."),
+                    Level::Prepare => {
+                        format!("From now on I get {work} ready in {place}, and you make the call.")
+                    }
+                    Level::Handle => format!("From now on I handle {work} in {place} end to end."),
+                }
             }
         }
         Effect::Verdict {
@@ -430,6 +450,21 @@ fn question<F: Fn(&str) -> Option<String>>(
             }
             q
         }
+        Effect::Stage {
+            stage,
+            level,
+            scope,
+        } => {
+            let place = w.place(*scope);
+            let work = stage.work();
+            match level {
+                Level::Tell => format!("Only tell you about {work} in {place}?"),
+                Level::Prepare => {
+                    format!("Get {work} ready in {place}, and leave the call to you?")
+                }
+                Level::Handle => format!("Handle {work} in {place} end to end?"),
+            }
+        }
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -517,6 +552,7 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         | Effect::Support { .. }
         | Effect::Note { .. } => pair("Note it", "Don't"),
         Effect::Wrong { .. } => pair("Forget it", "Keep it"),
+        Effect::Stage { .. } => pair("Change it", "Keep it"),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -539,6 +575,7 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
             format!("Undo: let it {} on its own again", verb(*capability))
         }
         Effect::WebOff { .. } => "Undo: let it search the web on its own again".to_string(),
+        Effect::Stage { stage, .. } => format!("Undo: {} as before", stage.work()),
         Effect::Learned { watch, .. } => format!("Undo: keep raising {}", source_label(watch)),
         Effect::Focus { .. } => "Undo: forget this aim".to_string(),
         Effect::Promise { .. } => "Undo: forget this promise".to_string(),

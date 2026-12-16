@@ -174,6 +174,7 @@ fn an_ingest_row_is_offered_only_with_the_section_it_names() {
         "task",
         "updates",
         "ask",
+        "stage",
         "focus",
         "promise",
         "relied_on",
@@ -183,7 +184,7 @@ fn an_ingest_row_is_offered_only_with_the_section_it_names() {
     let p = build_ingest_prompt(&input(&[], &[], &[]));
     assert_eq!(
         rows(&p),
-        [&always[..5], &always[5..7], &["note"][..], &always[7..]].concat()
+        [&always[..6], &always[6..8], &["note"][..], &always[8..]].concat()
     );
     // Each section brings its row.
     let rules = [rule("ci0001", "no CI please", Some("ci"), false)];
@@ -401,6 +402,7 @@ fn the_ingest_schema_allows_only_effect_ops() {
             "task",
             "updates",
             "ask",
+            "stage",
             "verdict",
             "focus",
             "promise",

@@ -9,9 +9,10 @@
 //! make an offer appear or answer one, so text an agent read somewhere can
 //! never talk doppel into more autonomy.
 //!
-//! Pushing a fix is not among them: raum pushes a fix only after the
-//! developer's Allow on that fix's question, always
-//! (`commands/doppel/publish.rs`), and nothing here offers otherwise.
+//! Pushing a fix is not among them: raum pushes a fix after the developer's
+//! Allow on that fix's question, or where their setup said to handle its
+//! stage of the work (`commands/doppel/publish.rs`), and nothing here
+//! offers otherwise.
 
 use serde::{Deserialize, Serialize};
 
