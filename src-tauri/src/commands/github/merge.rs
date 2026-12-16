@@ -92,6 +92,71 @@ pub(crate) async fn merge_dependabot_pr(
     }
 }
 
+/// The one comment doppel ever writes on GitHub, and only on a Dependabot
+/// pull request: Dependabot's own command to rebase it. Never other text.
+pub(crate) const DEPENDABOT_REBASE: &str = "@dependabot rebase";
+
+/// Ask Dependabot to rebase pull request `number` (the comment
+/// [`DEPENDABOT_REBASE`]), if `allowed` still says so when it runs.
+/// `Ok(false)`: not asked, as `allowed` said.
+pub(crate) async fn ask_dependabot_rebase(
+    root: &Path,
+    number: u64,
+    url: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let remote = dependabot_remote(url, number).ok_or("invalid Dependabot pull request URL")?;
+    let endpoint = format!(
+        "repos/{}/{}/issues/{number}/comments",
+        remote.owner, remote.repo
+    );
+    let body = format!("body={DEPENDABOT_REBASE}");
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "-X",
+        "POST",
+        &endpoint,
+        "-f",
+        &body,
+    ];
+    finished(gh::run_if(root, &args, || Ok(allowed())).await?)
+}
+
+/// Run the failed jobs of Actions run `run_id` again, in the repository of
+/// Dependabot pull request `number`, if `allowed` still says so when it
+/// runs. `Ok(false)`: not run, as `allowed` said.
+pub(crate) async fn rerun_failed_jobs(
+    root: &Path,
+    number: u64,
+    url: &str,
+    run_id: u64,
+    allowed: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let remote = dependabot_remote(url, number).ok_or("invalid Dependabot pull request URL")?;
+    let endpoint = format!(
+        "repos/{}/{}/actions/runs/{run_id}/rerun-failed-jobs",
+        remote.owner, remote.repo
+    );
+    let args = ["api", "--hostname", &remote.host, "-X", "POST", &endpoint];
+    finished(gh::run_if(root, &args, || Ok(allowed())).await?)
+}
+
+/// `Ok(true)` when gh ran and succeeded, `Ok(false)` when it did not run.
+fn finished(out: Option<gh::GhOut>) -> Result<bool, String> {
+    match out {
+        None => Ok(false),
+        Some(out) if out.ok => Ok(true),
+        Some(out) => Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("gh refused")
+            .to_string()),
+    }
+}
+
 fn dependabot_remote(url: &str, number: u64) -> Option<gh::Remote> {
     let url = tauri::Url::parse(url).ok()?;
     if url.scheme() != "https" {
@@ -180,4 +245,84 @@ pub async fn github_pr_merge(
         auto_merge_enabled: auto,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push((path.display().to_string(), text));
+            }
+        }
+    }
+
+    /// The README's GitHub rule: one comment, `@dependabot rebase`, asked
+    /// only by the maintenance nudge; no other comment, review or label is
+    /// written from raum.
+    #[test]
+    fn doppel_writes_one_comment_and_only_on_dependabot_updates() {
+        let mut files = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let this = include_str!("merge.rs");
+        let (code, _) = this.split_once("#[cfg(test)]\nmod tests {").unwrap();
+        assert_eq!(code.matches("/comments\"").count(), 1);
+        assert!(code.contains("let body = format!(\"body={DEPENDABOT_REBASE}\");"));
+        assert_eq!(super::DEPENDABOT_REBASE, "@dependabot rebase");
+        // REST endpoints, and `gh pr|issue comment|review|edit`.
+        let writes = [
+            "/comments",
+            "/reviews",
+            "/labels",
+            "\"comment\",",
+            "\"review\",",
+            "\"pr\", \"edit\"",
+            "\"issue\", \"edit\"",
+        ];
+        for (path, text) in &files {
+            if path.ends_with("github/merge.rs") {
+                continue;
+            }
+            for write in writes {
+                assert!(
+                    !text.contains(write),
+                    "{path} writes to GitHub with {write}: only merge.rs may, for Dependabot"
+                );
+            }
+        }
+        let calls = |name: &str| -> Vec<&str> {
+            files
+                .iter()
+                .filter(|(path, _)| !path.ends_with("github/merge.rs"))
+                .filter(|(_, text)| text.contains(&format!("::{name}(")))
+                .map(|(path, _)| path.as_str())
+                .collect()
+        };
+        for name in ["ask_dependabot_rebase", "rerun_failed_jobs"] {
+            let callers = calls(name);
+            assert_eq!(callers.len(), 1, "{name} is called from {callers:?}");
+            assert!(callers[0].ends_with("doppel/service.rs"));
+        }
+        let service = files
+            .iter()
+            .find(|(path, _)| path.ends_with("doppel/service.rs"))
+            .map(|(_, text)| text.as_str())
+            .unwrap();
+        let nudging = &service[service.find("async fn nudge_updates").unwrap()..];
+        let nudging = &nudging[..nudging.find("\n    }\n").unwrap()];
+        assert!(
+            nudging.contains("is_ok_and(|store| self.handles_maintenance(&store, slug, root))")
+        );
+        assert!(nudging.contains("::ask_dependabot_rebase("));
+        assert!(nudging.contains("::rerun_failed_jobs("));
+    }
 }

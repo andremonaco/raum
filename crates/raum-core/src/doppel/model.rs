@@ -1013,6 +1013,10 @@ pub struct Ledger {
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<MergedPr>,
+    /// What doppel asked of each listed Dependabot pull request on its own
+    /// (a rebase, a re-run), by number, at its head.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub nudged: std::collections::BTreeMap<u64, crate::doppel::duty::maintain::Nudged>,
     /// Where the project stands: commitments, focus, what was observed.
     #[serde(skip_serializing_if = "crate::doppel::situation::Situation::is_empty")]
     pub situation: crate::doppel::situation::Situation,
