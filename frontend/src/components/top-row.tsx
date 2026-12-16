@@ -99,6 +99,7 @@ import {
   subscribeWorktreeBranchEvents,
   subscribeWorktreeStatusEvents,
 } from "../stores/worktreeStore";
+import { NEEDS_YOU_MARK } from "../lib/needsYou";
 import { windowPointer } from "../lib/panePlacement";
 import { resolveSpawnWorktree } from "../lib/resolveSpawnWorktree";
 import {
@@ -175,7 +176,8 @@ const TAB_SIGIL_CLASS =
   "ml-1 inline-flex h-5 select-none items-center self-center rounded-[4px] pl-1.5 pr-1 font-mono text-[13px] leading-none tabular-nums";
 const TAB_NAME_CLASS = "mr-0.5 flex h-5 items-center self-center rounded-[4px] pl-1 pr-1.5 text-xs";
 const TAB_COUNTS_CLASS = "flex items-center gap-2 pr-1";
-const TAB_COUNT_CLASS = "rounded-[4px] px-1 font-mono text-[10px] leading-4 tabular-nums";
+const TAB_COUNT_CLASS =
+  "rounded-[4px] px-1 font-mono text-[10px] font-semibold leading-4 tabular-nums";
 const TAB_CLOSE_CLASS = "mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5";
 
 // Widths the row adds around its tabs, matching the nav's classes: the gap
@@ -288,7 +290,9 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
                 class={`${TAB_SIGIL_CLASS} transition-[opacity,background-color] duration-150`}
                 classList={{
                   "opacity-100 hover:bg-hover": props.active,
-                  "opacity-60 group-hover:opacity-100": !props.active,
+                  // A tab that needs the user is not dimmed with the rest.
+                  "opacity-100": !props.active && waitingForProject() > 0,
+                  "opacity-60 group-hover:opacity-100": !props.active && waitingForProject() === 0,
                 }}
                 style={{ color: props.project.color }}
                 aria-label={`Project sigil ${props.project.sigil} — click to edit color and sigil`}
@@ -372,7 +376,9 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
               class={`${TAB_NAME_CLASS} transition-colors duration-150`}
               classList={{
                 "text-foreground font-medium hover:bg-hover": props.active,
-                "text-muted-foreground group-hover:text-foreground": !props.active,
+                "text-foreground": !props.active && waitingForProject() > 0,
+                "text-muted-foreground group-hover:text-foreground":
+                  !props.active && waitingForProject() === 0,
               }}
               onClick={() => {
                 if (props.active) setSettingsOpen(true);
@@ -387,7 +393,7 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
               <Show when={waitingForProject() > 0}>
                 <Hint
                   label={`${waitingForProject()} session${waitingForProject() === 1 ? " is" : "s are"} waiting for your input`}
-                  class={`${TAB_COUNT_CLASS} bg-warning/15 text-warning`}
+                  class={`${TAB_COUNT_CLASS} ${NEEDS_YOU_MARK}`}
                 >
                   {waitingForProject()}
                 </Hint>
@@ -428,8 +434,8 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
             type="button"
             class="relative inline-flex h-7 w-7 select-none items-center justify-center rounded-md font-mono text-[13px] leading-none tabular-nums transition-opacity"
             classList={{
-              "opacity-100": props.active,
-              "opacity-60 group-hover:opacity-100": !props.active,
+              "opacity-100": props.active || waitingForProject() > 0,
+              "opacity-60 group-hover:opacity-100": !props.active && waitingForProject() === 0,
             }}
             style={{ color: props.project.color }}
             aria-label={props.project.name || props.project.slug}
@@ -439,19 +445,29 @@ export const ProjectTab: Component<ProjectTabProps> = (props) => {
           >
             {props.project.sigil}
             {/* Waiting takes precedence — it represents a harness blocked on
-                the user; unread completed is the gentler nudge. Only one
-                dot in compact mode so the sigil stays legible. */}
-            <Show when={waitingForProject() > 0 || unreadCompletedForProj() > 0}>
+                the user, so it carries its count, as on a full tab; unread
+                completed is the gentler nudge, a dot. One mark at a time so
+                the sigil stays legible. */}
+            <Show
+              when={waitingForProject() > 0}
+              fallback={
+                <Show when={unreadCompletedForProj() > 0}>
+                  <span
+                    aria-hidden="true"
+                    class="pointer-events-none absolute right-0.5 h-1.5 w-1.5 rounded-[2px] bg-success"
+                    classList={{ "bottom-0.5": props.active, "top-0.5": !props.active }}
+                  />
+                </Show>
+              }
+            >
               <span
                 aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 h-1.5 w-1.5 rounded-[2px]"
-                classList={{
-                  "bottom-0.5": props.active,
-                  "top-0.5": !props.active,
-                  "bg-warning animate-pulse": waitingForProject() > 0,
-                  "bg-success": waitingForProject() === 0,
-                }}
-              />
+                data-testid={`needs-you-${props.project.slug}`}
+                class={`pointer-events-none absolute right-0 min-w-3 rounded-[3px] px-0.5 text-center font-mono text-[9px] font-semibold leading-3 tabular-nums ${NEEDS_YOU_MARK}`}
+                classList={{ "bottom-0": props.active, "top-0": !props.active }}
+              >
+                {waitingForProject()}
+              </span>
             </Show>
           </TooltipTrigger>
           <TooltipPortal>
@@ -919,8 +935,8 @@ export const TopRow: Component = () => {
 
   // Attention among the stacked projects, so nothing waits unseen behind the
   // stack button. Waiting outranks finished, as on a compact tab.
-  const stackWaiting = createMemo(() =>
-    stackedProjects().some((p) => harnessCountsForProject(p.slug).waiting > 0),
+  const stackWaiting = createMemo(
+    () => stackedProjects().filter((p) => harnessCountsForProject(p.slug).waiting > 0).length,
   );
   const stackUnread = createMemo(() =>
     stackedProjects().some((p) => unreadCompletedForProject(p.slug) > 0),
@@ -1123,13 +1139,20 @@ export const TopRow: Component = () => {
                       )}
                     </For>
                     <span class="ml-1.5 text-[10px] tabular-nums">{stackedProjects().length}</span>
-                    <Show when={stackWaiting()}>
+                    {/* Stacked projects that need the user, counted with the
+                        tab's own mark. A project that needs the user takes a
+                        tab whenever one can be freed, so this shows only
+                        when every tab needs the user too. */}
+                    <Show when={stackWaiting() > 0}>
                       <span
-                        aria-hidden="true"
-                        class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-[2px] bg-warning"
-                      />
+                        class={`${TAB_COUNT_CLASS} ml-1.5 ${NEEDS_YOU_MARK}`}
+                        title={`${stackWaiting()} more project${stackWaiting() === 1 ? " needs" : "s need"} you`}
+                        data-testid="project-stack-needs-you"
+                      >
+                        {stackWaiting()}
+                      </span>
                     </Show>
-                    <Show when={!stackWaiting() && stackUnread()}>
+                    <Show when={stackWaiting() === 0 && stackUnread()}>
                       <span
                         aria-hidden="true"
                         class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-success"
@@ -1154,7 +1177,9 @@ export const TopRow: Component = () => {
                               {project.name || project.slug}
                             </span>
                             <Show when={harnessCountsForProject(project.slug).waiting > 0}>
-                              <span class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-[2px] bg-warning" />
+                              <span class={`${TAB_COUNT_CLASS} shrink-0 ${NEEDS_YOU_MARK}`}>
+                                {harnessCountsForProject(project.slug).waiting}
+                              </span>
                             </Show>
                             <Show when={unreadCompletedForProject(project.slug) > 0}>
                               <span class="h-1.5 w-1.5 shrink-0 rounded-[2px] bg-success" />

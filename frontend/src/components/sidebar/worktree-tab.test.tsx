@@ -198,7 +198,7 @@ describe("<WorktreeTab> waiting sessions", () => {
 
     // Two of its own waiting; the working one and the other worktree's don't count.
     const badge = screen.getByText("2");
-    expect(badge.className).toContain("text-warning");
+    expect(badge.className).toContain("bg-warning");
 
     applyAgentStateToTerminal("a-1", "idle");
     expect(screen.getByText("1")).toBeTruthy();

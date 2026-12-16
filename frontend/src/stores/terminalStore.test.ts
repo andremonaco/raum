@@ -168,6 +168,19 @@ describe("terminalStore harness counts", () => {
     expect(harnessCountsForProject("alpha").idle).toBe(0);
   });
 
+  it("takes the snapshot's state over a record an earlier upsert made", () => {
+    // An upsert lands before the launch snapshot: no state is known yet.
+    upsertTerminal(terminal({ session_id: "early" }));
+    expect(harnessCountsForProject("alpha").waiting).toBe(0);
+
+    // The snapshot then says the session is waiting on a permission.
+    updateSessionState("early", "claude-code", "waiting", null, { seeded: true });
+    setTerminals([terminal({ session_id: "early" })]);
+
+    expect(waitingCount()).toBe(1);
+    expect(harnessCountsForProject("alpha").waiting).toBe(1);
+  });
+
   it("buffers agent states that arrive before the terminal exists", () => {
     applyAgentStateToTerminal("pending-waiting", "waiting");
     applyAgentStateToTerminal("pending-working", "working");

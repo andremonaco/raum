@@ -45,6 +45,7 @@ import {
   retainPrStream,
 } from "../../stores/githubStore";
 import { harnessCountsForWorktree } from "../../stores/terminalStore";
+import { NEEDS_YOU_MARK } from "../../lib/needsYou";
 import { prChipLabel, prNumberClass, prSummaryLines } from "../../lib/prChip";
 import { createCountUp } from "../../lib/createCountUp";
 import { GitBranchIcon, GitMergeIcon, LoaderIcon, PlusIcon } from "../icons";
@@ -421,7 +422,7 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
               <Show when={waiting() > 0}>
                 <Hint
                   label={`${waiting()} session${waiting() === 1 ? " is" : "s are"} waiting for your input`}
-                  class="shrink-0 rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+                  class={`shrink-0 rounded-[4px] px-1 font-mono text-[10px] font-semibold leading-4 tabular-nums ${NEEDS_YOU_MARK}`}
                 >
                   {waiting()}
                 </Hint>

@@ -22,6 +22,7 @@ import { createEffect, createMemo, createRoot, createSignal } from "solid-js";
 
 import { activeProjectSlug, type ProjectListItem } from "./projectStore";
 import { visibleProjects } from "./projectVisibility";
+import { harnessCountsForProject } from "./terminalStore";
 
 const STORAGE_KEY = "raum.projects.recentSlots";
 
@@ -55,6 +56,12 @@ export function fitsRoom(room: TabRoom, tabs: readonly string[], stacked: boolea
 /**
  * Next slot assignment for the given visible projects, active project and
  * room. Pure: the same inputs give the same slots.
+ *
+ * `needsYou` holds the projects with a session waiting on the user. Such a
+ * project never waits in the stack while a tab nobody waits on could make
+ * room: it takes the place of the tab used longest ago, the way a project
+ * picked from the stack does. Only when every tab left needs the user too
+ * does one stay stacked.
  */
 export function assignRecentSlots(
   prev: RecentSlotsState,
@@ -62,6 +69,7 @@ export function assignRecentSlots(
   active: string | undefined,
   now: number,
   room: TabRoom,
+  needsYou: ReadonlySet<string> = new Set(),
 ): RecentSlotsState {
   const visibleSet = new Set(visible);
   const lastUsed: Record<string, number> = {};
@@ -77,33 +85,48 @@ export function assignRecentSlots(
   if (fitsRoom(room, visible, false)) return { slots: [...visible], lastUsed };
 
   const slots = prev.slots.filter((slug) => visibleSet.has(slug));
-  // A project picked from the stack takes the place of the first tab given
-  // up for it, rather than joining at the end.
-  let incoming = current && !slots.includes(current) ? current : undefined;
-  if (incoming) slots.push(incoming);
-
-  // Too many tabs: give up the one used longest ago until the rest fit. The
-  // active project was just stamped `now`, and is skipped anyway, so it keeps
-  // its tab even when nothing fits beside it.
-  while (slots.length > 1 && !fitsRoom(room, slots, true)) {
+  // Projects coming out of the stack: the active one first, then those that
+  // need the user, in their usual order. Each takes the place of the first
+  // tab given up for it, rather than joining at the end.
+  const incoming: string[] = [];
+  if (current && !slots.includes(current)) incoming.push(current);
+  for (const slug of visible) {
+    if (slug !== current && needsYou.has(slug) && !slots.includes(slug)) incoming.push(slug);
+  }
+  const holdsTab = (slug: string) => slug === current || needsYou.has(slug);
+  // The tab used longest ago among those `canGo` allows, or -1.
+  const oldestSlot = (canGo: (slug: string) => boolean): number => {
     let oldest = -1;
     for (let i = 0; i < slots.length; i++) {
-      if (slots[i] === current) continue;
+      if (!canGo(slots[i]!)) continue;
       if (oldest === -1 || (lastUsed[slots[i]!] ?? 0) < (lastUsed[slots[oldest]!] ?? 0)) {
         oldest = i;
       }
     }
-    if (oldest === -1) break;
-    if (incoming) {
-      // `incoming` is the active project, last in the list, so `oldest` is
-      // before it: move it there.
-      slots[oldest] = incoming;
-      slots.pop();
-      incoming = undefined;
-    } else {
-      slots.splice(oldest, 1);
+    return oldest;
+  };
+
+  // Too many tabs: give up the one used longest ago until the rest fit. The
+  // active project was just stamped `now`, and is skipped anyway, so it keeps
+  // its tab even when nothing fits beside it.
+  while (slots.length + incoming.length > 1 && !fitsRoom(room, [...slots, ...incoming], true)) {
+    let oldest = oldestSlot((slug) => !holdsTab(slug));
+    if (oldest === -1) {
+      // Every tab left is the active project or needs the user. A project
+      // that needs the user and has no tab yet stays in the stack, whose
+      // mark still shows it; the active project always comes in.
+      if (incoming.length > 0 && incoming[incoming.length - 1] !== current) {
+        incoming.pop();
+        continue;
+      }
+      oldest = oldestSlot((slug) => slug !== current);
+      if (oldest === -1) break;
     }
+    const next = incoming.shift();
+    if (next) slots[oldest] = next;
+    else slots.splice(oldest, 1);
   }
+  slots.push(...incoming);
 
   // Room left: stacked projects get a tab again, in their usual order.
   for (const slug of visible) {
@@ -155,16 +178,29 @@ const exported = createRoot(() => {
   // Unknown until the top row has been laid out and measured it.
   const [room, setRoom] = createSignal<TabRoom | undefined>(undefined, { equals: sameRoom });
 
+  /** Visible projects with a session waiting on the user: they get a tab. */
+  const needsYou = createMemo<ReadonlySet<string>>(
+    () =>
+      new Set(
+        visibleProjects()
+          .filter((p) => harnessCountsForProject(p.slug).waiting > 0)
+          .map((p) => p.slug),
+      ),
+    new Set<string>(),
+    { equals: (a, b) => a.size === b.size && [...a].every((slug) => b.has(slug)) },
+  );
+
   createEffect(() => {
     const visible = visibleProjects().map((p) => p.slug);
     const active = activeProjectSlug();
     const currentRoom = room();
+    const waiting = needsYou();
     // An empty list is the pre-hydration state, not "every project is gone",
     // and without a measured room there is nothing to fit the tabs to: keep
     // the persisted slots until both are known.
     if (visible.length === 0 || !currentRoom) return;
     const prev = state();
-    const next = assignRecentSlots(prev, visible, active, Date.now(), currentRoom);
+    const next = assignRecentSlots(prev, visible, active, Date.now(), currentRoom, waiting);
     const slotsChanged =
       next.slots.length !== prev.slots.length || next.slots.some((s, i) => s !== prev.slots[i]);
     if (!slotsChanged && (!active || prev.lastUsed[active] !== undefined)) {

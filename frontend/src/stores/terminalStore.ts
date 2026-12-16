@@ -141,7 +141,13 @@ function hydrateTerminalRecord(item: TerminalListItem, existing?: TerminalRecord
   return {
     ...item,
     dead: item.dead ?? false,
-    workingState: existing?.workingState ?? pending ?? mapAgentState(agentState),
+    // The agent store's reading wins: it takes every transition this store
+    // takes, and the snapshot besides. A record made from an upsert that
+    // landed before the launch snapshot would otherwise keep `idle` while
+    // the session waits — the toast asking for it, its project tab blank.
+    workingState: agentState
+      ? mapAgentState(agentState)
+      : (existing?.workingState ?? pending ?? "idle"),
     paneContext: sameLifecycle ? existing?.paneContext : undefined,
   };
 }

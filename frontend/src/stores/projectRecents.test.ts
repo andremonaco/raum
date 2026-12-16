@@ -61,6 +61,32 @@ describe("assignRecentSlots", () => {
     expect(next.slots).toEqual(["b"]);
   });
 
+  it("gives a stacked project that needs the user the tab used longest ago", () => {
+    const prev = { slots: ["a", "b", "c"], lastUsed: { a: 5, b: 2, c: 7 } };
+    const visible = ["a", "b", "c", "d", "e"];
+    const next = assignRecentSlots(prev, visible, "a", 9, room(350), new Set(["e"]));
+    expect(next.slots).toEqual(["a", "e", "c"]);
+  });
+
+  it("keeps the tab of a project that needs the user when the row narrows", () => {
+    const prev = { slots: ["a", "b", "c", "d"], lastUsed: { a: 4, b: 1, c: 3, d: 2 } };
+    const visible = ["a", "b", "c", "d", "e"];
+    const next = assignRecentSlots(prev, visible, "a", 9, room(250), new Set(["b"]));
+    expect(next.slots).toEqual(["a", "b"]);
+  });
+
+  it("leaves a project that needs the user stacked when every tab needs the user too", () => {
+    const prev = { slots: ["a", "b"], lastUsed: { a: 4, b: 3 } };
+    const next = assignRecentSlots(prev, ["a", "b", "c"], "a", 9, room(250), new Set(["b", "c"]));
+    expect(next.slots).toEqual(["a", "b"]);
+  });
+
+  it("still gives the active project a tab when every other tab needs the user", () => {
+    const prev = { slots: ["a", "b"], lastUsed: { a: 4, b: 3 } };
+    const next = assignRecentSlots(prev, ["a", "b", "c"], "c", 9, room(250), new Set(["a", "b"]));
+    expect(next.slots).toEqual(["a", "c"]);
+  });
+
   it("drops a slot whose project is no longer visible and refills it", () => {
     const prev = { slots: ["a", "b", "c"], lastUsed: { a: 5, b: 2, c: 7 } };
     const next = assignRecentSlots(prev, ["a", "c", "d", "e", "f"], "a", 9, room(350));
