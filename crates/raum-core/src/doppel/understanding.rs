@@ -44,8 +44,8 @@ pub use checks::{
     status_check, wanted_checks,
 };
 pub use overview::{
-    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, later_note, listed,
-    overview_due, overview_text, prepare_overview, understanding_view,
+    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, listed, overview_due,
+    overview_text, prepare_overview, understanding_view,
 };
 pub use state::{
     NowLine, OperateSight, Sight, SightInput, SightStatus, StageSight, no_log_reader,
@@ -770,10 +770,6 @@ pub struct Overview {
     pub seq: Option<u64>,
     /// Shown from the files alone after studies kept failing.
     pub files_only: bool,
-    /// Stage key → the line the owner was last told for where it runs, how
-    /// it is watched and releases; a later study that changes one says so.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub announced: BTreeMap<String, String>,
 }
 
 /// The project model.

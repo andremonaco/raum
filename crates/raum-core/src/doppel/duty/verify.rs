@@ -12,9 +12,11 @@
 //! (`verify` with the check's id, [`apply_run_answers`]). Code settles the check
 //! only when that run was shown with it, passed, and is at the commit or at
 //! one that contains it (one ancestry question at the next beat, [`pair`]);
-//! the run failing there hands it to the developer. Nothing covering it
-//! after a day hands it to the developer too, in the session's words.
-//! Running out of time ends on the developer, never green.
+//! the run failing there hands it to the developer, as does a session that
+//! left it failing. What doppel cannot confirm (the session could not run
+//! it, the change was never committed, no run covered it in a day) is set
+//! aside with why ([`set_aside`]): recorded, never green, and not handed
+//! to the developer, who heard the session say it.
 //!
 //! The turns three failed looks in a row read without judging are kept on
 //! the ledger (`Ledger::unjudged_turns`) and shown to the next look.
@@ -352,8 +354,8 @@ fn new_duty(claim: &VerifyClaim, evidence: Evidence) -> NewDuty {
     };
     let (state, next_actor, result) = match (claim.kind, &claim.revision) {
         (ClaimKind::Skipped, None) => (
-            DutyState::Blocked,
-            Actor::Developer,
+            DutyState::Dropped,
+            Actor::Doppel,
             Some("doppel cannot follow it here: this is not a git repository.".to_string()),
         ),
         (ClaimKind::Skipped, Some(_)) => (DutyState::Open, Actor::Doppel, None),
@@ -368,8 +370,8 @@ fn new_duty(claim: &VerifyClaim, evidence: Evidence) -> NewDuty {
             Some(format!("The session left it failing: {quoted}.")),
         ),
         (ClaimKind::Unknown, _) => (
-            DutyState::Blocked,
-            Actor::Developer,
+            DutyState::Dropped,
+            Actor::Doppel,
             Some(format!("The session could not run it: {quoted}.")),
         ),
     };
@@ -565,9 +567,30 @@ fn hand_over(
     true
 }
 
-fn block(duty: &Duty, now: u64, result: String, source: EvidenceSource, url: Option<&str>) -> Step {
+/// Stop following a check doppel cannot confirm, keeping `result` as why:
+/// recorded and never green, but not the developer's to act on. Whether it
+/// changed.
+fn set_aside(d: &mut Duty, now: u64, result: String) -> bool {
+    if !d.state.is_live() {
+        return false;
+    }
+    d.state = DutyState::Dropped;
+    d.next_actor = Actor::Doppel;
+    d.retry_at_ms = None;
+    d.evidence.push(Evidence {
+        source: EvidenceSource::Code,
+        revision: d.anchor.revision.as_ref().map(|r| r.head.clone()),
+        at_ms: now,
+        text: result.clone(),
+        ..Evidence::default()
+    });
+    d.result = Some(result);
+    true
+}
+
+fn aside(duty: &Duty, now: u64, result: &str) -> Step {
     let mut d = duty.clone();
-    if hand_over(&mut d, now, result, source, url) {
+    if set_aside(&mut d, now, result.to_string()) {
         Step::To(Box::new(d))
     } else {
         Step::Stay
@@ -582,12 +605,10 @@ fn commit_step(duty: &Duty, seen: &Seen) -> Step {
     match seen.worktrees.get(worktree) {
         None | Some(Look::NotAsked) => Step::Stay,
         Some(Look::Blind(why)) => Step::Blind(why.clone()),
-        Some(Look::Gone) => block(
+        Some(Look::Gone) => aside(
             duty,
             now,
-            "The worktree was removed before the change was committed.".to_string(),
-            EvidenceSource::Code,
-            None,
+            "The worktree was removed before the change was committed.",
         ),
         Some(Look::Seen(current)) if current.head != rev.head => {
             let mut d = duty.clone();
@@ -603,13 +624,9 @@ fn commit_step(duty: &Duty, seen: &Seen) -> Step {
             });
             Step::To(Box::new(d))
         }
-        Some(Look::Seen(_)) if now.saturating_sub(duty.step_since_ms) >= COMMIT_WAIT_MS => block(
-            duty,
-            now,
-            "The change is still not committed.".to_string(),
-            EvidenceSource::Code,
-            None,
-        ),
+        Some(Look::Seen(_)) if now.saturating_sub(duty.step_since_ms) >= COMMIT_WAIT_MS => {
+            aside(duty, now, "The change was not committed.")
+        }
         Some(Look::Seen(_)) => Step::Stay,
     }
 }
@@ -727,15 +744,13 @@ fn ci_step(duty: &Duty, seen: &Seen) -> Step {
         detail.named = None;
         detail.runs = shown;
         detail.write(&mut d);
-        hand_over(
+        set_aside(
             &mut d,
             now,
             format!(
                 "No CI run was confirmed for it in a day. The session said: “{}”.",
                 session_words(duty)
             ),
-            EvidenceSource::Code,
-            None,
         );
         return Step::To(Box::new(d));
     }

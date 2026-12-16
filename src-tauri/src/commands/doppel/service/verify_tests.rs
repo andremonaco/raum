@@ -245,7 +245,7 @@ fn a_claim_left_failing_is_told_after_the_mutation() {
     let applying = look(
         &svc,
         vec![DoppelOp {
-            kind: Some("unknown".into()),
+            kind: Some("failed".into()),
             ..skipped(seq.to_string())
         }],
     );

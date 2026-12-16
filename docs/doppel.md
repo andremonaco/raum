@@ -62,8 +62,8 @@ doppel keeps a short record of where each project stands:
   guess from what you typed to your agents in raum and your own commits in the
   last two weeks. Never from messages other agents or doppel sent, and never
   from a prompt when raum could not tell who wrote it. A guess says so, and runs
-  out a week after the last sign of it. When the guess changes, doppel says it
-  in the chat, at most once a day.
+  out a week after the last sign of it. A guess is never said in the chat:
+  it shows in the project's settings, where you can drop it.
 - **When it was last worked on**, or that doppel could not tell.
 
 raum reads releases, deployments, how many people outside the project opened
@@ -105,7 +105,7 @@ all projects, and something a look was already shown is not picked again for
 a week.
 
 doppel understands a project before it does anything of its own there. Until
-it has shown you its first overview of the project, it picks only work that
+it has taken its first overview of the project, it picks only work that
 is due, and no look starts an investigation, a fix or a health check on its
 own: it recommends them instead. It also researches no dependencies,
 explores nothing, makes no guess at what you are working toward and
@@ -300,7 +300,7 @@ only buttons are the answers under a question doppel asks.
   a session is working on has **Show the session**. One from a look doppel
   started on its own has **Why this?**, which says what it picked and why.
 - **Questions**: the read-only checks it would like to run, asked together
-  right under its overview with each exact command, **Allow** and **Not
+  once its overview is taken, with each exact command, **Allow** and **Not
   these** under them and **Leave out** in the ⋯ menu for a single one; or a watch or
   routine the repository asks to run, with the exact command or instruction,
   **Allow** and **Not this one**. A question is the one message with buttons
@@ -525,10 +525,12 @@ settled:
   shown the newest CI runs on its branch (workflow, result, commit) and
   says which run covers the check, or that none does. raum settles it only
   when that run was shown, passed, and ran at that commit or at a later one
-  that contains it; it says so in your next briefing. The run fails, no run
-  is confirmed for it within a day, or the session left it failing or could
-  not run it: one message in the session's words, pinned until you answer
-  it.
+  that contains it; it says so in your next briefing. The run fails, or the
+  session left it failing: one message in the session's words, pinned until
+  you answer it. What doppel cannot confirm (the session could not run it,
+  the change was never committed, no run covered it within a day) it stops
+  following without a message, since you heard the session say it; it is
+  kept with why, and never counts as passed.
 - **A failure.** A red default branch, a failing deployment or health
   check, an open security alert or audit finding stays open until a watch
   that looked at it reports it gone. A watch doppel could not read, or one
@@ -646,8 +648,8 @@ message never lets doppel explore on its own. How often, and how:
 | none | general ideas every `ideas_days`, if you set it | nothing |
 
 Nothing happens with `research = "off"`, with the `ideas` source switched
-off, while less than half of the budget is left, or before doppel has shown
-you its first overview of the project.
+off, while less than half of the budget is left, or before doppel has taken
+its first overview of the project.
 
 - **An offer** is one cheap run with no tools at all: it sees only your
   focus and the lines of yours it came from, and suggests one question. The
@@ -948,27 +950,25 @@ noted in words. A note raum does not take
 is not dropped in silence: why goes to the follow-up run when there is one,
 and into raum's log.
 
-**The overview.** When the first study is done, doppel posts its overview
-of the project in the chat, once: what its passes were shown ("I read 5
-files and 12 chats (Claude Code)", each file counted once), one line for
-each of the nine
-areas, what is true right now, what it can see, what it cannot see and why,
-and what it could not find ("If you know, tell me in a reply."). When it
-found running parts it can check, the [one question](#observing-the-running-system)
-about those checks comes right under it. When studies keep failing (three
-in a row), the overview says so and shows what the files alone show, so no
-project stays without one; the next study that finishes posts a full one.
-After you choose **study the project again**, the study ends in a new
-overview too. Until the first overview is shown, doppel starts nothing of
-its own in the project beyond what is due (see
+**The overview.** When the first study is done, doppel takes its overview
+of the project, once: what its passes were shown ("I read 5 files and 12
+chats (Claude Code)", each file counted once), one line for each of the
+nine areas, what is true right now, what it can see, what it cannot see and
+why, and what it could not find. It is not posted in the chat: the
+project's settings show it. When it found running parts it can check, the
+[one question](#observing-the-running-system) about those checks opens
+with it. When studies keep failing (three in a row), the overview is taken
+from what the files alone show, so no project stays without one; the next
+study that finishes takes a full one. After you choose **study the project
+again**, the study ends in a new overview, and that one is the answer in
+the chat. Until the first overview is taken, doppel starts nothing of its
+own in the project beyond what is due (see
 [What it works on](#what-it-works-on)).
 
-**Later.** When a later study changes what it knows about where the project
-runs, how it is watched or its releases, doppel says so in one message
-("How it is watched changed: Sentry `shop-web`: …"). The other areas change
-quietly; the settings view shows them. What it could not find the overview
-says once and the settings view keeps showing; doppel does not ask about it
-again.
+**Later.** What a later study changes (where the project runs, how it is
+watched, its releases, any area) the settings view shows; the chat says
+nothing about it. What it could not find stays listed there; doppel does
+not ask about it.
 
 **Answering and correcting it.** Answer a gap, or say a note is wrong, in
 any message to the project, a reply or not (see
@@ -1057,7 +1057,7 @@ line that fit a short character set, and only when the command passes the
 read-only test below on its own. A part named only in an agent's chat or in text
 anyone can write gets none; one you name in a message to doppel gets its
 check through the next question. All of them are asked together, as **one
-question** in the chat, right under the overview: "May I run these 2
+question** in the chat, once the overview is taken: "May I run these 2
 read-only checks? They run on this computer with your own login, about
 every 30 minutes, and I only speak up when something changes.", then each
 check with its exact command. **Allow** runs every check not left out (each
@@ -1568,8 +1568,8 @@ missed while raum was closed fires once when raum opens, not once per missed
 slot.
 
 A routine's look behaves like every other background look: when it raises
-something, the card appears and the thread gets the usual "New: …" line;
-when there is nothing to raise, it says nothing.
+something, the card appears in the chat as its own job, with no line
+saying it is new; when there is nothing to raise, it says nothing.
 
 Custom watches and routines are sources like the built-in ones: a card one
 of them raises sits in the stage it declared, a standing instruction that
@@ -2320,7 +2320,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
-  `overview.rs` (the overview, later notes and the settings view).
+  `overview.rs` (the overview and the settings view).
   The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
   `crates/raum-core/src/config.rs`.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
@@ -2337,7 +2337,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   paid steps: their gate, one at a time, their runs, and the card Fix,
   Investigate and Clean up work on), `picture.rs` (what a
   project's settings show of it: what is owed and where it stands),
-  `understanding.rs` (posting the overview,
+  `understanding.rs` (taking the overview,
   answering the check question, the lookups), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the

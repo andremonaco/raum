@@ -2,7 +2,7 @@ use super::*;
 use crate::agent::AgentKind;
 use crate::doppel::model::FactState;
 use crate::doppel::sources::SourceStatus;
-use crate::doppel::understanding::testkit::{DAY, NOW, file, note, part, shop, sources};
+use crate::doppel::understanding::testkit::{DAY, NOW, file, note, shop, sources};
 use crate::doppel::{WATCH_AUDIT, WATCH_CI, WATCH_ISSUES};
 
 fn ctx(sources: &[SourceView], observe_off: bool) -> OverviewContext<'_> {
@@ -252,67 +252,6 @@ fn the_overview_drops_what_a_model_noted_before_the_model_held_it() {
     overview(&mut l, &sources(), false);
     let kept: Vec<&str> = l.knowledge.facts.iter().map(|f| f.id.as_str()).collect();
     assert_eq!(kept, ["f3", "f4"], "the developer's and recent work stay");
-}
-
-#[test]
-fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
-    let mut l = shop();
-    // Before the overview there is nothing to compare with.
-    assert_eq!(later_note(&mut l), None);
-    overview(&mut l, &sources(), false);
-    assert_eq!(later_note(&mut l), None, "nothing changed");
-    // Another stage changes silently.
-    note(
-        &mut l,
-        "stack.data",
-        "Postgres on Neon",
-        file("db/schema.sql", 1, "create table lamps"),
-    );
-    assert_eq!(later_note(&mut l), None);
-    // How it is watched changed.
-    part(
-        &mut l,
-        "observe.monitoring",
-        "sentry",
-        "shop-web",
-        &[],
-        file("sentry.client.config.ts", 2, "Sentry.init"),
-    );
-    assert_eq!(
-        later_note(&mut l).as_deref(),
-        Some("How it is watched changed: Sentry `shop-web`: Runs as shop-web.")
-    );
-    assert_eq!(later_note(&mut l), None, "said once");
-    // Where it runs and releases at once: one row, two lines.
-    note(
-        &mut l,
-        "deploy.environments",
-        "production and staging",
-        file("fly.staging.toml", 1, "app = \"shop-web-staging\""),
-    );
-    let id = l
-        .understanding
-        .entries
-        .iter()
-        .find(|e| e.kind() == "release.process")
-        .unwrap()
-        .id
-        .clone();
-    l.understanding.entries.retain(|e| e.id != id);
-    note(
-        &mut l,
-        "release.process",
-        "release-please tags `v*` from main",
-        file(".github/workflows/release.yml", 3, "release-please"),
-    );
-    assert_eq!(
-        later_note(&mut l).as_deref(),
-        Some(
-            "Where it runs changed: Fly.io app `shop-web`: Runs as shop-web; production and \
-             staging; `fly deploy` from the `deploy.yml` workflow.\n\
-             Releases changed: release-please tags `v*` from main."
-        )
-    );
 }
 
 #[test]

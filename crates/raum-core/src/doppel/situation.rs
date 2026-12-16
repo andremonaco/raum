@@ -101,8 +101,6 @@ pub struct Situation {
     pub dismissed: BTreeSet<String>,
     /// When a focus was last drafted.
     pub last_draft_ms: u64,
-    /// When the last "my guess" message was posted.
-    pub last_guess_post_ms: u64,
     /// When selection alone last started a run here.
     pub last_elective_ms: u64,
     /// [`Selection::subject`] (and facts a look was shown) → when.
@@ -1489,8 +1487,6 @@ fn has_claim_marker(text: &str) -> bool {
 pub const FOCUS_EVIDENCE_WINDOW_MS: u64 = 14 * DAY_MS;
 /// A focus is drafted at most this often.
 pub const FOCUS_DRAFT_GAP_MS: u64 = DAY_MS;
-/// "My guess at …" is said at most this often.
-pub const GUESS_POST_GAP_MS: u64 = DAY_MS;
 /// Typed prompts and commits shown, each.
 const MAX_EVIDENCE_EACH: usize = 20;
 /// Longest evidence line shown.
@@ -1750,27 +1746,6 @@ impl Situation {
         }
         self.focus = Some(draft);
         DraftStored::New
-    }
-
-    /// "My guess at what you are working toward: …" for a guess with new
-    /// words, at most once a day; marks it said. `None` when not due or
-    /// when the focus is not a live guess.
-    pub fn take_guess_line(&mut self, now_ms: u64, offset_min: i32) -> Option<String> {
-        let due = self.last_guess_post_ms > now_ms
-            || now_ms - self.last_guess_post_ms >= GUESS_POST_GAP_MS;
-        let focus = self
-            .live_focus(now_ms)
-            .filter(|f| f.set_by == FocusSource::Drafted)?;
-        if !due {
-            return None;
-        }
-        let line = format!(
-            "My guess at what you are working toward: “{}” (from what you typed on {}). Tell me if it is wrong.",
-            focus.text,
-            day_label(focus.newest_evidence_ms(), now_ms, offset_min)
-        );
-        self.last_guess_post_ms = now_ms;
-        Some(line)
     }
 }
 
