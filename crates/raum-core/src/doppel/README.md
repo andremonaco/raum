@@ -139,6 +139,13 @@ Each names the code that enforces it. Never loosen one without a test.
   (`fix_not_now`) also keeps that fix from starting on its own.
 - A message carries no summary of counts over a time span and no time
   wording of its own; the bubble's timestamp says when.
+- The chat carries answers, results and what the user must decide, never
+  what doppel noticed or learned on its own: no line that a card is new
+  (it is its own job), no guess at what the user is working toward
+  (`service/focus.rs`), no study overview or later "changed" note unless
+  the user asked for the study (`understanding::take_overview`), no count
+  of issues it does not follow, and no check it could not confirm
+  (`duty::verify::set_aside`). Those show in the project's settings.
 - Settings → doppel holds the switch, urgent desktop notifications, the
   harness, the budget with a read-only line of last week's cost, and the
   projects with a switch each.
@@ -204,5 +211,5 @@ Each names the code that enforces it. Never loosen one without a test.
 - `reach`: banners, and when the user left.
 - `runtime`: the alive mark and gaps; restarts a cut-off investigation; hands back owed work.
 - `situation`: code-only inventory of where a project stands.
-- `understanding`: overview, check question, later notes.
+- `understanding`: overview, check question.
 - `watch`: model-free watch collectors.

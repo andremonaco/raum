@@ -33,7 +33,7 @@ use raum_core::doppel::deps::{
 };
 use raum_core::doppel::duty::maintain::{Nudge, nudge};
 use raum_core::doppel::duty::{Tell, evolve};
-use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect, answering};
+use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect};
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
@@ -2525,14 +2525,12 @@ impl DoppelService {
                 ledger.record_run(record);
                 true
             });
-            for (id, title) in &added {
-                self.post(
-                    slug,
-                    ThreadRole::Event,
-                    &format!("Dependency research: {title}"),
-                    Some(id),
-                );
-            }
+            // A card it raised is its own job in the chat: no line says so.
+            debug!(
+                project = slug,
+                added = added.len(),
+                "doppel: dependency research added cards"
+            );
             emit_changed(app, slug);
         }
     }
@@ -3363,22 +3361,8 @@ impl DoppelService {
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
-        for (id, title) in &added {
-            self.post_message(
-                slug,
-                answering(
-                    ThreadMessage {
-                        at_ms: now_ms(),
-                        role: ThreadRole::Event,
-                        text: format!("New: {title}"),
-                        item_id: Some(id.clone()),
-                        ..ThreadMessage::default()
-                    },
-                    None,
-                    Some(run_id.as_str()),
-                ),
-            );
-        }
+        // A new card is its own job in the chat: no line says it is new.
+        debug!(project = slug, run = %run_id, added = added.len(), "doppel: cards added");
         // Ending the activity tells the frontend, the new cards included.
         drop(activity);
         Ok(())
@@ -3504,22 +3488,7 @@ impl DoppelService {
         for tell in &outcome.tells {
             self.post_tell(slug, tell);
         }
-        for (id, title) in &outcome.added {
-            self.post_message(
-                slug,
-                answering(
-                    ThreadMessage {
-                        at_ms: now_ms(),
-                        role: ThreadRole::Event,
-                        text: format!("New: {title}"),
-                        item_id: Some(id.clone()),
-                        ..ThreadMessage::default()
-                    },
-                    None,
-                    Some(run_id.as_str()),
-                ),
-            );
-        }
+        // A new card is its own job in the chat: no line says it is new.
         // Ending the activity tells the frontend, the new items and the
         // reply included.
         drop(activity);
@@ -7314,11 +7283,11 @@ mod tests {
             text: "On it.".into(),
             ..ThreadMessage::default()
         };
-        let chat = answering(row(), Some(&addressed), Some("abc-0001"));
+        let chat = effects::answering(row(), Some(&addressed), Some("abc-0001"));
         assert_eq!(chat.reply_to, Some(7));
         assert_eq!(chat.reply_certainty, Some(ReplyCertainty::Explicit));
         assert_eq!(chat.run_id.as_deref(), Some("abc-0001"));
-        let look = answering(row(), None, Some("abc-0002"));
+        let look = effects::answering(row(), None, Some("abc-0002"));
         assert_eq!((look.reply_to, look.reply_certainty), (None, None));
         assert_eq!(look.run_id.as_deref(), Some("abc-0002"));
     }

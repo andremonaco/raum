@@ -685,7 +685,7 @@ fn muting_issues_drops_what_doppel_follows_of_them() {
 }
 
 #[test]
-fn issues_open_when_following_starts_are_one_count_line() {
+fn issues_open_when_following_starts_are_not_followed_and_not_said() {
     let fx = Fixture::with(&["a"]);
     fx.svc.mutate("a", |ledger, now| {
         ledger.work.viewer_login = "dev".into();
@@ -713,19 +713,9 @@ fn issues_open_when_following_starts_are_one_count_line() {
     };
     assert!(sync(now).is_empty());
     assert_eq!(fx.svc.ledger("a").work.respond_since_ms, now);
-    // Nothing moved since: nothing is read, nothing more is said.
+    // Nothing moved since: nothing is read, and nothing is said.
     assert!(sync(now + 60_000).is_empty());
-    let said: Vec<String> = fx
-        .svc
-        .thread("a", 50)
-        .into_iter()
-        .map(|m| m.text)
-        .filter(|t| t.contains("older open issues"))
-        .collect();
-    assert_eq!(
-        said,
-        ["2 older open issues are not followed (opened before doppel started following issues)."]
-    );
+    assert!(fx.svc.thread("a", 50).is_empty());
     assert!(fx.svc.store().duties("a", DutyFilter::All).is_empty());
 }
 

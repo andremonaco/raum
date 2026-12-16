@@ -13,8 +13,8 @@ use raum_core::doppel::duty::operate::operate_sight;
 use raum_core::doppel::sources::{SourceState, SourceView, source_views};
 use raum_core::doppel::understanding::{
     CheckAnswer, OverviewContext, PartRef, SightInput, StageSight, UnderstandingView,
-    answer_checks, finish_lookup, later_note, leave_out, lookups_due, open_check_question,
-    overview_due, prepare_overview, stage_sights, understanding_view,
+    answer_checks, finish_lookup, leave_out, lookups_due, open_check_question, overview_due,
+    prepare_overview, stage_sights, understanding_view,
 };
 use raum_core::doppel::{
     ActivityKind, Ledger, ProbeStatus, ThreadMessage, ThreadRole, validate_probe,
@@ -94,14 +94,15 @@ fn doppel_row(text: &str, now: u64) -> ThreadMessage {
     }
 }
 
-/// Post the overview of `slug` when one is due (plan 25 §3.11): in one
+/// Take the overview of `slug` when one is due (plan 25 §3.11): in one
 /// change the knowledge hands its model topics over, the check question
-/// opens, the project becomes ready and the row is written. If the row
+/// opens and the project becomes ready. It is said in the chat only when
+/// the owner asked for this study (`study_again`): what doppel learned on
+/// its own shows in the project's settings, not as a message. If that row
 /// cannot be written nothing of it is kept, so it is tried again. Returns
-/// whether it was posted. `study_again`: the owner asked for this study.
-/// `failure`: why the last study failed, for the overview from the files
-/// alone.
-pub(super) fn post_overview(
+/// whether one was taken. `failure`: why the last study failed, for the
+/// overview from the files alone.
+pub(super) fn take_overview(
     svc: &DoppelService,
     slug: &str,
     cfg: &DoppelConfig,
@@ -130,6 +131,10 @@ pub(super) fn post_overview(
             },
             now,
         );
+        if !study_again {
+            posted = true;
+            return true;
+        }
         match svc.store().append_thread(slug, doppel_row(&text, now)) {
             Ok(row) => {
                 ledger.understanding.overview.seq = Some(row.seq);
@@ -144,43 +149,15 @@ pub(super) fn post_overview(
         }
     });
     if posted {
-        info!(project = %slug, "doppel: overview posted");
+        info!(project = %slug, said = study_again, "doppel: overview taken");
     }
     posted
 }
 
-/// Say what `f` returns, in the same change as what `f` recorded; if the
-/// row cannot be written the ledger is left as it was.
-fn say(
-    svc: &DoppelService,
-    slug: &str,
-    f: impl FnOnce(&mut Ledger, u64) -> Option<String>,
-) -> bool {
-    let mut said = false;
-    svc.mutate(slug, |ledger, now| {
-        let before = ledger.clone();
-        let Some(text) = f(ledger, now) else {
-            return false;
-        };
-        match svc.store().append_thread(slug, doppel_row(&text, now)) {
-            Ok(_) => {
-                said = true;
-                true
-            }
-            Err(e) => {
-                warn!(error = %e, project = slug, "doppel: thread append failed");
-                *ledger = before;
-                false
-            }
-        }
-    });
-    said
-}
-
 /// When a study ends: the overview if one is due; otherwise, once the
-/// project is ready, a note if where it runs, how it is watched or its
-/// releases changed, and newly wanted checks (at most weekly). Nothing is
-/// asked before the overview.
+/// project is ready, newly wanted checks (at most weekly). What a later
+/// study changed shows in the project's settings, not in the chat. Nothing
+/// is asked before the overview.
 pub(super) fn after_study(
     svc: &DoppelService,
     slug: &str,
@@ -189,13 +166,12 @@ pub(super) fn after_study(
     study_again: bool,
     failure: Option<&str>,
 ) {
-    if post_overview(svc, slug, cfg, project, study_again, failure) {
+    if take_overview(svc, slug, cfg, project, study_again, failure) {
         return;
     }
     if !svc.ledger(slug).understanding.ready() {
         return;
     }
-    say(svc, slug, |ledger, _| later_note(ledger));
     open_question(svc, slug, cfg.observe);
 }
 
@@ -203,7 +179,7 @@ pub(super) fn after_study(
 /// kept failing before the overview existed), then, once the project is
 /// ready, newly wanted checks.
 pub(super) fn on_beat(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, project: &str) {
-    post_overview(svc, slug, cfg, project, false, None);
+    take_overview(svc, slug, cfg, project, false, None);
     if !svc.ledger(slug).understanding.ready() {
         return;
     }
@@ -475,10 +451,10 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_row_is_written_once_with_its_question() {
+    fn the_overview_is_taken_once_with_its_question_and_said_only_when_asked() {
         let (_dir, svc) = service_with_part();
         let cfg = DoppelConfig::default();
-        assert!(post_overview(&svc, "p", &cfg, "shop", false, None));
+        assert!(take_overview(&svc, "p", &cfg, "shop", false, None));
         let ledger = svc.ledger("p");
         assert!(ledger.understanding.ready());
         let q = ledger
@@ -487,6 +463,16 @@ mod tests {
             .as_ref()
             .expect("asked with the overview");
         assert_eq!(q.items[0].command, "fly status -a shop-web");
+        // Learned on its own: nothing in the chat.
+        assert!(svc.thread("p", 10).is_empty());
+        assert_eq!(ledger.understanding.overview.seq, None);
+        // Once; a beat or a later study says nothing either.
+        assert!(!take_overview(&svc, "p", &cfg, "shop", false, None));
+        after_study(&svc, "p", &cfg, "shop", false, None);
+        on_beat(&svc, "p", &cfg, "shop");
+        assert!(svc.thread("p", 10).is_empty());
+        // The owner asked to study it again: the answer is the overview.
+        assert!(take_overview(&svc, "p", &cfg, "shop", true, None));
         let thread = svc.thread("p", 10);
         assert_eq!(thread.len(), 1);
         assert_eq!(thread[0].role, ThreadRole::Doppel);
@@ -495,15 +481,10 @@ mod tests {
                 .text
                 .starts_with("I looked shop over. This is how I understand it.")
         );
-        assert_eq!(ledger.understanding.overview.seq, Some(thread[0].seq));
-        // Once; a beat or a later study says nothing more.
-        assert!(!post_overview(&svc, "p", &cfg, "shop", false, None));
-        after_study(&svc, "p", &cfg, "shop", false, None);
-        on_beat(&svc, "p", &cfg, "shop");
-        assert_eq!(svc.thread("p", 10).len(), 1);
-        // Study again: a fresh one.
-        assert!(post_overview(&svc, "p", &cfg, "shop", true, None));
-        assert_eq!(svc.thread("p", 10).len(), 2);
+        assert_eq!(
+            svc.ledger("p").understanding.overview.seq,
+            Some(thread[0].seq)
+        );
     }
 
     #[test]
@@ -537,15 +518,7 @@ mod tests {
             false,
             Some("the model did not answer"),
         );
-        let thread = svc.thread("p", 10);
-        assert!(
-            thread[0].text.starts_with(
-                "I could not finish reading shop (the model did not answer). This is what its \
-                 files show."
-            ),
-            "{}",
-            thread[0].text
-        );
+        assert!(svc.thread("p", 10).is_empty());
         let ledger = svc.ledger("p");
         assert!(ledger.understanding.ready());
         assert!(ledger.understanding.overview.files_only);
@@ -558,11 +531,12 @@ mod tests {
             observe: Autonomy::Off,
             ..DoppelConfig::default()
         };
-        // Checks off: the overview says so and nothing is asked, now or on
-        // a beat.
-        assert!(post_overview(&svc, "p", &cfg, "shop", false, None));
+        // Checks off: nothing is asked, now or on a beat, and the overview
+        // the owner asks for says so.
+        assert!(take_overview(&svc, "p", &cfg, "shop", false, None));
         on_beat(&svc, "p", &cfg, "shop");
         assert!(svc.ledger("p").understanding.question.is_none());
+        assert!(take_overview(&svc, "p", &cfg, "shop", true, None));
         assert!(
             svc.thread("p", 10)[0].text.ends_with(
                 "Checks are switched off for this project, so I will not ask to run any."

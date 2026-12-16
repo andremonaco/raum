@@ -2295,39 +2295,6 @@ fn draft_due_rules() {
 }
 
 #[test]
-fn a_new_guess_is_said_once_a_day() {
-    let n = now();
-    let lines = shown();
-    let mut s = Situation::default();
-    assert_eq!(s.take_guess_line(n, 0), None, "no guess");
-    let draft = accept_focus_draft(
-        &answer(vec![focus_op(
-            "Get the importer working",
-            "evolve",
-            &["p1", "p2"],
-        )]),
-        &lines,
-        n,
-    )
-    .unwrap();
-    s.store_focus_draft(draft, n);
-    assert_eq!(
-        s.take_guess_line(n, 0).as_deref(),
-        Some(
-            "My guess at what you are working toward: “Get the importer working” (from what \
-             you typed on 3 Dec). Tell me if it is wrong."
-        )
-    );
-    assert_eq!(s.last_guess_post_ms, n);
-    assert_eq!(s.take_guess_line(n + HOUR_MS, 0), None, "once a day");
-    assert!(s.take_guess_line(n + DAY_MS, 0).is_some());
-    // Never about the owner's own focus.
-    let mut owned = Situation::default();
-    owner_focus(&mut owned, "Ship the importer", n);
-    assert_eq!(owned.take_guess_line(n, 0), None);
-}
-
-#[test]
 fn the_focus_draft_keeps_the_digest_promise() {
     // Plain data, not instructions, and nothing to run.
     assert!(FOCUS_SYSTEM_PROMPT.contains("You have no tools"));

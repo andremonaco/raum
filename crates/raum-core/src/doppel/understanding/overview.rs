@@ -1,10 +1,10 @@
 //! The overview message (plan 25 §3.11): how doppel understands a project,
 //! posted once by code when its first study finished (or, after studies
 //! kept failing, from the files alone), with the one check question opened
-//! in the same change. Later notes for where it runs, how it is watched and
-//! its releases, the occasional question about a gap (§3.13), and the
-//! read-only settings view. Code decides when and writes every word;
-//! nothing a model writes decides either.
+//! in the same change, said in the chat only when the owner asked for the
+//! study. The occasional question about a gap (§3.13), and the read-only
+//! settings view. Code decides when and writes every word; nothing a
+//! model writes decides either.
 
 use serde::Serialize;
 
@@ -30,10 +30,6 @@ pub const NOT_SEEN_IN_OVERVIEW: usize = 5;
 pub const GAPS_IN_OVERVIEW: usize = 4;
 /// Why a files-only overview could not read more, when nobody said.
 pub const READING_FAILED: &str = "my reading kept failing";
-
-/// The stages a later study speaks up about when they change.
-pub const NOTED_STAGES: [LifeStage; 3] =
-    [LifeStage::Deploy, LifeStage::Observe, LifeStage::Release];
 
 /// Which overview is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,9 +208,9 @@ pub struct OverviewContext<'a> {
 /// model wrote about what the project is and how it runs before the model
 /// held them go (the developer's stay), the check question opens (not while
 /// checks are off, or when nothing is wanted), the project is ready
-/// ([`Understanding::ready`]), and the lines a later study compares with
-/// are kept. Returns the text to post; the caller sets `overview.seq` once
-/// the row is written, and restores the ledger if it could not be.
+/// ([`Understanding::ready`]). Returns the text to post; the caller sets
+/// `overview.seq` once the row is written, and restores the ledger if it
+/// could not be.
 pub fn prepare_overview(
     ledger: &mut Ledger,
     due: OverviewDue,
@@ -250,47 +246,10 @@ pub fn prepare_overview(
             now_ms: now,
         },
     );
-    let noted = noted_lines(&ledger.understanding);
     let overview = &mut ledger.understanding.overview;
-    overview.announced = noted;
     overview.shown_ms = now.max(1);
     overview.seq = None;
     text
-}
-
-/// Stage key → stage line of [`NOTED_STAGES`].
-fn noted_lines(u: &Understanding) -> std::collections::BTreeMap<String, String> {
-    NOTED_STAGES
-        .into_iter()
-        .map(|stage| (stage.key().to_string(), u.stage_line(stage)))
-        .collect()
-}
-
-/// After a later study (plan 25 §3.11): one row for what changed of where
-/// it runs, how it is watched and its releases since the owner was last
-/// told, recorded as told. Other stages change silently; the settings view
-/// shows them. `None` before the overview or when nothing of these changed.
-pub fn later_note(ledger: &mut Ledger) -> Option<String> {
-    let u = &mut ledger.understanding;
-    if !u.ready() {
-        return None;
-    }
-    let mut lines = Vec::new();
-    for stage in NOTED_STAGES {
-        let line = u.stage_line(stage);
-        let told = u.overview.announced.get(stage.key());
-        if told == Some(&line) {
-            continue;
-        }
-        let head = match stage {
-            LifeStage::Deploy => "Where it runs changed",
-            LifeStage::Observe => "How it is watched changed",
-            _ => "Releases changed",
-        };
-        lines.push(format!("{head}: {line}."));
-        u.overview.announced.insert(stage.key().to_string(), line);
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 // ── The settings view (plan 25 §3.15) ───────────────────────────────────
