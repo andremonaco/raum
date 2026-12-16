@@ -410,8 +410,8 @@ project that it started, and one line there says the rest ("No dependency
 update here waits for a fix.", "2 more dependency updates wait: ask again
 once these are done."). Each fix is followed to its pull request, and the
 thread says when it is green and ready for you to merge. A fix raum runs
-in its sandbox still asks before it is pushed (see
-[Pushing a fix](#pushing-a-fix)).
+in its sandbox asks before it is pushed unless you set Maintain to Handle
+it (see [Pushing a fix](#pushing-a-fix)).
 
 You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it notes what you said, close to your words, with your
@@ -716,8 +716,9 @@ session for everything else.
   not), make the change, run the checks and commit it with a message that
   says which checks it ran and how they went, and not to push. On an agent
   that can be kept from pushing (today Codex) it runs in a sandbox without
-  network, and once it has a commit doppel asks you once whether raum
-  should push it (see [Pushing a fix](#pushing-a-fix));
+  network, and once it has a commit raum pushes it where you set the stage
+  to Handle it, and otherwise doppel asks you once whether to (see
+  [Pushing a fix](#pushing-a-fix));
   on any other agent it runs with your
   own agent settings, like a session you start, and you push it yourself
   (the card says so). raum starts it itself, so a fix doppel decides on
@@ -1889,7 +1890,46 @@ pace.
 
 ## What it may do on its own
 
-doppel asks before it acts, and it **learns what it may do** from what you
+### The setup: how much it does in each stage
+
+When you switch doppel on (in onboarding, or the first time you open its
+space), it asks once how much it should take off your hands in each stage
+of your work, from a request to production:
+
+| Stage    | What it covers                     | Levels it offers                     |
+| -------- | ---------------------------------- | ------------------------------------ |
+| Plan     | Issues and requests from people    | Tell me, Get it ready                |
+| Build    | What your agents finish            | Tell me, Get it ready, Handle it     |
+| Review   | Pull requests waiting on someone   | Tell me, Get it ready                |
+| Test     | Checks and CI                      | Tell me, Get it ready, Handle it     |
+| Release  | Versions, changelogs, tags         | Tell me, Get it ready, Handle it     |
+| Deploy   | Getting it to where it runs        | Tell me, Get it ready                |
+| Operate  | Production: errors, health, logs   | Tell me, Get it ready, Handle it     |
+| Maintain | Dependencies and security alerts   | Tell me, Get it ready, Handle it     |
+
+**Tell me**: doppel watches, checks what it finds, and tells you; anything
+that changes code, runs a check against your infrastructure or uses the
+stronger model waits for your click. **Get it ready**: it investigates on
+its own and prepares the fix in a sandbox; pushing it waits for your Allow.
+**Handle it**: it does the work end to end: raum pushes its fix and opens
+the pull request without asking (see [Pushing a fix](#pushing-a-fix)), and
+in Maintain it merges green Dependabot patch updates. Requests and reviews
+are other people's words and deploying is production, so doppel at most
+prepares them. Each stage shows what you would see in the chat at each
+level, and what doppel never does there.
+
+The suggestion: Build, Test and Maintain handled (work that ends in a pull
+request whose checks say whether it holds), Deploy told, the rest prepared.
+Nothing is saved until you click **Use these**; it is stored as
+`[doppel.lifecycle]` in `config.toml`, and a project's `project.toml` can
+set stages of its own (`[doppel.lifecycle] release = "handle"`); a
+committed `.raum.toml` can only lower one. Each stage caps the older
+switches below: `research`, `fix` and `observe` are raised to what the
+levels allow, and a stage set lower holds them back there.
+
+### Learning
+
+doppel **learns what it may do** from what you
 do. When you started three of the investigations it suggested, started three
 of its fixes yourself, or allowed its checks three times without refusing
 them, it asks in the chat, once: "Should I … on my own in this
@@ -1900,11 +1940,17 @@ of this in Settings: ask doppel in the chat what it may do, and tell it
 there to ask again ("ask me before you fix anything", "ask me before you
 investigate"), which takes the permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
-only take a permission away, never grant one, so nothing an agent read can
-talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
+only take a permission away, so nothing an agent read can talk doppel into
+more autonomy. The one exception is a stage of the setup: "handle
+releases", "only tell me about deploys" or "get dependency updates ready"
+sets that stage, for the project you wrote in (with `@all`, for every
+project), with a receipt and **Undo**. It counts only when your own words
+name the stage, only after the setup ran, and pasted text waits for your
+click; requests, reviews and deploys are never handled. Ask "what do you
+handle?" and doppel answers from the levels in force. Asking again turns `auto` into `ask`; when it
 already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
-learned, and pushing a fix is never on its own: every fix asks (see
-[Pushing a fix](#pushing-a-fix)).
+learned, and a fix is pushed without asking only in a stage you set to
+Handle it (see [Pushing a fix](#pushing-a-fix)).
 
 The same keys can be set by hand in `config.toml` (all projects) or a
 project's `project.toml`.
@@ -1973,9 +2019,13 @@ each logged in the thread.
 
 ### Pushing a fix
 
-No fix pushes itself, and raum pushes one only after your **Allow** on that
-fix's question: one click per fix, always. No setting, no offer and nothing
-said in the chat lets raum push a fix on its own.
+No fix pushes itself. raum pushes one in two cases: in a stage you set to
+**Handle it** in the setup, it pushes the fix and opens its pull request
+without asking, unless the fix changes something that always asks (below),
+its card came from text outside the project or a web-informed report, or
+you said no to pushing its last fix; everywhere else, only after your
+**Allow** on that fix's question, one click per fix. No offer and nothing
+said in the chat raises a stage.
 
 A fix session doppel can keep from pushing runs in a sandbox without
 network: it changes the code and commits. Then doppel asks once in the
@@ -1989,8 +2039,7 @@ question named and open the pull request. **Not this one** leaves the
 branch where it is, says where, puts the card back as open, and doppel
 does not start another fix of it on its own. The question is written by
 raum from what it recorded: no model can ask it, answer it or change where
-the commit goes. A fix based on text from outside the project asks like
-every other.
+the commit goes. A fix based on text from outside the project always asks.
 
 A fix you click on an agent that cannot be kept from pushing is your own
 session: raum does not push it. If none of your agents can run in such a

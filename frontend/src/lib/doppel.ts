@@ -441,7 +441,61 @@ export interface DoppelSettings {
   autoMergeDependabot: DoppelDependabotMerge;
   heartbeatMinutes: number;
   ideasDays: number;
+  /** How much doppel does in each stage of the work; null until the
+   *  one-time setup ran, absent from older backends. */
+  lifecycle?: DoppelLifecycle | null;
 }
+
+/** How much doppel takes off the developer's hands in one stage: mirror of
+ *  `raum_core::config::Level`. */
+export type DoppelLevel = "tell" | "prepare" | "handle";
+
+/** A stage of the developer's work: mirror of `raum_core::config::WorkStage`. */
+export type DoppelWorkStage =
+  | "plan"
+  | "build"
+  | "review"
+  | "test"
+  | "release"
+  | "deploy"
+  | "operate"
+  | "maintain";
+
+export type DoppelLifecycle = Record<DoppelWorkStage, DoppelLevel>;
+
+export const DOPPEL_WORK_STAGES: readonly DoppelWorkStage[] = [
+  "plan",
+  "build",
+  "review",
+  "test",
+  "release",
+  "deploy",
+  "operate",
+  "maintain",
+];
+
+/** What the setup suggests: mirror of `Lifecycle::default`. Work that ends
+ *  in a pull request whose checks say whether it holds is handled; what
+ *  needs judgment is prepared; deploying is only watched. */
+export const DOPPEL_SUGGESTED_LIFECYCLE: Readonly<DoppelLifecycle> = {
+  plan: "prepare",
+  build: "handle",
+  review: "prepare",
+  test: "handle",
+  release: "prepare",
+  deploy: "tell",
+  operate: "prepare",
+  maintain: "handle",
+};
+
+/** Stages doppel at most prepares: other people's words, and production.
+ *  Mirror of `WorkStage::can_be_handled`. */
+export const doppelStageCanBeHandled = (stage: DoppelWorkStage): boolean =>
+  stage !== "plan" && stage !== "review" && stage !== "deploy";
+
+/** Save the setup's levels for every project. */
+export const setDoppelLifecycle = (levels: DoppelLifecycle) =>
+  invoke<void>("doppel_lifecycle_set", { levels });
 
 /** Global preferences as stored in config.toml. */
 export interface DoppelPreferences {

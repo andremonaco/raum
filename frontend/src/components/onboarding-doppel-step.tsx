@@ -2,27 +2,38 @@
  * Onboarding — the doppel step. Comes before the first project, so the
  * choice made here holds before doppel ever looks at anything.
  *
- * Says what doppel does, that it is a preview, what it costs and that
- * anything that acts waits for a click. Off until the switch here turns it
- * on, and the face beside it wakes up. Seeing this step counts as the
- * introduction, so the chat does not repeat it.
+ * Says what doppel does, that it is a preview and what it costs. Off until
+ * the switch here turns it on, and the face beside it wakes up; once on,
+ * the one-time setup asks how much it takes off the developer's hands in
+ * each stage of their work (`doppel-lifecycle.tsx`). Seeing this step
+ * counts as the introduction, so the chat does not repeat it.
  */
 
-import { type Component, createSignal, onMount } from "solid-js";
+import { type Component, createSignal, onMount, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
-import { doppelReact, markDoppelIntroRead, setDoppelEnabled } from "../lib/doppel";
+import {
+  type DoppelLifecycle,
+  doppelReact,
+  markDoppelIntroRead,
+  setDoppelEnabled,
+} from "../lib/doppel";
 import { DoppelFigure } from "./doppel-figure";
+import { DoppelLifecycleSetup } from "./doppel-lifecycle";
 import { DoppelDisclaimer, DoppelPreviewTag } from "./doppel-parts";
 
 /** The `[doppel]` table as `config_get` returns it (absent when all default). */
 interface DoppelConfigSnapshot {
   enabled?: boolean;
+  lifecycle?: DoppelLifecycle;
 }
 
 export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
   // Off until switched on: it spends the user's plan or credit.
   const [on, setOn] = createSignal(false);
+  // The levels already saved, when this step is seen again.
+  const [levels, setLevels] = createSignal<DoppelLifecycle | null>(null);
+  const [read, setRead] = createSignal(false);
   // Once the user flipped the switch, a late config read must not flip it back.
   let touched = false;
 
@@ -31,8 +42,10 @@ export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
     void invoke<{ doppel?: DoppelConfigSnapshot } | null>("config_get")
       .then((cfg) => {
         if (!touched) setOn(cfg?.doppel?.enabled ?? false);
+        setLevels(cfg?.doppel?.lifecycle ?? null);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setRead(true));
   });
 
   const toggle = (next: boolean) => {
@@ -51,9 +64,9 @@ export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
       <div class="flex items-start gap-6">
         <div class="min-w-0 flex-1 space-y-3 text-xs text-muted-foreground">
           <p class="text-foreground">
-            doppel is a second you that keeps watching your projects while you work. It reads what
-            your sessions finish with, checks GitHub, CI and your dependencies, and keeps a short
-            list of what nobody is handling.
+            doppel is a second you that takes work off your hands while you work: what your sessions
+            leave unfinished, failing checks, dependency updates, errors in production. It checks
+            what it finds before it tells you, and only what it cannot settle reaches you.
           </p>
           <p>It is a preview: it works, but how it behaves may still change between releases.</p>
 
@@ -71,16 +84,6 @@ export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
               </li>
               <li>It only runs while raum is open.</li>
             </ul>
-          </div>
-
-          <div>
-            <div class="mb-1 text-[11px] uppercase tracking-wide">What waits for you</div>
-            <p>
-              Anything that acts waits for your click: a fix in a new worktree, an investigation by
-              a stronger model, a health check against your servers, merging a pull request. When
-              you keep saying yes to the same kind of thing, it asks once whether to do that on its
-              own.
-            </p>
           </div>
 
           <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-foreground">
@@ -105,8 +108,8 @@ export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
             <span>{on() ? "doppel is on" : "doppel is off"}</span>
           </label>
           <p class="text-[11px]">
-            It is off until you switch it on, here or any time in Settings → doppel. The x² in the
-            top right opens its chat; tell it there what you want it to do or leave alone.
+            It is off until you switch it on, here or any time in Settings → doppel. Once it is on,
+            you choose how much it takes off your hands in each stage of your work.
           </p>
         </div>
         <div
@@ -116,6 +119,15 @@ export const OnboardingDoppelStep: Component<{ heading: string }> = (props) => {
           <DoppelFigure class="w-24" depth={4} stage mood={on() ? "idle" : "asleep"} reacts />
         </div>
       </div>
+      <Show when={on() && read()}>
+        <div class="mt-6 border-t border-border-subtle pt-5" data-testid="onboarding-doppel-setup">
+          <h4 class="mb-1 text-xs font-medium">What should I take off your hands?</h4>
+          <p class="mb-4 text-xs text-muted-foreground">
+            Your work, from a request to production. Set each stage once; I start from there.
+          </p>
+          <DoppelLifecycleSetup initial={levels()} onSaved={setLevels} />
+        </div>
+      </Show>
     </div>
   );
 };

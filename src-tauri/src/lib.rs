@@ -315,6 +315,7 @@ pub fn run() {
             commands::doppel::doppel_mark_seen,
             commands::doppel::doppel_research,
             commands::doppel::doppel_configure,
+            commands::doppel::doppel_lifecycle_set,
             commands::doppel::doppel_source_consent,
             commands::doppel::doppel_probe_set,
             commands::doppel::doppel_log_target_set,

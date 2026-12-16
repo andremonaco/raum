@@ -1479,12 +1479,45 @@ describe("<DoppelChat> what waits for you", () => {
   });
 });
 
+describe("<DoppelChat> the one-time setup", () => {
+  it("asks once how much to take off your hands, until the setup ran", async () => {
+    chat(view({ settings: { ...view().settings, lifecycle: null } }));
+    const setup = screen.getByTestId("doppel-setup");
+    expect(setup.textContent).toContain("What should I take off your hands?");
+    expect(within(setup).getAllByTestId("doppel-lifecycle-stage")).toHaveLength(8);
+    cleanup();
+    chat(
+      view({
+        settings: {
+          ...view().settings,
+          lifecycle: {
+            plan: "tell",
+            build: "handle",
+            review: "tell",
+            test: "handle",
+            release: "tell",
+            deploy: "tell",
+            operate: "tell",
+            maintain: "handle",
+          },
+        },
+      }),
+    );
+    expect(screen.queryByTestId("doppel-setup")).toBeNull();
+  });
+
+  it("asks nothing of an older backend that sends no levels", () => {
+    chat();
+    expect(screen.queryByTestId("doppel-setup")).toBeNull();
+  });
+});
+
 describe("<DoppelChat> first contact and an empty chat", () => {
   it("introduces itself once, with what it costs", () => {
     const first = chat();
     const intro = screen.getByTestId("doppel-intro");
     expect(intro.textContent).toContain("Hi, I'm doppel");
-    expect(intro.textContent).toContain("waits for your click");
+    expect(intro.textContent).toContain("yours to set for each stage of your work");
     expect(within(intro).getByTestId("doppel-disclaimer").textContent).toContain(
       "uses your harness plan or API credit",
     );

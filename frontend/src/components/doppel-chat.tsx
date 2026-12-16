@@ -177,6 +177,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
+import { DoppelLifecycleSetup } from "./doppel-lifecycle";
 import "./doppel-chat.css";
 
 /** Messages from the same side this close together read as one run. */
@@ -205,11 +206,11 @@ const DOPPEL_ABILITIES: readonly { what: string; how: string }[] = [
   },
   {
     what: "Fixes",
-    how: "In a fresh worktree, never in your checkout. raum pushes a fix only after you allow it.",
+    how: "In a fresh worktree, never in your checkout. It opens the pull request on its own only where you let it handle the work.",
   },
   {
-    what: "Asks first",
-    how: "Anything that changes code, runs a command against your infrastructure or uses the stronger model waits for your click.",
+    what: "Does what you set",
+    how: "How much it does in each stage of your work is yours to set: tell me, get it ready, or handle it.",
   },
   {
     what: "Learns",
@@ -2713,7 +2714,8 @@ export const DoppelChat: Component<{
                   <p>
                     Hi, I'm doppel, a second you for what you do not get to. I read what your
                     sessions finish with, check GitHub through your <code>gh</code> login and look
-                    up your dependencies, and I write here when something needs you. Anything that
+                    up your dependencies, and I write here when something needs you. How much I do
+                    on my own is yours to set for each stage of your work; until then, anything that
                     changes code, runs a command against your infrastructure or uses a stronger
                     model waits for your click.
                   </p>
@@ -3009,6 +3011,24 @@ export const DoppelChat: Component<{
                   </li>
                 </Show>
               </ol>
+
+              {/* The one-time setup, until it ran: how much doppel does in
+                  each stage of the work. Older backends send no levels at
+                  all, and then nothing is asked. */}
+              <Show when={props.view.settings.lifecycle === null}>
+                <section
+                  class="mt-8 rounded-2xl border border-border-subtle px-5 py-4"
+                  aria-label="How much doppel takes off your hands"
+                  data-testid="doppel-setup"
+                >
+                  <h3 class="text-[15px] font-semibold">What should I take off your hands?</h3>
+                  <p class="mb-4 mt-0.5 text-[13px] text-muted-foreground">
+                    Your work, from a request to production. Set each stage once; I start from
+                    there.
+                  </p>
+                  <DoppelLifecycleSetup />
+                </section>
+              </Show>
 
               {/* What "nothing needs you" covers, and what doppel could not see.
                   Keyed by the project it is about, which seeing it marks. */}

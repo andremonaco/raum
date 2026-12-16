@@ -1,14 +1,20 @@
 //! raum's publisher: no fix pushes itself. A fix session runs in a sandbox
 //! that can commit but never reach a remote. Once the fix has a commit,
-//! doppel asks once whether to push it (a `publish` duty, its text written
-//! by code from what is stored), and only the developer's Allow on that
-//! question makes raum push exactly that commit to the destination recorded
-//! when the fix started and open the pull request. There is no other way a
-//! fix is pushed: no setting, offer or model output lets raum push one on
-//! its own. A fix that changes CI, publishing, what agents read, git hooks
-//! or doppel's own files says so in its question ([`rules::asks_first`]).
-//! Every step is code; no model takes part, and no model output can raise,
-//! answer or redirect the question.
+//! raum pushes exactly that commit to the destination recorded when the fix
+//! started and opens the pull request in one of two cases:
+//!
+//! - the developer said to handle the fix's stage of their work in the
+//!   setup (`DoppelConfig::pushes_for`), and nothing about the fix asks
+//!   first ([`unasked`]): it came from the project, not from text written
+//!   outside it, and changes no CI, publishing, what agents read, git hooks
+//!   or doppel's own files ([`rules::asks_first`]);
+//! - otherwise doppel asks once whether to push it (a `publish` duty, its
+//!   text written by code from what is stored), and the developer's Allow on
+//!   that question pushes.
+//!
+//! There is no other way a fix is pushed: no offer or model output lets raum
+//! push one. Every step is code; no model takes part, and no model output
+//! can raise, answer or redirect the question.
 //!
 //! Nothing pushes a fix's branch before that: the fix session cannot reach
 //! a remote. Should the branch be on the remote anyway, raum does not push
@@ -31,10 +37,11 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
 use raum_core::doppel::publish::{self as rules, Destination, short_sha};
-use raum_core::doppel::{DutyFilter, ItemStatus, ThreadRole};
+use raum_core::doppel::{DutyFilter, ItemStatus, Ledger, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
@@ -198,23 +205,65 @@ pub(super) async fn publish_and_tell<R: Runtime>(
     slug: &str,
     kind: PublishKind,
 ) {
-    let outcome = publish(svc, slug, &kind).await;
-    info!(project = slug, ?kind, ?outcome, "doppel: publish");
+    let cfg = {
+        let state = app.state::<crate::state::AppHandleState>();
+        let store = state.config_store.lock();
+        store
+            .ok()
+            .map(|store| super::config_for_project(&store, slug))
+    };
+    let PublishKind::Fix(id) = &kind;
+    let handled = cfg.is_some_and(|cfg| unasked(&cfg, &svc.ledger(slug), id));
+    let outcome = publish(svc, &AppEnv, slug, &kind, handled).await;
+    info!(project = slug, ?kind, handled, ?outcome, "doppel: publish");
     super::notify(app, slug);
+}
+
+/// Whether raum pushes the fix of card `item_id` without asking: the
+/// developer let doppel handle its stage of their work, doppel is on and
+/// not paused here, and nothing about the card asks first — it was not
+/// written outside the project, its investigation read no web pages, and
+/// the developer did not say no to pushing its last fix. What the fix
+/// changes is checked by [`publish`] ([`rules::asks_first`]).
+pub(crate) fn unasked(cfg: &DoppelConfig, ledger: &Ledger, item_id: &str) -> bool {
+    let Some(item) = ledger.items.iter().find(|i| i.id == item_id) else {
+        return false;
+    };
+    cfg.enabled
+        && !cfg.paused
+        && !ledger.paused
+        && cfg.pushes_for(item.work_stage())
+        && !item.outside_input
+        && !item.research_is_outside()
+        && !item.fix_declined
 }
 
 // ---- the publisher --------------------------------------------------------
 
-/// Publish the fix of card `item_id`. See [`publish`].
+/// Publish the fix of card `item_id`, asking first. See [`publish`].
 #[cfg(test)]
 pub(crate) async fn publish_fix(svc: &DoppelService, slug: &str, item_id: &str) -> PublishOutcome {
-    publish(svc, slug, &PublishKind::Fix(item_id.to_string())).await
+    publish(
+        svc,
+        &AppEnv,
+        slug,
+        &PublishKind::Fix(item_id.to_string()),
+        false,
+    )
+    .await
 }
 
-/// Publish a fix, all code: what there is to push and where, then the
-/// question. Nothing is pushed here; only the developer's Allow on the
-/// question pushes ([`answer`]). See [`PublishOutcome`].
-pub(crate) async fn publish(svc: &DoppelService, slug: &str, kind: &PublishKind) -> PublishOutcome {
+/// Publish a fix, all code: what there is to push and where, then either
+/// the push, when `handled` ([`unasked`]) and the fix changes nothing that
+/// asks first, or the question, whose Allow pushes ([`answer`]). See
+/// [`PublishOutcome`].
+pub(crate) async fn publish(
+    svc: &DoppelService,
+    env: &impl PublishEnv,
+    slug: &str,
+    kind: &PublishKind,
+    handled: bool,
+) -> PublishOutcome {
     let lock = lock_for(slug, &kind.target());
     let _one = lock.lock().await;
     let Some(subject) = Subject::load(svc, slug, kind) else {
@@ -272,6 +321,9 @@ pub(crate) async fn publish(svc: &DoppelService, slug: &str, kind: &PublishKind)
     let Some(changed) = changed_files(&common, &merge_base, &head) else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
+    if handled && rules::asks_first(&changed).is_none() {
+        return push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await;
+    }
     ask(svc, slug, &subject, &dest, &worktree, &head, &changed)
 }
 

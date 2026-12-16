@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::agent_state::{AgentStateChanged, PromptUpdated};
 use raum_core::config::{
-    Autonomy, DependabotMerge, DoppelConfig, TrackedSession, resolve_doppel_config,
+    Autonomy, DependabotMerge, DoppelConfig, TrackedSession, WorkStage, resolve_doppel_config,
 };
 use raum_core::doppel::PromptAuthor;
 use raum_core::doppel::approval::{self, ProjectText};
@@ -4119,7 +4119,17 @@ impl DoppelService {
         }
         let ledger = self.ledger(slug);
         if !manual {
-            if cfg.research != Autonomy::Auto {
+            // Where the developer only wants to be told, an investigation
+            // waits for their click.
+            let stage = match what {
+                Research::Item(id) => ledger
+                    .items
+                    .iter()
+                    .find(|i| &i.id == id)
+                    .map_or(WorkStage::Build, raum_core::doppel::DoppelItem::work_stage),
+                Research::Explore(_) => WorkStage::Plan,
+            };
+            if cfg.research_for(stage) != Autonomy::Auto {
                 return Err(RunSkip::Disabled);
             }
             if ledger.paused || cfg.paused {
@@ -5109,6 +5119,21 @@ fn location_now(store: &ConfigStore, e: &MessageEffect, key: &str) -> Option<Str
             };
             Some(effects::web_label(on).to_string())
         }
+        Effect::Stage { stage, .. } => Some(if key == effects::EVERY_PROJECT {
+            store
+                .read_config()
+                .ok()?
+                .doppel
+                .lifecycle?
+                .level(*stage)
+                .as_str()
+                .to_string()
+        } else {
+            store.read_project(key).ok().flatten()?;
+            chat::own_stage(store, key, *stage)
+                .map_or(effects::INHERIT, raum_core::config::Level::as_str)
+                .to_string()
+        }),
         Effect::Instruction {
             text,
             watch,
@@ -5161,6 +5186,31 @@ fn write_location(
                 Ok(())
             } else {
                 set_project_autonomy_in(store, key, *capability, to)
+            }
+        }
+        Effect::Stage { stage, .. } => {
+            let to = match value {
+                effects::INHERIT => None,
+                other => Some(
+                    raum_core::config::Level::parse(other)
+                        .ok_or_else(|| format!("`{other}` is not a level"))?,
+                ),
+            };
+            if key == effects::EVERY_PROJECT {
+                let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+                let mut levels = cfg
+                    .doppel
+                    .lifecycle
+                    .ok_or_else(|| effects::NO_SETUP.to_string())?;
+                let to = to.ok_or("every project's stage cannot follow itself")?;
+                if levels.level(*stage) != to {
+                    levels.set(*stage, to);
+                    cfg.doppel.set_lifecycle(levels);
+                    store.write_config(&cfg).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            } else {
+                set_project_stage_in(store, key, *stage, to)
             }
         }
         // Off from the message; on again only from its Undo.
@@ -6173,6 +6223,29 @@ fn set_project_autonomy_in(
     let path = store.root.join("projects").join(slug).join("project.toml");
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let updated = raum_core::config::set_overlay_autonomy(&raw, capability.key(), to)?;
+    if updated != raw {
+        raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Write one stage of `[doppel.lifecycle]` into project `slug`'s
+/// `project.toml`, or drop it (`None`), keeping everything else in the file
+/// as it is.
+fn set_project_stage_in(
+    store: &ConfigStore,
+    slug: &str,
+    stage: raum_core::config::WorkStage,
+    to: Option<raum_core::config::Level>,
+) -> Result<(), String> {
+    // Also refuses a slug that is not a plain directory name.
+    store
+        .read_project(slug)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown project")?;
+    let path = store.root.join("projects").join(slug).join("project.toml");
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let updated = raum_core::config::set_overlay_lifecycle(&raw, stage, to)?;
     if updated != raw {
         raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
     }

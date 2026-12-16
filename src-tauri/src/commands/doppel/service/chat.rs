@@ -20,6 +20,7 @@
 
 use std::future::Future;
 
+use raum_core::config::{Level, WorkStage};
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt, build_ingest_prompt,
     chat_schema, chat_system_prompt, ingest_focus, ingest_schema, offered_commitments,
@@ -504,6 +505,93 @@ pub(super) fn take_back(
     }
 }
 
+/// Fill in what a stage the developer set in the chat owes the config:
+/// here, the project's own `[doppel.lifecycle]`; for every project, the
+/// levels the setup saved. Before the setup ran nothing is changed: a
+/// stage alone would claim more than the switches let doppel do. A level
+/// already in force writes nothing.
+pub(super) fn set_stage(
+    store: &ConfigStore,
+    slug: &str,
+    project: &str,
+    stage: WorkStage,
+    level: Level,
+    scope: MessageScope,
+    e: &mut MessageEffect,
+) {
+    let Ok(global) = store.read_config().map(|c| c.doppel) else {
+        e.state = EffectState::Failed;
+        e.note = Some("the settings could not be read".to_string());
+        return;
+    };
+    let Some(levels) = global.lifecycle else {
+        e.state = EffectState::Refused;
+        e.note = Some(effects::NO_SETUP.to_string());
+        return;
+    };
+    match scope {
+        MessageScope::All => {
+            if levels.level(stage) == level {
+                return;
+            }
+            e.before = Some(effects::location(
+                effects::EVERY_PROJECT,
+                levels.level(stage).as_str(),
+            ));
+            e.after = Some(effects::location(effects::EVERY_PROJECT, level.as_str()));
+            e.pending_write = true;
+        }
+        MessageScope::Project => {
+            let current = crate::commands::doppel::config_for_project(store, slug);
+            if current.level(stage) == Some(level) {
+                return;
+            }
+            // What this project would do with it: a stage here cannot lift
+            // what the switches in force hold back (asking before every
+            // fix, after "ask me before you fix anything").
+            let mut would = current.clone();
+            let mut set = would.lifecycle.unwrap_or(levels);
+            set.set(stage, level);
+            would.lifecycle = Some(set);
+            let held = match level {
+                Level::Tell => false,
+                Level::Prepare => {
+                    would.research_for(stage) != Autonomy::Auto
+                        || (stage.can_be_handled() && would.fix_for(stage) != Autonomy::Auto)
+                }
+                Level::Handle => !would.pushes_for(stage),
+            };
+            if held {
+                e.state = EffectState::Refused;
+                e.note = Some(format!(
+                    "Not changed: in {project} I ask before every fix, so I could not take \
+                     {} further there. Say it for all projects to change both.",
+                    stage.work()
+                ));
+                return;
+            }
+            let own = own_stage(store, slug, stage);
+            e.before = Some(effects::location(
+                slug,
+                own.map_or(effects::INHERIT, Level::as_str),
+            ));
+            e.after = Some(effects::location(slug, level.as_str()));
+            e.pending_write = true;
+        }
+    }
+}
+
+/// A project's own level for `stage` in its `project.toml`.
+pub(super) fn own_stage(store: &ConfigStore, slug: &str, stage: WorkStage) -> Option<Level> {
+    store
+        .read_project(slug)
+        .ok()
+        .flatten()?
+        .doppel?
+        .lifecycle?
+        .level(stage)
+}
+
 /// A project's own `research_web` in its `project.toml`.
 fn own_research_web(store: &ConfigStore, slug: &str) -> Option<bool> {
     store
@@ -648,6 +736,11 @@ pub(super) fn owe_config(
                 take_back(store, slug, project, capability, scope, e);
             }
             Effect::WebOff { scope } => take_web_back(store, slug, scope, e),
+            Effect::Stage {
+                stage,
+                level,
+                scope,
+            } => set_stage(store, slug, project, stage, level, scope, e),
             Effect::Instruction { .. } => owe_global_instruction(planned, e),
             Effect::Unrule { .. } => owe_global_unrule(planned, e),
             _ => {}
@@ -1402,11 +1495,25 @@ impl DoppelService {
         let held = held_back(&ledger);
         // What learned mutes hold back is outside text too.
         let outside = outside_input(&cfg, &ledger, std::iter::empty()) || !held.is_empty();
-        let on_its_own: Vec<&str> = Capability::ALL
+        let mut allowed: Vec<String> = Capability::ALL
             .into_iter()
             .filter(|c| c.of(&cfg) == Autonomy::Auto)
-            .map(Capability::key)
+            .map(|c| c.key().to_string())
             .collect();
+        // What the setup said, so "what do you handle?" has its answer.
+        if let Some(levels) = cfg.lifecycle {
+            let stages: Vec<String> = WorkStage::ALL
+                .into_iter()
+                .map(|s| format!("{} {}", s.work(), levels.level(s).as_str()))
+                .collect();
+            allowed.push(format!(
+                "and by stage of the developer's work (tell: only tell them; prepare: get it \
+                 ready, they decide; handle: do it end to end; they change one by saying so \
+                 here): {}",
+                stages.join(", ")
+            ));
+        }
+        let on_its_own: Vec<&str> = allowed.iter().map(String::as_str).collect();
         let strong_left = runs_today(&ledger, true) < cfg.daily_strong_cap as usize;
         let base = ObserverContext {
             project_name: &project.name,

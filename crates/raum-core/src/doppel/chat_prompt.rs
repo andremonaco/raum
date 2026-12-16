@@ -27,12 +27,13 @@ use crate::usage::time::{MS_PER_DAY, local_day_label};
 
 /// The ops a message's ingest may return: the changes code knows how to
 /// make, and `question` for everything that wants words.
-pub const INGEST_OPS: [&str; 12] = [
+pub const INGEST_OPS: [&str; 13] = [
     "instruction",
     "unrule",
     "task",
     "updates",
     "ask",
+    "stage",
     "verdict",
     "focus",
     "promise",
@@ -42,12 +43,13 @@ pub const INGEST_OPS: [&str; 12] = [
     "question",
 ];
 /// Each ingest op with its row of the job's table, in [`INGEST_OPS`] order.
-const INGEST_ROWS: [(&str, &str); 12] = [
+const INGEST_ROWS: [(&str, &str); 13] = [
     ("instruction", block!(CHAT_INGEST, "op.instruction")),
     ("unrule", block!(CHAT_INGEST, "op.unrule")),
     ("task", block!(CHAT_INGEST, "op.task")),
     ("updates", block!(CHAT_INGEST, "op.updates")),
     ("ask", block!(CHAT_INGEST, "op.ask")),
+    ("stage", block!(CHAT_INGEST, "op.stage")),
     ("verdict", block!(CHAT_INGEST, "op.verdict")),
     ("focus", block!(CHAT_INGEST, "op.focus")),
     ("promise", block!(CHAT_INGEST, "op.promise")),

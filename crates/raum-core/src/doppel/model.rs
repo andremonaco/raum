@@ -209,8 +209,8 @@ pub struct DoppelItem {
     /// and [`Self::fix_destination`] was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_harness: Option<AgentKind>,
-    /// Where raum sends that fix's commit after the developer's Allow on its
-    /// push question, recorded when the fix started, without credentials. `None`: raum does not
+    /// Where raum sends that fix's commit (`commands/doppel/publish.rs`),
+    /// recorded when the fix started, without credentials. `None`: raum does not
     /// publish this fix (a click on a harness that cannot be kept from
     /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,6 +377,33 @@ impl DoppelItem {
             d::WATCH_DEPENDENCIES => Stage::Plan,
             _ if self.kind == ItemKind::Next => Stage::Plan,
             _ => Stage::Build,
+        }
+    }
+
+    /// The stage of the developer's work it belongs to, as the setup names
+    /// them: what that stage's level lets doppel do about it on its own.
+    #[must_use]
+    pub fn work_stage(&self) -> crate::config::WorkStage {
+        use crate::config::WorkStage;
+        use crate::doppel as d;
+        match self.watch.as_deref().unwrap_or_default() {
+            d::WATCH_IDEAS | d::WATCH_ISSUES => WorkStage::Plan,
+            d::WATCH_PULL_REQUESTS => WorkStage::Review,
+            d::WATCH_CI => WorkStage::Test,
+            d::WATCH_DEPENDABOT_PRS
+            | d::WATCH_SECURITY_ALERTS
+            | d::WATCH_AUDIT
+            | d::WATCH_DEPENDENCIES
+            | d::WATCH_TIDY => WorkStage::Maintain,
+            d::WATCH_DEPLOYMENTS => WorkStage::Deploy,
+            d::WATCH_OPERATIONS | d::WATCH_LOGS => WorkStage::Operate,
+            _ => match self.stage() {
+                Stage::Ideate | Stage::Plan => WorkStage::Plan,
+                Stage::Build => WorkStage::Build,
+                Stage::Review => WorkStage::Review,
+                Stage::Ship => WorkStage::Release,
+                Stage::Operate => WorkStage::Operate,
+            },
         }
     }
 

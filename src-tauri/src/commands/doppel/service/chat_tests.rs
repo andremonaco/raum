@@ -2869,3 +2869,191 @@ async fn a_chat_answer_follows_the_playbook_only_as_approved() {
         Err("It changed again; doppel will ask about the new version.".to_string())
     );
 }
+
+mod stages {
+    use raum_core::config::{DependabotMerge, Level, Lifecycle, WorkStage};
+
+    use super::*;
+
+    fn level_of(f: &Fixture, slug: &str, stage: WorkStage) -> Option<Level> {
+        crate::commands::doppel::config_for_project(&f.config().lock().unwrap(), slug).level(stage)
+    }
+
+    fn set_up(f: &Fixture, levels: Lifecycle) {
+        let store = f.config().lock().unwrap();
+        let mut cfg = store.read_config().unwrap();
+        cfg.doppel.set_lifecycle(levels);
+        store.write_config(&cfg).unwrap();
+    }
+
+    fn stage(
+        f: &Fixture,
+        text: &str,
+        stage: WorkStage,
+        level: Level,
+        scope: MessageScope,
+    ) -> (ThreadMessage, Vec<MessageEffect>) {
+        let m = f.send(text, scope, None);
+        let mut effects = vec![MessageEffect::new(
+            m.seq,
+            Effect::Stage {
+                stage,
+                level,
+                scope,
+            },
+            EffectState::Applied,
+            1,
+        )];
+        owe_config(f.config(), SLUG, "Shop", &mut effects);
+        (m, effects)
+    }
+
+    /// The owner's rule (2026-12-16): their own typed words set how much
+    /// doppel does in a stage, with a receipt and Undo.
+    #[tokio::test]
+    async fn handle_releases_here_writes_the_projects_own_stage_and_undo_takes_it_back() {
+        let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+        set_up(&f, Lifecycle::default());
+        let (m, effects) = stage(
+            &f,
+            "handle releases",
+            WorkStage::Release,
+            Level::Handle,
+            MessageScope::Project,
+        );
+        assert_eq!(
+            effects[0].before,
+            Some(serde_json::json!({SLUG: "inherit"}))
+        );
+        assert_eq!(effects[0].after, Some(serde_json::json!({SLUG: "handle"})));
+        let effects = committed(&f, &m, effects);
+        assert_eq!(
+            f.svc.thread(SLUG, 10)[1].text,
+            "From now on I handle releases in Shop end to end."
+        );
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        assert_eq!(level_of(&f, SLUG, WorkStage::Release), Some(Level::Handle));
+        assert_eq!(level_of(&f, "q", WorkStage::Release), Some(Level::Prepare));
+        {
+            let cfg =
+                crate::commands::doppel::config_for_project(&f.config().lock().unwrap(), SLUG);
+            assert!(cfg.pushes_for(WorkStage::Release));
+        }
+        let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        assert_eq!(view.state, EffectState::Undone);
+        assert_eq!(level_of(&f, SLUG, WorkStage::Release), Some(Level::Prepare));
+        let store = f.config().lock().unwrap();
+        assert_eq!(own_stage(&store, SLUG, WorkStage::Release), None);
+    }
+
+    #[tokio::test]
+    async fn a_stage_for_every_project_changes_the_setup_and_the_switches_with_it() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        let told = Lifecycle {
+            plan: Level::Tell,
+            build: Level::Tell,
+            review: Level::Tell,
+            test: Level::Tell,
+            release: Level::Tell,
+            deploy: Level::Tell,
+            operate: Level::Tell,
+            maintain: Level::Tell,
+        };
+        set_up(&f, told);
+        let (m, effects) = stage(
+            &f,
+            "handle dependency updates everywhere",
+            WorkStage::Maintain,
+            Level::Handle,
+            MessageScope::All,
+        );
+        assert_eq!(effects[0].before, Some(serde_json::json!({"*": "tell"})));
+        let effects = committed(&f, &m, effects);
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        {
+            let store = f.config().lock().unwrap();
+            let cfg = store.read_config().unwrap().doppel;
+            assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Handle));
+            assert!(cfg.pushes_for(WorkStage::Maintain));
+            assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
+        }
+        f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        let store = f.config().lock().unwrap();
+        let cfg = store.read_config().unwrap().doppel;
+        assert_eq!(cfg.lifecycle, Some(told));
+        assert_eq!(cfg.fix, Autonomy::Ask);
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+    }
+
+    #[tokio::test]
+    async fn nothing_changes_before_the_setup_ran() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        for scope in [MessageScope::Project, MessageScope::All] {
+            let (_, effects) = stage(
+                &f,
+                "handle releases",
+                WorkStage::Release,
+                Level::Handle,
+                scope,
+            );
+            assert_eq!(effects[0].state, EffectState::Refused);
+            assert_eq!(effects[0].note.as_deref(), Some(fx::NO_SETUP));
+            assert!(!effects[0].pending_write);
+        }
+        assert_eq!(level_of(&f, SLUG, WorkStage::Release), None);
+    }
+
+    #[tokio::test]
+    async fn a_project_stage_does_not_lift_asking_before_every_fix() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(&f, Lifecycle::default());
+        {
+            let store = f.config().lock().unwrap();
+            set_project_autonomy_in(&store, SLUG, Capability::Fix, Autonomy::Ask).unwrap();
+        }
+        let (_, effects) = stage(
+            &f,
+            "handle releases",
+            WorkStage::Release,
+            Level::Handle,
+            MessageScope::Project,
+        );
+        assert_eq!(effects[0].state, EffectState::Refused);
+        assert!(
+            effects[0]
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("I ask before every fix")
+        );
+        // Telling only is always possible.
+        let (_, effects) = stage(
+            &f,
+            "only tell me about releases",
+            WorkStage::Release,
+            Level::Tell,
+            MessageScope::Project,
+        );
+        assert_eq!(effects[0].state, EffectState::Applied);
+        assert!(effects[0].pending_write);
+    }
+
+    #[tokio::test]
+    async fn the_level_in_force_writes_nothing() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(&f, Lifecycle::default());
+        let (m, effects) = stage(
+            &f,
+            "handle the tests",
+            WorkStage::Test,
+            Level::Handle,
+            MessageScope::Project,
+        );
+        assert!(!effects[0].pending_write);
+        committed(&f, &m, effects);
+        assert_eq!(
+            f.svc.thread(SLUG, 10)[1].text,
+            "That is already how I treat checks and CI in Shop."
+        );
+    }
+}

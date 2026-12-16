@@ -704,6 +704,11 @@ fn every_kind() -> Vec<Effect> {
             text: "Runs on Fly as shop-web".into(),
             pauses: true,
         },
+        Effect::Stage {
+            stage: crate::config::WorkStage::Release,
+            level: crate::config::Level::Handle,
+            scope: MessageScope::Project,
+        },
     ];
     for e in &all {
         match e {
@@ -721,7 +726,8 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Promise { .. }
             | Effect::Support { .. }
             | Effect::Note { .. }
-            | Effect::Wrong { .. } => {}
+            | Effect::Wrong { .. }
+            | Effect::Stage { .. } => {}
         }
     }
     all
@@ -799,7 +805,8 @@ fn every_effect_kind_round_trips_through_its_row() {
             "promise",
             "support",
             "note",
-            "wrong"
+            "wrong",
+            "stage"
         ]
     );
     // The stored kind is the effect's own name for itself.

@@ -93,6 +93,7 @@ pub fn writes_config(e: &Effect) -> bool {
             ..
         } | Effect::Ask { .. }
             | Effect::WebOff { .. }
+            | Effect::Stage { .. }
     )
 }
 
@@ -286,7 +287,10 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 Err(_) => refuse(e, CHANGED_SINCE, now_ms),
             }
         }
-        Effect::Ask { .. } | Effect::WebOff { .. } | Effect::Learned { .. } => {}
+        Effect::Ask { .. }
+        | Effect::WebOff { .. }
+        | Effect::Stage { .. }
+        | Effect::Learned { .. } => {}
     }
 }
 
@@ -451,6 +455,7 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         | Effect::Updates { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
+        | Effect::Stage { .. }
         | Effect::Verdict { .. } => false,
     };
     if !done {

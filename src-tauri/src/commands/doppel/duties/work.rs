@@ -280,7 +280,7 @@ pub(in super::super) fn check_step(
         strong_runs_today: u32::try_from(runs_today(ledger, true) + svc.research_in_flight(slug))
             .unwrap_or(u32::MAX),
         strong_cap: cfg.daily_strong_cap,
-        research_auto: cfg.research == Autonomy::Auto,
+        research_auto: cfg.research_for(duty.kind.work_stage()) == Autonomy::Auto,
         step_in_flight: svc.duty_step_in_flight() || project.look_running,
         now_ms: now,
     };

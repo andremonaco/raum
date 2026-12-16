@@ -5,7 +5,7 @@
 //! harness's worker flags only (an OS sandbox without network that can
 //! commit, never the user's own flags) and without the credentials in its
 //! environment; raum pushes the commit after the developer's Allow on its
-//! question. A fix doppel starts on its own runs only there
+//! question, or where they said to handle its stage (`publish::unasked`). A fix doppel starts on its own runs only there
 //! ([`fix_harness`]). A fix the developer clicks runs on the project's harness: where that one cannot be kept from
 //! pushing, it is an ordinary session with the developer's own flags, and
 //! raum never publishes it (no destination is recorded); they push it.
@@ -198,7 +198,7 @@ pub(super) fn auto_fix_refusal(
     };
     if !cfg.enabled {
         Some("doppel is off")
-    } else if cfg.fix != Autonomy::Auto {
+    } else if cfg.fix_for(item.work_stage()) != Autonomy::Auto {
         Some("fixes wait for a click")
     } else if ledger.paused || cfg.paused {
         Some("doppel is paused for this project")
@@ -245,7 +245,7 @@ pub(super) fn isolated_worker_installed() -> bool {
 #[derive(Clone, Copy)]
 enum FixWorker {
     /// A harness that can be kept from pushing: its worker flags only, and
-    /// raum pushes the commit after the developer's Allow on its question.
+    /// raum pushes the commit (`publish.rs`).
     Isolated(&'static dyn HeadlessHarness),
     /// The developer's click on a harness that cannot be kept from pushing:
     /// an ordinary session with their own flags. raum never publishes it.
@@ -1217,7 +1217,7 @@ mod tests {
         assert!(
             prompt_for(&l, "aa0001")
                 .unwrap()
-                .contains("your commit is pushed after you are done, once the developer allows it")
+                .contains("raum pushes your commit after you are done")
         );
     }
 

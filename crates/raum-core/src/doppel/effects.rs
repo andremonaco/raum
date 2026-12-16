@@ -30,6 +30,7 @@ use super::model::{
 use super::secrets::redact_text;
 use super::trust::Capability;
 use super::understanding::Part;
+use crate::config::{Level, WorkStage};
 
 mod apply;
 mod ingest;
@@ -41,8 +42,9 @@ pub use apply::{
 };
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, EVERYWHERE, IngestFacts, IngestResult,
-    MAX_DUE_DAYS, NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, WEB_MODE, effects_from_ingest,
-    looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
+    MAX_DUE_DAYS, NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, WEB_MODE, at_most_prepared,
+    effects_from_ingest, looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
+    stage_not_named,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 
@@ -144,6 +146,17 @@ pub enum Effect {
         capability: Capability,
         scope: MessageScope,
     },
+    /// They said how much doppel should do in one stage of their work
+    /// ("handle releases", "only tell me about deploys"): the setup's level
+    /// for it, here or in every project. Only their own typed words that
+    /// name the stage change it ([`WorkStage::named_in`]); pasted text, or a
+    /// reply to text written outside the team, waits for a click. The
+    /// receipt says the change, and Undo restores what was there.
+    Stage {
+        stage: WorkStage,
+        level: Level,
+        scope: MessageScope,
+    },
     /// They want research doppel starts on its own to leave the web alone
     /// (`[doppel] research_web = false`). A take-back: nothing a message says
     /// switches the web on; only Undo on this receipt, or the config, does.
@@ -217,6 +230,7 @@ impl Effect {
             Self::Updates { .. } => "updates",
             Self::Ask { .. } => "ask",
             Self::WebOff { .. } => "web_off",
+            Self::Stage { .. } => "stage",
             Self::Verdict { .. } => "verdict",
             Self::Learned { .. } => "learned",
             Self::Focus { .. } => "focus",
@@ -338,6 +352,11 @@ fn is_false(b: &bool) -> bool {
 pub const EVERY_PROJECT: &str = "*";
 /// An instruction in `config.toml`, by its location value.
 pub const PRESENT: &str = "present";
+/// A project's stage that follows every project's, by its location value.
+pub const INHERIT: &str = "inherit";
+/// A stage changed before the setup ran.
+pub const NO_SETUP: &str =
+    "Not changed: first set how much I do in each stage of your work, in doppel's space.";
 pub const ABSENT: &str = "absent";
 /// A config write found the setting changed since the turn was committed.
 pub const CHANGED_SINCE: &str = "It changed since; nothing was saved.";

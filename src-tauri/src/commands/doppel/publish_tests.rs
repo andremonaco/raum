@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use raum_core::agent::{AgentKind, SessionId};
 use raum_core::agent_state::PromptUpdated;
-use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
+use raum_core::config::{Autonomy, DoppelConfig, Level, Lifecycle, TrackedSession};
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::ledger::claim_marker;
 use raum_core::doppel::publish::{self as rules, Destination};
@@ -241,6 +241,19 @@ impl Fixture {
 
     async fn publish(&self) -> PublishOutcome {
         publish_fix(&self.svc, SLUG, ITEM).await
+    }
+
+    /// Publish as the app does where the developer let doppel handle the
+    /// card's stage (`handled` is what [`unasked`] said).
+    async fn publish_handled(&self, env: &Env, handled: bool) -> PublishOutcome {
+        publish(
+            &self.svc,
+            env,
+            SLUG,
+            &PublishKind::Fix(ITEM.into()),
+            handled,
+        )
+        .await
     }
 
     /// The developer's Allow on the one live push question.
@@ -955,25 +968,149 @@ fn the_publisher_is_called_at_a_fix_sessions_turn_end() {
     assert!(service.contains(&["publish::", "after_turn("].concat()));
 }
 
-/// The owner's rule: raum pushes a fix only after the developer's Allow on
-/// that fix's question. The one place that pushes is called from the
-/// answer, and nowhere else.
+/// The owner's rule (changed 2026-12-16): raum pushes a fix after the
+/// developer's Allow on that fix's question, or without one where their
+/// setup said to handle its stage. The one place that pushes is called from
+/// those two, and nowhere else.
 #[test]
-fn only_the_developers_allow_pushes() {
+fn only_an_allow_or_a_handled_stage_pushes() {
     let source = include_str!("publish.rs");
-    let answer = source.find("pub(crate) async fn answer(").unwrap();
-    let answer_end = answer + source[answer..].find("\n}\n").unwrap();
-    let opens: Vec<usize> = source
+    let span = |start: &str| {
+        let at = source.find(start).unwrap();
+        at..at + source[at..].find("\n}\n").unwrap()
+    };
+    let answer = span("pub(crate) async fn answer(");
+    let publish = span("pub(crate) async fn publish(");
+    let calls: Vec<usize> = source
         .match_indices("push_and_open(")
         .map(|(at, _)| at)
+        .filter(|at| !source[..*at].ends_with("async fn "))
         .collect();
-    // Its definition and one call, in the answer, after Allow was checked.
-    assert_eq!(opens.len(), 2, "{opens:?}");
-    assert!(source[opens[0]..].starts_with("push_and_open(\n    svc"));
-    assert!((answer..answer_end).contains(&opens[1]));
-    assert!(source[answer..opens[1]].contains("if !allow {"));
+    // Two calls: in the publisher, only where the stage is handled and
+    // nothing about the fix asks first; in the answer, after Allow was
+    // checked.
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(source.matches("async fn push_and_open(").count(), 1);
+    assert!(publish.contains(&calls[0]));
+    assert!(
+        source[publish.start..calls[0]]
+            .contains("if handled && rules::asks_first(&changed).is_none() {")
+    );
+    assert!(answer.contains(&calls[1]));
+    assert!(source[answer.start..calls[1]].contains("if !allow {"));
+    // `handled` comes from the developer's setup, nowhere else.
+    assert_eq!(
+        source
+            .matches("unasked(&cfg, &svc.ledger(slug), id)")
+            .count(),
+        1
+    );
+    assert!(source.contains("        && cfg.pushes_for(item.work_stage())\n"));
     // And the push itself is only in it.
     assert_eq!(source.matches("= push(common, dest, sha)").count(), 1);
+}
+
+/// A stage the developer let doppel handle: the committed fix is pushed and
+/// its pull request opened without a question.
+#[test]
+fn a_handled_fix_is_pushed_without_a_question() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::default();
+        assert_eq!(
+            f.publish_handled(&env, true).await,
+            PublishOutcome::Opened(7)
+        );
+        assert_eq!(f.remote_head(&f.bare), Some(head.clone()));
+        assert_eq!(env.prs(), 1);
+        assert!(f.publish_duties().is_empty());
+        assert!(f.questions().is_empty(), "{:?}", f.questions());
+        assert_eq!(f.item().fix_pushed.as_deref(), Some(head.as_str()));
+        // Once: a later turn's end pushes nothing more.
+        assert_eq!(
+            f.publish_handled(&env, true).await,
+            PublishOutcome::Skipped("already pushed")
+        );
+        assert_eq!(f.pushes(), 1);
+    });
+}
+
+/// Handled or not, a fix that changes CI, publishing or what agents read
+/// still asks.
+#[test]
+fn a_handled_fix_that_changes_ci_still_asks() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit(".github/workflows/ci.yml", "on: push\n");
+        let env = Env::default();
+        assert_eq!(
+            f.publish_handled(&env, true).await,
+            PublishOutcome::Asked(head)
+        );
+        assert_eq!(f.remote_head(&f.bare), None);
+        assert_eq!(env.prs(), 0);
+    });
+}
+
+#[test]
+fn a_fix_is_pushed_unasked_only_where_its_stage_is_handled() {
+    let mut cfg = DoppelConfig {
+        enabled: true,
+        ..DoppelConfig::default()
+    };
+    let item = |watch: &str| DoppelItem {
+        id: ITEM.into(),
+        watch: Some(watch.into()),
+        ..DoppelItem::default()
+    };
+    let ledger = |item: DoppelItem| raum_core::doppel::Ledger {
+        items: vec![item],
+        ..raum_core::doppel::Ledger::default()
+    };
+    // Before the setup: always the question.
+    assert!(!unasked(&cfg, &ledger(item("ci")), ITEM));
+    cfg.set_lifecycle(Lifecycle::default());
+    // Test and maintenance are handled by default; review never is.
+    assert!(unasked(&cfg, &ledger(item("ci")), ITEM));
+    assert!(unasked(&cfg, &ledger(item("dependencies")), ITEM));
+    assert!(!unasked(&cfg, &ledger(item("pull_requests")), ITEM));
+    assert!(!unasked(&cfg, &ledger(item("deployments")), ITEM));
+    // What asks first about the card itself.
+    for card in [
+        DoppelItem {
+            outside_input: true,
+            ..item("ci")
+        },
+        DoppelItem {
+            fix_declined: true,
+            ..item("ci")
+        },
+    ] {
+        assert!(!unasked(&cfg, &ledger(card), ITEM));
+    }
+    let mut paused = ledger(item("ci"));
+    paused.paused = true;
+    assert!(!unasked(&cfg, &paused, ITEM));
+    // Only told about tests: asks again.
+    let mut told = cfg.clone();
+    told.set_lifecycle(Lifecycle {
+        test: Level::Tell,
+        ..Lifecycle::default()
+    });
+    assert!(!unasked(&told, &ledger(item("ci")), ITEM));
+    // Prepared: committed in the sandbox, then the question.
+    told.set_lifecycle(Lifecycle {
+        test: Level::Prepare,
+        ..Lifecycle::default()
+    });
+    assert!(!unasked(&told, &ledger(item("ci")), ITEM));
+    // Fixes the developer switched off stay off.
+    let mut off = cfg.clone();
+    off.fix = Autonomy::Ask;
+    assert!(!unasked(&off, &ledger(item("ci")), ITEM));
 }
 
 #[test]
