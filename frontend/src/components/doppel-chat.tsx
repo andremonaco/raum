@@ -210,7 +210,7 @@ const DOPPEL_ABILITIES: readonly { what: string; how: string }[] = [
   },
   {
     what: "Does what you set",
-    how: "How much it does in each stage of your work is yours to set: tell me, get it ready, or handle it.",
+    how: "How much it does in each stage of your work is yours to set: tell me, get it ready, handle it, or merge it.",
   },
   {
     what: "Learns",

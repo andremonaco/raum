@@ -1773,15 +1773,35 @@ impl DoppelService {
     /// for it, a merge policy in force), read fresh: checked again right
     /// before anything is asked of GitHub.
     fn handles_maintenance(&self, store: &ConfigStore, slug: &str, root: &Path) -> bool {
+        self.fresh(store, slug, root).is_some_and(|(cfg, ledger)| {
+            cfg.level(WorkStage::Maintain) == Some(Level::Merge)
+                && dependabot_policy(&cfg, &ledger) != DependabotMerge::Off
+        })
+    }
+
+    /// Whether doppel may merge the pull request of fix `item_id` in
+    /// `slug`, read fresh (`publish::merge_refusal`): checked again right
+    /// before the merge is asked of GitHub.
+    fn may_merge_fix(&self, store: &ConfigStore, slug: &str, root: &Path, item_id: &str) -> bool {
+        self.fresh(store, slug, root).is_some_and(|(cfg, ledger)| {
+            super::publish::merge_refusal(&cfg, &ledger, item_id, now_ms()).is_none()
+        })
+    }
+
+    /// The configuration in force for `slug` and its ledger, read now;
+    /// `None` while doppel is off, the project hidden or moved, or either
+    /// cannot be read.
+    fn fresh(
+        &self,
+        store: &ConfigStore,
+        slug: &str,
+        root: &Path,
+    ) -> Option<(DoppelConfig, Ledger)> {
         let _io = self.inner.io.lock();
-        let Ok(Some(project)) = store.read_project(slug) else {
-            return false;
-        };
-        let Ok(global) = store.read_config().map(|c| c.doppel) else {
-            return false;
-        };
+        let project = store.read_project(slug).ok()??;
+        let global = store.read_config().ok()?.doppel;
         if !global.enabled || project.hidden || project.root_path != root {
-            return false;
+            return None;
         }
         let repo = store
             .read_raum_toml(root)
@@ -1789,11 +1809,75 @@ impl DoppelService {
             .flatten()
             .and_then(|r| r.doppel);
         let cfg = resolve_doppel_config(&global, project.doppel.as_ref(), repo.as_ref()).0;
-        let Ok(ledger) = self.store.try_load_ledger(slug) else {
-            return false;
+        let ledger = self.store.try_load_ledger(slug).ok()?;
+        Some((cfg, ledger))
+    }
+
+    /// Merge the pull request of one of doppel's own fixes, where the
+    /// developer said to merge that stage's work and
+    /// `publish::merge_refusal` finds nothing against it. One a beat; the
+    /// line is on the fix's own job.
+    async fn merge_own_fix<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        root: &Path,
+        cfg: &DoppelConfig,
+    ) {
+        let ledger = self.ledger(slug);
+        let Some(id) = super::publish::mergeable_fixes(cfg, &ledger, now_ms())
+            .into_iter()
+            .next()
+        else {
+            return;
         };
-        cfg.level(WorkStage::Maintain) == Some(Level::Handle)
-            && dependabot_policy(&cfg, &ledger) != DependabotMerge::Off
+        let Some(item) = ledger.items.iter().find(|i| i.id == id) else {
+            return;
+        };
+        let Some(pr) = item.pr.clone() else {
+            return;
+        };
+        let head = pr.head_sha.clone().unwrap_or_default();
+        let state = app.state::<AppHandleState>();
+        let allowed = || {
+            state
+                .config_store
+                .lock()
+                .is_ok_and(|store| self.may_merge_fix(&store, slug, root, &id))
+        };
+        match crate::commands::github::merge_own_fix(root, pr.number, &pr.url, &head, allowed).await
+        {
+            Ok(DependabotMergeOutcome::Waiting) => {}
+            Ok(DependabotMergeOutcome::Merged) => {
+                info!(project = slug, pr = pr.number, item = %id, "doppel: merged its own fix");
+                let title = redact_text(pr.title.as_deref().unwrap_or(&item.title));
+                let url = redact_text(&pr.url);
+                // Seen merged now, so the next poll does not tell it as a
+                // merge of someone else's.
+                let branch = item
+                    .fix_branch
+                    .clone()
+                    .unwrap_or_else(|| format!("doppel/{id}"));
+                let merged = raum_core::doppel::FixPr {
+                    state: "merged".to_string(),
+                    ..pr.clone()
+                };
+                self.mutate(slug, |ledger, now| {
+                    ledger.note_merged_fix(pr.number, &url, &title, now);
+                    ledger.note_fix_prs(&[(branch.clone(), merged.clone())], now);
+                    true
+                });
+                self.post(
+                    slug,
+                    ThreadRole::Event,
+                    &own_merge_line(pr.number, &title),
+                    Some(&id),
+                );
+            }
+            Err(e) => {
+                warn!(project = slug, pr = pr.number, error = %e, "doppel: merging its own fix failed");
+            }
+        }
     }
 
     /// One line for what one beat merged, on the project's dependency
@@ -1956,6 +2040,7 @@ impl DoppelService {
                 for (id, line) in told {
                     self.post(slug, ThreadRole::Event, &line, Some(&id));
                 }
+                self.merge_own_fix(app, slug, root, cfg).await;
             }
         }
         drop(watching);
@@ -2104,7 +2189,7 @@ impl DoppelService {
         // Maintenance the developer let doppel handle: it asks Dependabot to
         // rebase what conflicts and re-runs what failed, once per head, for
         // the updates it would merge once green.
-        if merging && cfg.level(WorkStage::Maintain) == Some(Level::Handle) {
+        if merging && cfg.level(WorkStage::Maintain) == Some(Level::Merge) {
             report.asked = self
                 .nudge_updates(app, slug, root, &report.dependabot, merge_policy)
                 .await;
@@ -6015,6 +6100,11 @@ fn generates(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
 }
 
 /// The harness doppel's own runs use in this project.
+/// The line for a fix of doppel's own it merged.
+fn own_merge_line(number: u64, title: &str) -> String {
+    format!("Merged #{number} {title} once its checks passed.")
+}
+
 /// The line for what one beat merged; `None` for nothing.
 fn merged_line(merged: &[String]) -> Option<String> {
     match merged {

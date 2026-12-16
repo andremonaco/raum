@@ -41,7 +41,8 @@ use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
 use raum_core::doppel::publish::{self as rules, Destination, short_sha};
-use raum_core::doppel::{DutyFilter, ItemStatus, Ledger, ThreadRole};
+use raum_core::doppel::tally::DAY_MS;
+use raum_core::doppel::{DutyFilter, ItemStatus, Ledger, ThreadRole, WATCH_CI, WATCH_DEPLOYMENTS};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
@@ -236,6 +237,75 @@ pub(crate) fn unasked(cfg: &DoppelConfig, ledger: &Ledger, item_id: &str) -> boo
         && !item.outside_input
         && !item.research_is_outside()
         && !item.fix_declined
+}
+
+// ---- merging its own fix -----------------------------------------------------
+
+/// The most lines (added and removed) a fix doppel merges on its own.
+pub(crate) const SMALL_FIX_LINES: u64 = 200;
+/// The most of its own fixes doppel merges in one project in a day.
+pub(crate) const OWN_MERGES_PER_DAY: usize = 3;
+
+/// Why doppel does not merge the pull request of fix `item_id` now, or
+/// `None` when it may (README hard rule): it is pushed unasked
+/// ([`unasked`]) in a stage the developer said to merge
+/// (`DoppelConfig::merges_for`); nobody took the fix over; the pull request
+/// is open, green, and its head is still the commit raum pushed; it is
+/// small and changes nothing that always asks ([`rules::asks_first`]); the
+/// day's cap is not reached; and nothing is red on the default branch or
+/// in a deploy.
+pub(crate) fn merge_refusal(
+    cfg: &DoppelConfig,
+    ledger: &Ledger,
+    item_id: &str,
+    now_ms: u64,
+) -> Option<&'static str> {
+    let item = ledger.items.iter().find(|i| i.id == item_id)?;
+    if !unasked(cfg, ledger, item_id) || !cfg.merges_for(item.work_stage()) {
+        return Some("not a stage the developer said to merge");
+    }
+    if item.fix_taken_over || item.fix_handed_over {
+        return Some("the fix is the developer's");
+    }
+    let Some(pr) = &item.pr else {
+        return Some("no pull request");
+    };
+    if pr.state != "open" || pr.checks != "green" {
+        return Some("not open and green");
+    }
+    if pr.head_sha.is_none() || pr.head_sha != item.fix_pushed {
+        return Some("its head is not the commit raum pushed");
+    }
+    match (pr.additions, pr.deletions) {
+        (Some(added), Some(removed)) if added + removed <= SMALL_FIX_LINES => {}
+        _ => return Some("not small"),
+    }
+    if pr.files.is_empty() || rules::asks_first(&pr.files).is_some() {
+        return Some("it changes what always asks");
+    }
+    if ledger.fixes_merged_since(now_ms.saturating_sub(DAY_MS)) >= OWN_MERGES_PER_DAY {
+        return Some("the day's merges are used");
+    }
+    let red = |key: &str| {
+        key.strip_prefix(WATCH_CI)
+            .or_else(|| key.strip_prefix(WATCH_DEPLOYMENTS))
+            .is_some_and(|rest| rest.starts_with(':'))
+    };
+    if ledger.facts.keys().any(|key| red(key)) {
+        return Some("something is red on the default branch or in a deploy");
+    }
+    None
+}
+
+/// The fixes of `ledger` doppel may merge now ([`merge_refusal`]).
+pub(crate) fn mergeable_fixes(cfg: &DoppelConfig, ledger: &Ledger, now_ms: u64) -> Vec<String> {
+    ledger
+        .items
+        .iter()
+        .filter(|i| i.pr.as_ref().is_some_and(|pr| pr.state == "open"))
+        .filter(|i| merge_refusal(cfg, ledger, &i.id, now_ms).is_none())
+        .map(|i| i.id.clone())
+        .collect()
 }
 
 // ---- the publisher --------------------------------------------------------

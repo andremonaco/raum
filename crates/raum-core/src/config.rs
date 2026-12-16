@@ -165,7 +165,8 @@ pub enum DependabotMerge {
 
 /// How much doppel takes off the developer's hands in one stage of their
 /// work, as its one-time setup asks it. Ordered from least to most
-/// (`Tell < Prepare < Handle`), which is what "may only lower" compares.
+/// (`Tell < Prepare < Handle < Merge`), which is what "may only lower"
+/// compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -177,8 +178,14 @@ pub enum Level {
     /// Investigate and prepare the fix, the answer or the release; the
     /// developer makes the call.
     Prepare,
-    /// Do it end to end, inside what doppel never does, and say what it did.
+    /// Do it up to a pull request, inside what doppel never does: push
+    /// doppel's own fix and open the pull request. The developer merges it.
     Handle,
+    /// Handle it, and merge what doppel made once its checks pass: a small
+    /// fix that changes nothing that always asks, and Dependabot updates in
+    /// the merge range. Only where a stage can be merged
+    /// ([`WorkStage::can_be_merged`]).
+    Merge,
 }
 
 impl Level {
@@ -188,12 +195,13 @@ impl Level {
             Self::Tell => "tell",
             Self::Prepare => "prepare",
             Self::Handle => "handle",
+            Self::Merge => "merge",
         }
     }
 
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
-        [Self::Tell, Self::Prepare, Self::Handle]
+        [Self::Tell, Self::Prepare, Self::Handle, Self::Merge]
             .into_iter()
             .find(|l| l.as_str() == word)
     }
@@ -240,6 +248,28 @@ impl WorkStage {
     #[must_use]
     pub fn can_be_handled(self) -> bool {
         !matches!(self, Self::Plan | Self::Review | Self::Deploy)
+    }
+
+    /// Whether doppel may merge its own work in this stage: what sessions
+    /// leave, checks and dependency updates, where a merge only lands code.
+    /// A merge for releases or production can cut a release or deploy: at
+    /// most it opens the pull request there.
+    #[must_use]
+    pub fn can_be_merged(self) -> bool {
+        matches!(self, Self::Build | Self::Test | Self::Maintain)
+    }
+
+    /// The highest level this stage takes: a higher one set for it counts
+    /// as this one.
+    #[must_use]
+    pub fn most(self) -> Level {
+        if !self.can_be_handled() {
+            Level::Prepare
+        } else if !self.can_be_merged() {
+            Level::Handle
+        } else {
+            Level::Merge
+        }
     }
 
     #[must_use]
@@ -355,9 +385,10 @@ pub struct Lifecycle {
 
 impl Default for Lifecycle {
     /// What the setup suggests: work that ends in a pull request whose checks
-    /// say whether it holds (what sessions leave, CI, dependency updates) is
-    /// handled; what needs the developer's judgment (requests, reviews,
-    /// releases, production) is prepared; deploying is only watched.
+    /// say whether it holds (what sessions leave, CI) is handled up to the
+    /// pull request, and dependency updates are merged; what needs the
+    /// developer's judgment (requests, reviews, releases, production) is
+    /// prepared; deploying is only watched.
     fn default() -> Self {
         Self {
             plan: Level::Prepare,
@@ -367,7 +398,7 @@ impl Default for Lifecycle {
             release: Level::Prepare,
             deploy: Level::Tell,
             operate: Level::Prepare,
-            maintain: Level::Handle,
+            maintain: Level::Merge,
         }
     }
 }
@@ -430,7 +461,7 @@ impl Lifecycle {
             maintain: if cfg.auto_merge_dependabot == DependabotMerge::Off {
                 work
             } else {
-                Level::Handle
+                Level::Merge
             },
         }
     }
@@ -967,10 +998,11 @@ pub fn resolve_doppel_config(
 }
 
 impl DoppelConfig {
-    /// The level the developer set for `stage`, once the setup ran.
+    /// The level in force for `stage`, once the setup ran: the developer's,
+    /// at most what the stage takes ([`WorkStage::most`]).
     #[must_use]
     pub fn level(&self, stage: WorkStage) -> Option<Level> {
-        self.lifecycle.map(|l| l.level(stage))
+        self.lifecycle.map(|l| l.level(stage).min(stage.most()))
     }
 
     /// May doppel start an investigation on its own for work in `stage`?
@@ -1004,12 +1036,20 @@ impl DoppelConfig {
     /// holds, and only where the fix itself may start on its own.
     #[must_use]
     pub fn pushes_for(&self, stage: WorkStage) -> bool {
-        self.level(stage) == Some(Level::Handle) && self.fix_for(stage) == Autonomy::Auto
+        self.level(stage) >= Some(Level::Handle) && self.fix_for(stage) == Autonomy::Auto
+    }
+
+    /// May doppel merge the pull request of its own fix for work in
+    /// `stage` once its checks pass? Only where the developer said to merge
+    /// it, in a stage that can be merged, and where it is pushed unasked.
+    #[must_use]
+    pub fn merges_for(&self, stage: WorkStage) -> bool {
+        self.level(stage) == Some(Level::Merge) && self.pushes_for(stage)
     }
 
     /// What the stages cap of the switches that are one stage's alone:
     /// probes are production (`operate`), merging Dependabot updates is
-    /// maintenance (`maintain`, only when handled).
+    /// maintenance (`maintain`, only when merged).
     fn cap_by_lifecycle(&mut self) {
         let Some(levels) = self.lifecycle else {
             return;
@@ -1017,7 +1057,7 @@ impl DoppelConfig {
         if levels.operate == Level::Tell {
             self.observe = self.observe.min(Autonomy::Ask);
         }
-        if levels.maintain != Level::Handle {
+        if levels.maintain != Level::Merge {
             self.auto_merge_dependabot = DependabotMerge::Off;
         }
     }
@@ -1045,7 +1085,7 @@ impl DoppelConfig {
         } else {
             self.observe.min(Autonomy::Ask)
         };
-        self.auto_merge_dependabot = if levels.maintain == Level::Handle {
+        self.auto_merge_dependabot = if levels.maintain == Level::Merge {
             self.auto_merge_dependabot.max(DependabotMerge::Patch)
         } else {
             DependabotMerge::Off
@@ -2802,6 +2842,57 @@ mod tests {
             assert!(!cfg.pushes_for(stage), "{stage:?}");
             assert!(!stage.can_be_handled());
         }
+    }
+
+    #[test]
+    fn only_merge_merges_and_only_where_a_merge_lands_code() {
+        let mut cfg = DoppelConfig::default();
+        let mut levels = Lifecycle::default();
+        for stage in WorkStage::ALL {
+            levels.set(stage, Level::Merge);
+        }
+        cfg.set_lifecycle(levels);
+        for stage in [WorkStage::Build, WorkStage::Test, WorkStage::Maintain] {
+            assert_eq!(cfg.level(stage), Some(Level::Merge), "{stage:?}");
+            assert!(cfg.merges_for(stage), "{stage:?}");
+        }
+        // A merge for releases or production can ship them: the pull
+        // request is opened, the merge stays the developer's.
+        for stage in [WorkStage::Release, WorkStage::Operate] {
+            assert_eq!(cfg.level(stage), Some(Level::Handle), "{stage:?}");
+            assert!(cfg.pushes_for(stage) && !cfg.merges_for(stage), "{stage:?}");
+        }
+        for stage in [WorkStage::Plan, WorkStage::Review, WorkStage::Deploy] {
+            assert_eq!(cfg.level(stage), Some(Level::Prepare), "{stage:?}");
+            assert!(
+                !cfg.pushes_for(stage) && !cfg.merges_for(stage),
+                "{stage:?}"
+            );
+        }
+        // Handled is up to the pull request.
+        cfg.set_lifecycle(Lifecycle::default());
+        assert!(cfg.pushes_for(WorkStage::Build) && !cfg.merges_for(WorkStage::Build));
+        assert!(cfg.merges_for(WorkStage::Maintain));
+    }
+
+    #[test]
+    fn dependabot_updates_merge_only_where_maintenance_is_merged() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle::default());
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
+        cfg.set_lifecycle(Lifecycle {
+            maintain: Level::Handle,
+            ..Lifecycle::default()
+        });
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+        // A project's committed file that lowers maintenance to handled
+        // turns merging off there.
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let repo: DoppelOverlay = toml::from_str("[lifecycle]\nmaintain = \"handle\"\n").unwrap();
+        let (cfg, _) = resolve_doppel_config(&global, None, Some(&repo));
+        assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Handle));
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
     }
 
     #[test]

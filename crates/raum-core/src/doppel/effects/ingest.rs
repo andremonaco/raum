@@ -62,6 +62,16 @@ pub fn at_most_prepared(stage: WorkStage) -> String {
     )
 }
 
+/// A stage whose pull requests doppel never merges.
+#[must_use]
+pub fn never_merged(stage: WorkStage) -> String {
+    format!(
+        "Not changed: a merge for {} can ship it, so I never merge there; at most I open the \
+         pull request.",
+        stage.work()
+    )
+}
+
 /// The `ask` op's `mode` that takes the web back from research doppel
 /// starts on its own ([`Effect::WebOff`]).
 pub const WEB_MODE: &str = "web";
@@ -502,8 +512,11 @@ fn effects_of(
             if !stage.named_in(f.message) {
                 return Some(vec![refused(effect, &stage_not_named(stage))]);
             }
-            if level == Level::Handle && !stage.can_be_handled() {
+            if level >= Level::Handle && !stage.can_be_handled() {
                 return Some(vec![refused(effect, &at_most_prepared(stage))]);
+            }
+            if level == Level::Merge && !stage.can_be_merged() {
+                return Some(vec![refused(effect, &never_merged(stage))]);
             }
             vec![new(effect)]
         }

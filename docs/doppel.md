@@ -1900,30 +1900,36 @@ When you switch doppel on (in onboarding, or the first time you open its
 space), it asks once how much it should take off your hands in each stage
 of your work, from a request to production:
 
-| Stage    | What it covers                     | Levels it offers                     |
-| -------- | ---------------------------------- | ------------------------------------ |
-| Plan     | Issues and requests from people    | Tell me, Get it ready                |
-| Build    | What your agents finish            | Tell me, Get it ready, Handle it     |
-| Review   | Pull requests waiting on someone   | Tell me, Get it ready                |
-| Test     | Checks and CI                      | Tell me, Get it ready, Handle it     |
-| Release  | Versions, changelogs, tags         | Tell me, Get it ready, Handle it     |
-| Deploy   | Getting it to where it runs        | Tell me, Get it ready                |
-| Operate  | Production: errors, health, logs   | Tell me, Get it ready, Handle it     |
-| Maintain | Dependencies and security alerts   | Tell me, Get it ready, Handle it     |
+| Stage    | What it covers                     | Levels it offers                          |
+| -------- | ---------------------------------- | ----------------------------------------- |
+| Plan     | Issues and requests from people    | Tell me, Get it ready                     |
+| Build    | What your agents finish            | Tell me, Get it ready, Handle it, Merge it |
+| Review   | Pull requests waiting on someone   | Tell me, Get it ready                     |
+| Test     | Checks and CI                      | Tell me, Get it ready, Handle it, Merge it |
+| Release  | Versions, changelogs, tags         | Tell me, Get it ready, Handle it          |
+| Deploy   | Getting it to where it runs        | Tell me, Get it ready                     |
+| Operate  | Production: errors, health, logs   | Tell me, Get it ready, Handle it          |
+| Maintain | Dependencies and security alerts   | Tell me, Get it ready, Handle it, Merge it |
 
-**Tell me**: doppel watches, checks what it finds, and tells you; anything
-that changes code, runs a check against your infrastructure or uses the
-stronger model waits for your click. **Get it ready**: it investigates on
-its own and prepares the fix in a sandbox; pushing it waits for your Allow.
-**Handle it**: it does the work end to end: raum pushes its fix and opens
-the pull request without asking (see [Pushing a fix](#pushing-a-fix)), and
-in Maintain it merges green Dependabot patch updates. Requests and reviews
-are other people's words and deploying is production, so doppel at most
-prepares them. Each stage shows what you would see in the chat at each
-level, and what doppel never does there.
+The level is how much of the work doppel does on its own. **Tell me**:
+doppel watches, checks what it finds, and tells you; anything that changes
+code, runs a check against your infrastructure or uses the stronger model
+waits for your click. **Get it ready**: it investigates on its own and
+prepares the fix in a sandbox; pushing it waits for your Allow. **Handle
+it**: raum pushes its fix and opens the pull request without asking (see
+[Pushing a fix](#pushing-a-fix)); you merge it. **Merge it**: it also
+merges that pull request once its checks pass (see
+[Merging its own fixes](#merging-its-own-fixes)), and in Maintain it
+merges green Dependabot patch updates and keeps them moving (see
+[Dependency updates](#watches)). Requests and reviews are other people's
+words and deploying is production, so doppel at most prepares them; a
+merge for a release or in production can ship it, so there it at most
+opens the pull request. Each stage shows what you would see in the chat
+at each level, and what doppel never does there.
 
-The suggestion: Build, Test and Maintain handled (work that ends in a pull
-request whose checks say whether it holds), Deploy told, the rest prepared.
+The suggestion: Build and Test handled up to the pull request, Maintain
+merged (dependency updates whose checks pass), Deploy told, the rest
+prepared.
 Nothing is saved until you click **Use these**; it is stored as
 `[doppel.lifecycle]` in `config.toml`, and a project's `project.toml` can
 set stages of its own (`[doppel.lifecycle] release = "handle"`); a
@@ -1950,11 +1956,13 @@ releases", "only tell me about deploys" or "get dependency updates ready"
 sets that stage, for the project you wrote in (with `@all`, for every
 project), with a receipt and **Undo**. It counts only when your own words
 name the stage, only after the setup ran, and pasted text waits for your
-click; requests, reviews and deploys are never handled. Ask "what do you
+click; requests, reviews and deploys are never handled, and releases and
+production never merged. Ask "what do you
 handle?" and doppel answers from the levels in force. Asking again turns `auto` into `ask`; when it
 already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
 learned, and a fix is pushed without asking only in a stage you set to
-Handle it (see [Pushing a fix](#pushing-a-fix)).
+Handle it or Merge it (see [Pushing a fix](#pushing-a-fix)), and merged
+only where you set Merge it.
 
 The same keys can be set by hand in `config.toml` (all projects) or a
 project's `project.toml`.
@@ -2153,6 +2161,27 @@ instead (see [Exploring toward your focus](#exploring-toward-your-focus)).
 `[[doppel.watches]]` and `[[doppel.routines]]` in `config.toml` apply to
 every project (a routine there fires once per project).
 
+
+### Merging its own fixes
+
+Where you set a stage to **Merge it** (Build, Test or Maintain), doppel
+merges the pull request of its own fix once GitHub says its checks pass,
+and only when all of this holds:
+
+- raum pushed the fix without asking (see [Pushing a fix](#pushing-a-fix)),
+  and the pull request's head is still the commit raum pushed: anything
+  someone else pushed to it waits for you;
+- nobody took the fix over, and you did not say no to it;
+- it changes at most 200 lines, and nothing that always asks (CI,
+  publishing, what agents read, git hooks, doppel's own files);
+- nothing is failing on the default branch or in a deploy;
+- doppel merged fewer than three of its own fixes in the project in the
+  last day.
+
+It merges (squash) at exactly the commit it checked, at most one a
+heartbeat, and reads your settings again right before it does; GitHub
+still enforces the branch's protection. The fix's own entry in the chat
+says "Merged #52 … once its checks passed."
 ### Per-project settings
 
 `config.toml` is the default. A project can change it in two places, read in

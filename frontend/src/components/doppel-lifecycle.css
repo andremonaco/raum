@@ -1,7 +1,8 @@
 /*
  * doppel's one-time setup: a rail of the stages of the work, each a bar
- * filled to its level (empty: tell me, half: get it ready, full: handle
- * it), and the chosen stage below it. Monochrome: the level is the fill.
+ * filled to its level (empty: tell me, a third: get it ready, two thirds:
+ * handle it, full: merge it), and the chosen stage below it. Monochrome:
+ * the level is the fill.
  */
 
 .doppel-lifecycle {
@@ -61,10 +62,15 @@
 
 :is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="prepare"]
   :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
-  height: 50%;
+  height: 33%;
 }
 
 :is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="handle"]
+  :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
+  height: 67%;
+}
+
+:is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="merge"]
   :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
   height: 100%;
 }

@@ -813,6 +813,24 @@ impl Ledger {
 
     /// doppel merged a pull request on its own.
     pub fn note_merged(&mut self, number: u64, url: &str, title: &str, now_ms: u64) -> bool {
+        self.note_merge(number, url, title, now_ms, false)
+    }
+
+    /// The same for the pull request of doppel's own fix.
+    pub fn note_merged_fix(&mut self, number: u64, url: &str, title: &str, now_ms: u64) -> bool {
+        self.note_merge(number, url, title, now_ms, true)
+    }
+
+    /// How many of its own fixes doppel merged in the day before `now_ms`.
+    #[must_use]
+    pub fn fixes_merged_since(&self, since_ms: u64) -> usize {
+        self.merged
+            .iter()
+            .filter(|m| m.fix && m.at_ms >= since_ms)
+            .count()
+    }
+
+    fn note_merge(&mut self, number: u64, url: &str, title: &str, now_ms: u64, fix: bool) -> bool {
         if self
             .merged
             .iter()
@@ -825,6 +843,7 @@ impl Ledger {
             url: url.to_string(),
             title: title.to_string(),
             at_ms: now_ms,
+            fix,
         });
         let excess = self.merged.len().saturating_sub(MAX_MERGED_KEPT);
         self.merged.drain(..excess);

@@ -320,7 +320,7 @@ pub async fn fix_prs(
     answered.then_some(prs)
 }
 
-const FIX_PR_FIELDS: &str = "number,url,state,title,additions,deletions,headRefName,headRefOid,mergeCommit,statusCheckRollup";
+const FIX_PR_FIELDS: &str = "number,url,state,title,additions,deletions,files,headRefName,headRefOid,mergeCommit,statusCheckRollup";
 
 /// The newest pull request on exactly `branch` in a `gh pr list --head`
 /// answer (newest first). Older ones on the same branch — an earlier
@@ -365,6 +365,14 @@ pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> 
                         .map(str::to_string),
                     additions: pr.get("additions").and_then(Value::as_u64),
                     deletions: pr.get("deletions").and_then(Value::as_u64),
+                    files: pr
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|f| str_at(f, &["path"]).to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
                 },
             ))
         })

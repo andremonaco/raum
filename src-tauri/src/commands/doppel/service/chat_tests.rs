@@ -2929,7 +2929,7 @@ mod stages {
         let effects = committed(&f, &m, effects);
         assert_eq!(
             f.svc.thread(SLUG, 10)[1].text,
-            "From now on I handle releases in Shop end to end."
+            "From now on I handle releases in Shop up to the pull request, and you merge it."
         );
         f.svc.write_owed(f.config(), SLUG, &effects);
         assert_eq!(level_of(&f, SLUG, WorkStage::Release), Some(Level::Handle));
@@ -2962,19 +2962,24 @@ mod stages {
         set_up(&f, told);
         let (m, effects) = stage(
             &f,
-            "handle dependency updates everywhere",
+            "merge dependency updates everywhere",
             WorkStage::Maintain,
-            Level::Handle,
+            Level::Merge,
             MessageScope::All,
         );
         assert_eq!(effects[0].before, Some(serde_json::json!({"*": "tell"})));
         let effects = committed(&f, &m, effects);
+        assert_eq!(
+            f.svc.thread(SLUG, 10)[1].text,
+            "From now on I handle dependencies and security alerts in all projects and merge \
+             my fix once its checks pass."
+        );
         f.svc.write_owed(f.config(), SLUG, &effects);
         {
             let store = f.config().lock().unwrap();
             let cfg = store.read_config().unwrap().doppel;
-            assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Handle));
-            assert!(cfg.pushes_for(WorkStage::Maintain));
+            assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Merge));
+            assert!(cfg.merges_for(WorkStage::Maintain));
             assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
         }
         f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
@@ -2983,6 +2988,35 @@ mod stages {
         assert_eq!(cfg.lifecycle, Some(told));
         assert_eq!(cfg.fix, Autonomy::Ask);
         assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+    }
+
+    /// A project's stage never turns on merging Dependabot updates while
+    /// it is off for every project.
+    #[tokio::test]
+    async fn merging_updates_in_one_project_waits_for_every_project() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(
+            &f,
+            Lifecycle {
+                maintain: Level::Handle,
+                ..Lifecycle::default()
+            },
+        );
+        let (_, effects) = stage(
+            &f,
+            "merge the dependency updates here",
+            WorkStage::Maintain,
+            Level::Merge,
+            MessageScope::Project,
+        );
+        assert_eq!(effects[0].state, EffectState::Refused);
+        assert!(
+            effects[0]
+                .note
+                .as_deref()
+                .unwrap()
+                .starts_with("Not changed: I merge Dependabot updates in no project now")
+        );
     }
 
     #[tokio::test]
