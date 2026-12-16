@@ -89,6 +89,7 @@ impl Fix {
             checks: checks.into(),
             merge_sha: merge_sha.map(str::to_string),
             head_sha: Some(LATER.into()),
+            ..FixPr::default()
         });
     }
 

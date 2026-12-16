@@ -319,6 +319,14 @@ pub struct FixPr {
     /// Its branch's head commit (`headRefOid`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// Its title, as GitHub has it: what the chat's receipt names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Lines it adds and removes, as GitHub counts them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
 }
 
 /// What changed about an item's pull request since it was last seen.

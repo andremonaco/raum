@@ -154,6 +154,11 @@ export interface DoppelPr {
   url: string;
   state: "open" | "merged" | "closed";
   checks: "green" | "red" | "pending" | "none";
+  /** Its title on GitHub, once polled. */
+  title?: string;
+  /** Lines it adds and removes, once polled. */
+  additions?: number;
+  deletions?: number;
 }
 
 /** How the user took a report, as kept in doppel's memory. Mirror of
@@ -3388,8 +3393,29 @@ export function doppelClosedLabel(item: DoppelItem): string {
 
 // ── The chat ─────────────────────────────────────────────────────────────
 
-/** One thing in the conversation. Everything doppel has to say is a message:
- *  what it wrote, a card it raised, a question it asks. */
+/** Where a piece of doppel's work stands, as its entry says it. */
+export type DoppelJobState = "working" | "needs" | "waiting" | "done" | "closed" | "settled";
+
+/**
+ * One piece of doppel's work: a card it raised or something it follows, with
+ * every line it wrote about it. It is one entry in the conversation that
+ * changes in place as the work goes on, never one message per event; what it
+ * wrote along the way are its steps.
+ */
+export interface DoppelJob {
+  /** `i:<card id>`, or `d:<duty id>` for a duty without a card. */
+  id: string;
+  /** The card, live or closed. */
+  item?: DoppelItem;
+  closed: boolean;
+  /** The live duty about it, if any. */
+  duty?: DoppelDuty;
+  /** What doppel wrote about it, oldest first. */
+  messages: DoppelMessage[];
+}
+
+/** One thing in the conversation: a message to or from the user, a piece of
+ *  work doppel does, or a question it asks. */
 export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | {
       kind: "message";
@@ -3397,8 +3423,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
       /** The changes this row reports or asks about (`receiptSeq`). */
       effects: DoppelEffect[];
     }
-  | { kind: "card"; item: DoppelItem }
-  | { kind: "closed"; item: DoppelItem }
+  | { kind: "job"; job: DoppelJob }
   | { kind: "checks"; question: DoppelCheckQuestion }
   | { kind: "text_approval"; approval: DoppelTextApproval }
   | { kind: "consent"; source: DoppelSource }
@@ -3408,17 +3433,90 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
 
 /** Who an entry is from, for grouping bubbles. */
 export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
-  e.kind === "message" ? e.message.role : e.kind === "closed" ? "event" : "doppel";
+  e.kind === "message" ? e.message.role : "doppel";
+
+/** Where a job stands. A card someone works on, or doppel investigates, is
+ *  being worked on; an open card, a duty that waits for the user and a fix
+ *  pull request that is green and open need the user; a duty waiting on an
+ *  agent or someone else waits. A duty no longer live has settled. */
+export function doppelJobState(
+  job: DoppelJob,
+  view: Pick<DoppelView, "activity" | "running" | "researching">,
+): DoppelJobState {
+  const item = job.item;
+  if (item) {
+    if (job.closed) return item.status === "done" ? "done" : "closed";
+    const busy =
+      view.researching.includes(item.id) ||
+      doppelActivities(view).some((a) => a.itemId === item.id);
+    if (item.status === "claimed" || item.status === "landed" || busy) return "working";
+    if (item.status === "done") return "done";
+    return "needs";
+  }
+  const duty = job.duty;
+  if (!duty) return "settled";
+  switch (duty.nextActor) {
+    case "developer":
+      return "needs";
+    case "doppel":
+      return "working";
+    default:
+      return "waiting";
+  }
+}
+
+/** What a job's state says beside its title. */
+export function doppelJobStateLabel(job: DoppelJob, state: DoppelJobState): string {
+  switch (state) {
+    case "working":
+      return "Working";
+    case "needs":
+      return "Needs you";
+    case "waiting":
+      return job.duty?.nextActor === "agent" ? "Waiting on the agent" : "Waiting on someone";
+    case "done":
+      return "Done";
+    case "closed":
+      switch (job.item?.status) {
+        case "dismissed":
+          return "Dismissed";
+        case "snoozed":
+          return "Snoozed";
+        case "retired":
+          return "Retired";
+        case "ignored":
+          return "Left alone";
+        default:
+          return "Closed";
+      }
+    default:
+      return "";
+  }
+}
+
+/** A job's headline: the card's or duty's title. A duty that settled and left
+ *  the view has none: its newest line says it. */
+export function doppelJobTitle(job: DoppelJob): string | undefined {
+  return job.item?.title ?? job.duty?.title;
+}
+
+/** When a job last changed: what doppel last wrote about it, when it was
+ *  closed, or when it was raised. */
+function jobAt(job: DoppelJob): number {
+  const last = job.messages.at(-1)?.atMs ?? 0;
+  const closed = job.closed ? (job.item?.closedAtMs ?? job.item?.updatedAtMs ?? 0) : 0;
+  return Math.max(last, closed, job.item?.createdAtMs ?? 0);
+}
 
 /**
- * The conversation with one or more projects, oldest first: the thread, the
- * live cards where they were raised, what was closed where it was closed,
- * the questions about where a project stands and which checks doppel may
- * run where they were asked (the checks right under the overview posted
- * with them), and the questions that block until answered (a permission,
- * a watch from the repository) at the end. The thread's "New: …" line for a
- * card that is shown is left out: the card says it. A check doppel
- * proposes is no row of its own: it is an item of the check question.
+ * The conversation with one or more projects, oldest first: what the user
+ * wrote and doppel's answers, each piece of work doppel does as one job where
+ * it last changed (a card, live or closed, or a duty it wrote about, with
+ * every line it wrote about it), the questions about where a project stands
+ * and which checks doppel may run where they were asked (the checks right
+ * under the overview posted with them), and the questions that block until
+ * answered (a permission, a watch from the repository) at the end. A check
+ * doppel proposes is no row of its own: it is an item of the check question.
  * `older`: pages loaded by scrolling up, per project; they merge in before
  * the view's own messages, each message and effect once.
  */
@@ -3446,39 +3544,59 @@ export function doppelTimeline(
       reported.set(e.receiptSeq, [...(reported.get(e.receiptSeq) ?? []), e]);
     }
     const thread = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    // Every card is a job, live or closed; a duty becomes one once doppel
+    // wrote about it.
+    const jobs = new Map<string, DoppelJob>();
+    for (const item of view.items) {
+      jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: false, messages: [] });
+    }
+    for (const item of view.closed) {
+      jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: true, messages: [] });
+    }
+    const duties = view.duties ?? [];
+    for (const duty of duties) {
+      if (!doppelDutyLive(duty) || !duty.itemId) continue;
+      const job = jobs.get(`i:${duty.itemId}`);
+      if (job && !job.duty) job.duty = duty;
+    }
+    const jobOf = (message: DoppelMessage): DoppelJob | undefined => {
+      if (message.itemId && shown.has(message.itemId)) return jobs.get(`i:${message.itemId}`);
+      if (!message.dutyId) return undefined;
+      const duty = duties.find((d) => d.id === message.dutyId);
+      const live = duty && doppelDutyLive(duty) ? duty : undefined;
+      if (live?.itemId && shown.has(live.itemId)) return jobs.get(`i:${live.itemId}`);
+      const id = `d:${message.dutyId}`;
+      let job = jobs.get(id);
+      if (!job) {
+        job = { id, duty: live, closed: false, messages: [] };
+        jobs.set(id, job);
+      }
+      return job;
+    };
     for (const message of thread) {
-      const announces =
-        message.role === "event" &&
-        message.itemId != null &&
-        shown.has(message.itemId) &&
-        message.text.startsWith("New: ");
-      if (announces) continue;
+      // What the user wrote, doppel's answers to it and the lines that
+      // report or ask about a change the user's message made stay the
+      // conversation; the rest is about a piece of work and goes into it.
+      const effects = reported.get(message.seq) ?? [];
+      const about =
+        message.role === "user" || message.replyTo != null || effects.length > 0
+          ? undefined
+          : jobOf(message);
+      if (about) {
+        about.messages.push(message);
+        continue;
+      }
       entries.push({
         kind: "message",
         key: `${slug}:m:${message.seq}`,
         atMs: message.atMs,
         slug,
         message,
-        effects: reported.get(message.seq) ?? [],
+        effects,
       });
     }
-    for (const item of view.items) {
-      entries.push({
-        kind: "card",
-        key: `${slug}:i:${item.id}`,
-        atMs: item.createdAtMs,
-        slug,
-        item,
-      });
-    }
-    for (const item of view.closed) {
-      entries.push({
-        kind: "closed",
-        key: `${slug}:i:${item.id}`,
-        atMs: item.updatedAtMs,
-        slug,
-        item,
-      });
+    for (const job of jobs.values()) {
+      entries.push({ kind: "job", key: `${slug}:j:${job.id}`, atMs: jobAt(job), slug, job });
     }
     // doppel's question about where the project stands: where it was asked.
     const question = view.situationQuestion;

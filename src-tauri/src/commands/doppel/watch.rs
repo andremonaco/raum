@@ -313,7 +313,7 @@ pub async fn fix_prs(
     answered.then_some(prs)
 }
 
-const FIX_PR_FIELDS: &str = "number,url,state,headRefName,headRefOid,mergeCommit,statusCheckRollup";
+const FIX_PR_FIELDS: &str = "number,url,state,title,additions,deletions,headRefName,headRefOid,mergeCommit,statusCheckRollup";
 
 /// The newest pull request on exactly `branch` in a `gh pr list --head`
 /// answer (newest first). Older ones on the same branch — an earlier
@@ -353,6 +353,11 @@ pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> 
                     head_sha: Some(str_at(pr, &["headRefOid"]))
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
+                    title: Some(str_at(pr, &["title"]))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    additions: pr.get("additions").and_then(Value::as_u64),
+                    deletions: pr.get("deletions").and_then(Value::as_u64),
                 },
             ))
         })
@@ -1602,6 +1607,31 @@ mod tests {
             (prs[1].1.state.as_str(), prs[1].1.checks.as_str()),
             ("open", "red")
         );
+    }
+
+    #[test]
+    fn a_fix_pull_request_keeps_its_title_and_size_for_the_receipt() {
+        let json = json!([
+            {"number": 93, "url": "u93", "state": "MERGED",
+             "title": "ci: pass hook ids to the new prek action",
+             "additions": 3, "deletions": 2,
+             "headRefName": "doppel/fix-hooks-0001-ab12cd", "statusCheckRollup": []},
+            // An older gh, or a field it left out: nothing is made up.
+            {"number": 94, "url": "u94", "state": "OPEN", "title": "",
+             "headRefName": "doppel/fix-lint-0001-cd34ef", "statusCheckRollup": []},
+        ]);
+        let prs = parse_fix_prs(&json, &[]);
+        let receipt = |pr: &FixPr| (pr.title.clone(), pr.additions, pr.deletions);
+        assert_eq!(
+            receipt(&prs[0].1),
+            (
+                Some("ci: pass hook ids to the new prek action".to_string()),
+                Some(3),
+                Some(2)
+            )
+        );
+        assert_eq!(receipt(&prs[1].1), (None, None, None));
+        assert!(FIX_PR_FIELDS.contains("title,additions,deletions"));
     }
 
     #[test]

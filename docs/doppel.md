@@ -270,25 +270,35 @@ cannot read some of its checks.
 
 ## The chat
 
-doppel talks to you the way a messenger does: one conversation, your
-messages on the right, its own on the left, grouped by day. It is bubbles
-only, back and forth: there are no suggested replies, and the only buttons
-are the answers under a question doppel asks. Everything it has to say is a message in it:
+doppel talks to you in one conversation, grouped by day: your messages on
+the right, its answers to you on the left, and between them **its work**,
+one entry for each piece of it. There are no suggested replies, and the
+only buttons are the answers under a question doppel asks.
 
-- **What it writes**: answers to you, investigation reports, and short
-  system lines ("Merged Dependabot PR #12 …"). **Reply** in the **⋯** menu
-  beside one of its messages answers that message: doppel then answers with
-  it in mind. When doppel answers a message that is not right above, its
-  answer quotes it in one line.
-- **Cards**: something nobody is handling, as a message with its stage and
-  kind, a title and why it matters. What can be done about it is in the
-  quiet **⋯** menu beside the message: **Reply**, the recommended action
-  with what it costs ("Investigate · read-only"), the others, and **Mark
-  done**, **Remind me tomorrow**, **Dismiss** and **Dismiss — it's wrong**.
-  **More details** unfolds the evidence, an investigation's report and, folded once more, the exact text an agent would be told. A
-  card a session is working on says so, with **Show the session**. A card
-  from a look doppel started on its own has **Why this?**, which says what
-  it picked and why.
+- **What it writes to you**: answers, and short system lines ("Merged
+  Dependabot PR #12 …"). **Reply** in the **⋯** menu beside one of its
+  messages answers that message: doppel then answers with it in mind. When
+  doppel answers a message that is not right above, its answer quotes it in
+  one line.
+- **Its work**: each card (something nobody is handling) and each duty it
+  follows is **one job** that changes in place as the work goes on, never a
+  message per event. A job shows its project's mark in the project's colour,
+  when it last changed, its title and where it stands: **Working**, **Needs
+  you**, **Waiting on …**, **Done**, or how you put it away (**Dismissed**,
+  **Snoozed**). Under that: what doppel last said about it (else why it
+  matters), who works on it and on which branch, and the pull request it went
+  into as a receipt (number, title, lines added and removed, its checks); a
+  click opens it on GitHub. What doppel wrote along the way (raised, claimed,
+  opened, checks failed, investigated) is folded under it as **N steps**,
+  each with its time. A job moves to where it last changed. What can be done
+  about it is in the quiet **⋯** menu beside it: **Reply**, the recommended
+  action with what it costs ("Investigate · read-only"), the others, what
+  the duty about it offers, and **Mark done**, **Remind me tomorrow**,
+  **Dismiss** and **Dismiss — it's wrong**. **Details** unfolds what kind of
+  finding it is and where in the work, the evidence, an investigation's
+  report and, folded once more, the exact text an agent would be told. A job
+  a session is working on has **Show the session**. One from a look doppel
+  started on its own has **Why this?**, which says what it picked and why.
 - **Questions**: the read-only checks it would like to run, asked together
   right under its overview with each exact command, **Allow** and **Not
   these** under them and **Leave out** in the ⋯ menu for a single one; or a watch or
@@ -304,8 +314,8 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   own*, until you start one from its **⋯** menu. A question about where a project stands ("v2.1.0 was
   published on 28 Nov. Do people rely on it?") has **Yes** and **No**, sits
   where it was asked, and doppel says in the chat what your answer changed.
-- **Closed cards** stay as a quiet line where they were closed, with
-  **restore**.
+- **Closed work** stays as its job where it was closed: done with its
+  result, or put away with a quiet line saying how, and **Restore**.
 - **The briefing** from your last return, and once the note on what doppel
   costs.
 
@@ -313,7 +323,9 @@ The conversation runs in a column of reading width. While the space is
 shown, doppel's **panel** takes the left sidebar in place of the worktrees:
 doppel itself, large and alive, with its status words; **Needs you**,
 everything that still waits for you, a click bringing it into view however
-far up it is; **Projects**, each with its status words, a click showing
+far up it is; **Working on**, the jobs doppel or a session it started is at
+right now, each with its project's mark in its colour (nothing while it is
+quiet); **Projects**, each with its status words, a click showing
 that project alone (see below); and **What doppel does**, one line
 each on what it watches, reads, investigates and fixes, what waits for your
 click and how it learns. Going back to the terminals brings the worktrees
