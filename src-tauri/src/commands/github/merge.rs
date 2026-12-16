@@ -55,6 +55,191 @@ pub(crate) async fn merge_own_fix(
     merge_at_head(root, number, url, head, allowed).await
 }
 
+/// Merge the pull request that reverts one of doppel's merges, opened on
+/// the developer's Undo, at exactly `head` (the commit GitHub made for it),
+/// if `allowed` still says so when it runs.
+pub(crate) async fn merge_revert(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
+    merge_at_head(root, number, url, head, allowed).await
+}
+
+/// The pull request GitHub opened to revert a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedRevert {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+}
+
+/// Open the pull request that reverts merged pull request `number`
+/// (GitHub's own Revert, `revertPullRequest`), if `allowed` still says so
+/// when it runs. `Ok(None)`: not opened, as `allowed` said.
+pub(crate) async fn open_revert(
+    root: &Path,
+    number: u64,
+    url: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<Option<OpenedRevert>, String> {
+    let remote = dependabot_remote(url, number).ok_or("invalid pull request URL")?;
+    let endpoint = format!("repos/{}/{}/pulls/{number}", remote.owner, remote.repo);
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "--hostname",
+            &remote.host,
+            &endpoint,
+            "--jq",
+            ".node_id",
+        ],
+    )
+    .await?;
+    let node = out.stdout.trim();
+    if !out.ok || node.is_empty() {
+        return Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("the pull request could not be read")
+            .to_string());
+    }
+    let query = "query=mutation($id: ID!) { revertPullRequest(input: {pullRequestId: $id}) \
+                 { revertPullRequest { number url headRefOid } } }";
+    let id = format!("id={node}");
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "graphql",
+        "-f",
+        query,
+        "-f",
+        &id,
+    ];
+    let Some(out) = gh::run_if(root, &args, || Ok(allowed())).await? else {
+        return Ok(None);
+    };
+    if !out.ok {
+        return Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("gh refused")
+            .to_string());
+    }
+    opened_revert(&out.stdout)
+        .map(Some)
+        .ok_or_else(|| "GitHub did not open the revert".to_string())
+}
+
+fn opened_revert(stdout: &str) -> Option<OpenedRevert> {
+    let json: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    let pr = json.pointer("/data/revertPullRequest/revertPullRequest")?;
+    Some(OpenedRevert {
+        number: pr.get("number")?.as_u64()?,
+        url: pr.get("url")?.as_str()?.to_string(),
+        head_sha: pr.get("headRefOid")?.as_str()?.to_string(),
+    })
+}
+
+/// The newest commits on the default branch of the repository of pull
+/// request `number` (`url`): each one's message and commit time (ms).
+pub(crate) async fn default_branch_commits(
+    root: &Path,
+    number: u64,
+    url: &str,
+) -> Result<Vec<(String, u64)>, String> {
+    let remote = dependabot_remote(url, number).ok_or("invalid pull request URL")?;
+    let endpoint = format!(
+        "repos/{}/{}/commits?per_page=100",
+        remote.owner, remote.repo
+    );
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "--hostname",
+            &remote.host,
+            &endpoint,
+            "--jq",
+            "[.[] | {message: .commit.message, at: .commit.committer.date}]",
+        ],
+    )
+    .await?;
+    if !out.ok {
+        return Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("gh refused")
+            .to_string());
+    }
+    Ok(commits_of(&out.stdout))
+}
+
+fn commits_of(stdout: &str) -> Vec<(String, u64)> {
+    serde_json::from_str::<Vec<serde_json::Value>>(stdout)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            let at = raum_core::usage::time::parse_rfc3339_ms(c.get("at")?.as_str()?)?;
+            Some((
+                c.get("message")?.as_str()?.to_string(),
+                u64::try_from(at).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Where a pull request stands, read by its URL: `state` (`OPEN`,
+/// `MERGED`, `CLOSED`), its head and its checks' rollup.
+pub(crate) async fn pr_state(
+    root: &Path,
+    number: u64,
+    url: &str,
+) -> Result<(String, String, serde_json::Value), String> {
+    dependabot_remote(url, number).ok_or("invalid pull request URL")?;
+    let out = gh::run(
+        root,
+        &[
+            "pr",
+            "view",
+            url,
+            "--json",
+            "state,headRefOid,statusCheckRollup",
+        ],
+    )
+    .await?;
+    if !out.ok {
+        return Err(out
+            .stderr
+            .lines()
+            .next()
+            .unwrap_or("gh refused")
+            .to_string());
+    }
+    let mut json: serde_json::Value =
+        serde_json::from_str(&out.stdout).map_err(|e| e.to_string())?;
+    let text = |json: &serde_json::Value, key: &str| {
+        json.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok((
+        text(&json, "state"),
+        text(&json, "headRefOid"),
+        json.get_mut("statusCheckRollup")
+            .map(serde_json::Value::take)
+            .unwrap_or_default(),
+    ))
+}
+
 async fn merge_at_head(
     root: &Path,
     number: u64,
@@ -274,6 +459,35 @@ pub async fn github_pr_merge(
 mod tests {
     use std::path::Path;
 
+    #[test]
+    fn default_branch_commits_are_read_with_their_time() {
+        let out = r#"[{"message":"Revert \"x\"","at":"2026-12-16T10:00:00Z"},
+            {"message":"no time"},{"message":"y","at":"not a time"}]"#;
+        assert_eq!(
+            super::commits_of(out),
+            vec![("Revert \"x\"".to_string(), 1_797_415_200_000)]
+        );
+        assert!(super::commits_of("not json").is_empty());
+    }
+
+    #[test]
+    fn the_revert_github_opened_is_read_from_its_answer() {
+        let answer = r#"{"data":{"revertPullRequest":{"revertPullRequest":
+            {"number":60,"url":"https://github.com/a/b/pull/60","headRefOid":"abc"}}}}"#;
+        assert_eq!(
+            super::opened_revert(answer),
+            Some(super::OpenedRevert {
+                number: 60,
+                url: "https://github.com/a/b/pull/60".into(),
+                head_sha: "abc".into(),
+            })
+        );
+        assert_eq!(
+            super::opened_revert(r#"{"data":{"revertPullRequest":null}}"#),
+            None
+        );
+    }
+
     fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -349,6 +563,27 @@ mod tests {
         let merging = &merging[..merging.find("\n    }\n").unwrap()];
         assert!(merging.contains("self.may_merge_fix(&store, slug, root, &id)"));
         assert!(merging.contains("::merge_own_fix(root, pr.number"));
+        // A revert is opened only on the developer's Undo, and only its
+        // pull request is merged, only from the one place that checks the
+        // ledger still waits on it.
+        let revert = files
+            .iter()
+            .find(|(path, _)| path.ends_with("doppel/service/revert.rs"))
+            .map(|(_, text)| text.as_str())
+            .unwrap();
+        let callers = calls("open_revert");
+        assert_eq!(callers.len(), 1, "open_revert is called from {callers:?}");
+        assert!(callers[0].ends_with("doppel/service/revert.rs"));
+        let undoing = &revert[revert.find("pub async fn undo_merges").unwrap()..];
+        let undoing = &undoing[..undoing.find("\n    }\n").unwrap()];
+        assert!(undoing.contains("::open_revert("));
+        let callers = calls("merge_revert");
+        assert_eq!(callers.len(), 1, "merge_revert is called from {callers:?}");
+        assert!(callers[0].ends_with("doppel/service/revert.rs"));
+        let reverting = &revert[revert.find("async fn merge_reverts").unwrap()..];
+        let reverting = &reverting[..reverting.find("\n    }\n").unwrap()];
+        assert!(reverting.contains("revert_waits(&ledger, &m.url, &head)"));
+        assert!(reverting.contains("::merge_revert("));
         let nudging = &service[service.find("async fn nudge_updates").unwrap()..];
         let nudging = &nudging[..nudging.find("\n    }\n").unwrap()];
         assert!(

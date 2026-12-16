@@ -286,15 +286,60 @@ pub(crate) fn merge_refusal(
     if ledger.fixes_merged_since(now_ms.saturating_sub(DAY_MS)) >= OWN_MERGES_PER_DAY {
         return Some("the day's merges are used");
     }
-    let red = |key: &str| {
-        key.strip_prefix(WATCH_CI)
-            .or_else(|| key.strip_prefix(WATCH_DEPLOYMENTS))
-            .is_some_and(|rest| rest.starts_with(':'))
-    };
-    if ledger.facts.keys().any(|key| red(key)) {
+    if red_on_default(ledger) {
         return Some("something is red on the default branch or in a deploy");
     }
     None
+}
+
+/// At most this many Dependabot updates doppel merges in a project a day.
+pub(crate) const UPDATE_MERGES_PER_DAY: usize = 10;
+
+/// Why doppel may not merge a Dependabot update in this project now, on
+/// top of the update's own checks (`watch::can_auto_merge`): the day's
+/// cap is reached, or something is red on the default branch or in a
+/// deploy. `None` when nothing holds it.
+pub(crate) fn update_merge_refusal(ledger: &Ledger, now_ms: u64) -> Option<&'static str> {
+    if ledger.updates_merged_since(now_ms.saturating_sub(DAY_MS)) >= UPDATE_MERGES_PER_DAY {
+        return Some("the day's merges are used");
+    }
+    if red_on_default(ledger) {
+        return Some("something is red on the default branch or in a deploy");
+    }
+    None
+}
+
+/// A failing check on the default branch or a failed deploy is on record:
+/// no merge lands on top of it.
+fn red_on_default(ledger: &Ledger) -> bool {
+    ledger.facts.keys().any(|key| {
+        key.strip_prefix(WATCH_CI)
+            .or_else(|| key.strip_prefix(WATCH_DEPLOYMENTS))
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+/// How far back doppel looks for a revert of one of its merges.
+pub(crate) const REVERT_LOOKBACK_MS: u64 = 7 * DAY_MS;
+
+/// Whether commit `message` on the default branch reverts the merge of
+/// pull request `number` titled `title`: `git revert` and GitHub's Revert
+/// button write `Revert "<title> (#n)"` or `Revert "<title>"`, GitHub's
+/// body says `Reverts owner/repo#n`.
+pub(crate) fn reverts(message: &str, number: u64, title: &str) -> bool {
+    let quoted = !title.trim().is_empty()
+        && message.lines().any(|line| {
+            line.trim()
+                .strip_prefix("Revert \"")
+                .is_some_and(|rest| rest.starts_with(title.trim()))
+        });
+    let named = message.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Reverts ")
+            .and_then(|rest| rest.rsplit_once('#'))
+            .is_some_and(|(repo, n)| !repo.contains(' ') && n.parse() == Ok(number))
+    });
+    quoted || named
 }
 
 /// The fixes of `ledger` doppel may merge now ([`merge_refusal`]).

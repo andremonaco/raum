@@ -1045,6 +1045,47 @@ pub struct MergedPr {
     /// The pull request of doppel's own fix, not a Dependabot update.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fix: bool,
+    /// The line that told the merge: its Undo is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_seq: Option<u64>,
+    /// It was reverted: by doppel on the developer's Undo, or by anyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverted: Option<Revert>,
+}
+
+/// A revert of a merge doppel made by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Revert {
+    pub at_ms: u64,
+    /// The revert pull request doppel opened on the developer's Undo;
+    /// `None` when the revert was seen on the default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<RevertPr>,
+}
+
+/// The pull request that reverts a merge, opened on the developer's Undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RevertPr {
+    pub number: u64,
+    pub url: String,
+    /// The commit GitHub made for it: the only one doppel merges.
+    pub head_sha: String,
+    pub state: RevertState,
+}
+
+/// Where a revert pull request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RevertState {
+    /// Open: doppel merges it once its checks pass on its head.
+    #[default]
+    Open,
+    Merged,
+    /// Its checks failed, it was closed or changed by someone: the
+    /// developer's now.
+    Yours,
 }
 
 /// Something doppel learned about what this developer wants from it, in a

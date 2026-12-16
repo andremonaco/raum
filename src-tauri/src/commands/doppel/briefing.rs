@@ -620,7 +620,7 @@ mod tests {
                 url: "https://x/pr/40".into(),
                 title: "Bump serde from 1.0.1 to 1.0.2".into(),
                 at_ms: 7_000,
-                fix: false,
+                ..MergedPr::default()
             }],
             checked_at_ms: [("ci".to_string(), 8_000), ("issues".to_string(), 500)]
                 .into_iter()

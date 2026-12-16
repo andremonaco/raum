@@ -2442,6 +2442,52 @@ describe("<DoppelChat> what a message changed", () => {
     );
   });
 
+  it("Undo on a merge doppel made opens its revert, and goes once it is reverting", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async () => null);
+    const thread = [
+      message({
+        seq: 20,
+        role: "event",
+        text: "Merged #52 Fix the cache key once its checks passed.",
+        itemId: "ab12cd",
+      }),
+      message({ seq: 21, role: "event", text: "Merged #45 Bump vite once its checks passed." }),
+    ];
+    const setView = live(
+      view({
+        items: [item()],
+        thread,
+        merges: [
+          { seq: 20, state: "undo" },
+          { seq: 21, state: "undo" },
+        ],
+      }),
+    );
+    // On the fix's job, and on a line of its own.
+    const job = screen.getByTestId("doppel-job");
+    await fireEvent.click(within(job).getByTestId("doppel-merge-undo"));
+    const line = rowOf(said("Merged #45"));
+    await fireEvent.click(within(line).getByTestId("doppel-merge-undo"));
+    await waitFor(() =>
+      expect(called("doppel_undo_merges")).toEqual([
+        { projectSlug: "p", seq: 20 },
+        { projectSlug: "p", seq: 21 },
+      ]),
+    );
+    setView(
+      view({
+        items: [item()],
+        thread,
+        merges: [
+          { seq: 20, state: "reverting" },
+          { seq: 21, state: "reverted" },
+        ],
+      }),
+    );
+    expect(screen.queryAllByTestId("doppel-merge-undo")).toEqual([]);
+  });
+
   it("a failed message offers Send again", async () => {
     markDoppelIntroRead();
     chat(

@@ -1265,3 +1265,72 @@ fn a_fix_is_merged_only_where_its_stage_is_merged_and_every_guard_holds() {
     ];
     assert!(merges(&cfg, &yesterday));
 }
+
+#[test]
+fn a_dependabot_update_waits_for_the_days_cap_and_anything_red() {
+    let now = 10 * DAY_MS;
+    let mut ledger = Ledger::default();
+    assert_eq!(update_merge_refusal(&ledger, now), None);
+    for n in 0..UPDATE_MERGES_PER_DAY as u64 {
+        ledger.note_merged(n, &format!("u/{n}"), "bump", now - DAY_MS / 2);
+    }
+    assert!(
+        update_merge_refusal(&ledger, now).is_some(),
+        "the day's cap"
+    );
+    // Its own fixes do not count against the updates' cap, nor yesterday's.
+    let mut other = Ledger::default();
+    for n in 0..UPDATE_MERGES_PER_DAY as u64 {
+        other.note_merged_fix(n, &format!("u/{n}"), "fix", now);
+        other.note_merged(100 + n, &format!("u/{}", 100 + n), "bump", now - DAY_MS - 1);
+    }
+    assert_eq!(update_merge_refusal(&other, now), None);
+    for key in ["ci:main", "deployments:production"] {
+        let mut red = Ledger::default();
+        red.facts
+            .insert(key.into(), raum_core::doppel::FactState::default());
+        assert!(update_merge_refusal(&red, now).is_some(), "{key}");
+    }
+    let mut alert = Ledger::default();
+    alert.facts.insert(
+        "security_alerts:4".into(),
+        raum_core::doppel::FactState::default(),
+    );
+    assert_eq!(
+        update_merge_refusal(&alert, now),
+        None,
+        "an alert is not red"
+    );
+}
+
+#[test]
+fn a_revert_is_told_from_what_git_and_github_write() {
+    let title = "Bump serde from 1.0.1 to 1.0.2";
+    // `git revert` of the squash commit, and GitHub's Revert button.
+    assert!(reverts(
+        "Revert \"Bump serde from 1.0.1 to 1.0.2 (#45)\"\n\nThis reverts commit abc.",
+        45,
+        title
+    ));
+    assert!(reverts(
+        "Revert \"Bump serde from 1.0.1 to 1.0.2\" (#60)\n\nReverts ada/raum#45",
+        45,
+        title
+    ));
+    // A merge commit of the revert branch: the body names the PR.
+    assert!(reverts(
+        "Merge pull request #60 from ada/revert-45-x\n\nReverts ada/raum#45",
+        45,
+        "another title"
+    ));
+    assert!(!reverts("Bump serde from 1.0.1 to 1.0.2 (#45)", 45, title));
+    assert!(!reverts("Reverts ada/raum#450", 45, title), "another PR");
+    assert!(
+        !reverts("Revert \"Bump tokio\"", 45, title),
+        "another title"
+    );
+    assert!(
+        !reverts("Revert \"\"", 45, ""),
+        "no title matches everything"
+    );
+}

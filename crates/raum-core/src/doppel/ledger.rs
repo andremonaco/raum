@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, MergedPr, Refusal, Reported, Response, Rule,
-    RunRecord,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, MergedPr, Refusal, Reported, Response, Revert,
+    RevertState, Rule, RunRecord,
 };
 use super::origin::Origin;
 use super::secrets::redact_text;
@@ -821,13 +821,75 @@ impl Ledger {
         self.note_merge(number, url, title, now_ms, true)
     }
 
-    /// How many of its own fixes doppel merged in the day before `now_ms`.
+    /// How many of its own fixes doppel merged since `since_ms`.
     #[must_use]
     pub fn fixes_merged_since(&self, since_ms: u64) -> usize {
         self.merged
             .iter()
             .filter(|m| m.fix && m.at_ms >= since_ms)
             .count()
+    }
+
+    /// How many Dependabot updates doppel merged since `since_ms`.
+    #[must_use]
+    pub fn updates_merged_since(&self, since_ms: u64) -> usize {
+        self.merged
+            .iter()
+            .filter(|m| !m.fix && m.at_ms >= since_ms)
+            .count()
+    }
+
+    /// Mark the merges of `numbers` (not yet on a line) as told by line
+    /// `seq`, where their Undo is.
+    pub fn note_merge_line(&mut self, numbers: &[u64], seq: u64) -> bool {
+        let mut changed = false;
+        for m in &mut self.merged {
+            if m.line_seq.is_none() && numbers.contains(&m.number) {
+                m.line_seq = Some(seq);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The merges line `seq` told that are not reverted yet: what its Undo
+    /// reverts.
+    #[must_use]
+    pub fn undoable_on_line(&self, seq: u64) -> Vec<&MergedPr> {
+        self.merged
+            .iter()
+            .filter(|m| m.line_seq == Some(seq) && m.reverted.is_none())
+            .collect()
+    }
+
+    /// Record that merge `number` (`url`) was reverted. `false` when it is
+    /// not one doppel made or was already reverted.
+    pub fn note_reverted(&mut self, number: u64, url: &str, revert: Revert) -> bool {
+        let Some(m) = self
+            .merged
+            .iter_mut()
+            .find(|m| m.number == number && m.url == url && m.reverted.is_none())
+        else {
+            return false;
+        };
+        m.reverted = Some(revert);
+        true
+    }
+
+    /// Set where the revert pull request of merge `number` (`url`) stands.
+    pub fn note_revert_state(&mut self, number: u64, url: &str, state: RevertState) -> bool {
+        let Some(pr) = self
+            .merged
+            .iter_mut()
+            .find(|m| m.number == number && m.url == url)
+            .and_then(|m| m.reverted.as_mut())
+            .and_then(|r| r.pr.as_mut())
+        else {
+            return false;
+        };
+        let changed = pr.state != state;
+        pr.state = state;
+        changed
     }
 
     fn note_merge(&mut self, number: u64, url: &str, title: &str, now_ms: u64, fix: bool) -> bool {
@@ -844,6 +906,7 @@ impl Ledger {
             title: title.to_string(),
             at_ms: now_ms,
             fix,
+            ..MergedPr::default()
         });
         let excess = self.merged.len().saturating_sub(MAX_MERGED_KEPT);
         self.merged.drain(..excess);
@@ -1788,6 +1851,7 @@ mod outside_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doppel::model::RevertPr;
 
     #[test]
     fn record_run_backfills_the_kept_runs_once() {
@@ -2915,6 +2979,58 @@ mod tests {
             l.merged.last().map(|m| m.number),
             Some(MAX_MERGED_KEPT as u64 + 5)
         );
+    }
+
+    #[test]
+    fn a_merge_line_offers_undo_until_each_merge_on_it_is_reverted() {
+        let mut l = Ledger::default();
+        l.note_merged(1, "u/1", "bump a", 10);
+        l.note_merged(2, "u/2", "bump b", 10);
+        l.note_merged_fix(3, "u/3", "fix c", 10);
+        assert!(l.note_merge_line(&[1, 2], 40));
+        assert!(!l.note_merge_line(&[1], 41), "a merge is told once");
+        assert_eq!(l.updates_merged_since(10), 2);
+        assert_eq!(l.fixes_merged_since(10), 1);
+        let undo = |l: &Ledger| {
+            l.undoable_on_line(40)
+                .iter()
+                .map(|m| m.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(undo(&l), vec![1, 2]);
+        let pr = |state| RevertPr {
+            number: 9,
+            url: "u/9".into(),
+            head_sha: "abc".into(),
+            state,
+        };
+        let opened = Revert {
+            at_ms: 50,
+            pr: Some(pr(RevertState::Open)),
+        };
+        assert!(l.note_reverted(1, "u/1", opened.clone()));
+        assert!(!l.note_reverted(1, "u/1", opened), "reverted once");
+        assert!(
+            !l.note_reverted(4, "u/4", Revert::default()),
+            "not doppel's"
+        );
+        assert_eq!(undo(&l), vec![2]);
+        assert!(l.note_revert_state(1, "u/1", RevertState::Merged));
+        assert!(!l.note_revert_state(1, "u/1", RevertState::Merged));
+        assert!(
+            !l.note_revert_state(2, "u/2", RevertState::Merged),
+            "no revert PR"
+        );
+        // Seen on the default branch: no pull request of doppel's.
+        assert!(l.note_reverted(
+            2,
+            "u/2",
+            Revert {
+                at_ms: 60,
+                pr: None
+            }
+        ));
+        assert!(undo(&l).is_empty());
     }
 
     #[test]

@@ -310,6 +310,7 @@ pub fn run() {
             commands::doppel::doppel_send,
             commands::doppel::doppel_effect_confirm,
             commands::doppel::doppel_effect_undo,
+            commands::doppel::doppel_undo_merges,
             commands::doppel::doppel_thread_page,
             commands::doppel::doppel_message_retry,
             commands::doppel::doppel_mark_seen,

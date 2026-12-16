@@ -554,10 +554,13 @@ pub(super) fn set_stage(
             set.set(stage, level);
             would.lifecycle = Some(set);
             // Merging Dependabot updates is a switch for every project: a
-            // project's stage never turns it on.
+            // project's stage never turns it on. Read from every project's
+            // own setting, not this one's: a revert may have held this
+            // project back, and its own words take it up again.
             if level == Level::Merge
                 && stage == WorkStage::Maintain
-                && would.auto_merge_dependabot == DependabotMerge::Off
+                && (global.auto_merge_dependabot == DependabotMerge::Off
+                    || levels.maintain != Level::Merge)
             {
                 e.state = EffectState::Refused;
                 e.note = Some(format!(

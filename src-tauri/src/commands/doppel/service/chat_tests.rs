@@ -3019,6 +3019,34 @@ mod stages {
         );
     }
 
+    /// After a revert doppel stopped merging updates in one project (its
+    /// own level went to Handle); the developer's words raise it again.
+    #[tokio::test]
+    async fn merging_updates_again_in_a_project_a_revert_held_back() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(&f, Lifecycle::default());
+        {
+            let store = f.config().lock().unwrap();
+            super::super::super::set_project_stage_in(
+                &store,
+                SLUG,
+                WorkStage::Maintain,
+                Some(Level::Handle),
+            )
+            .unwrap();
+        }
+        assert_eq!(level_of(&f, SLUG, WorkStage::Maintain), Some(Level::Handle));
+        let (_, effects) = stage(
+            &f,
+            "merge the dependency updates here again",
+            WorkStage::Maintain,
+            Level::Merge,
+            MessageScope::Project,
+        );
+        assert_ne!(effects[0].state, EffectState::Refused, "{effects:?}");
+        assert!(effects[0].pending_write);
+    }
+
     #[tokio::test]
     async fn nothing_changes_before_the_setup_ran() {
         let f = Fixture::with(&[(SLUG, "Shop")]);

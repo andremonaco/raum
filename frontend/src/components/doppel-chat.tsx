@@ -138,6 +138,9 @@ import {
   loadDoppelThreadPage,
   retryDoppelMessage,
   undoDoppelEffect,
+  doppelMergeLine,
+  type DoppelMergeLine,
+  undoDoppelMerges,
   setDoppelDraft,
   setDoppelSourceConsent,
   showDoppelSession,
@@ -508,6 +511,54 @@ const JobPr: Component<{ pr: DoppelPr }> = (p) => (
   </button>
 );
 
+/** Undo on a line that told merges doppel made by itself: it opens the
+ *  revert of each, which doppel merges once its checks pass. Only while
+ *  something on the line can still be reverted; the lines after it say how
+ *  the revert goes. */
+const MergeUndo: Component<{ slug: string; line: DoppelMergeLine }> = (p) => {
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const undo = () => {
+    setBusy(true);
+    setError(null);
+    void undoDoppelMerges(p.slug, p.line.seq).then((failed) => {
+      setBusy(false);
+      setError(failed);
+    });
+  };
+  return (
+    <Show when={p.line.state === "undo"}>
+      <Show when={error()}>
+        {(e) => (
+          <span class="text-[12px] text-destructive" data-testid="doppel-merge-undo-error">
+            {e()}
+          </span>
+        )}
+      </Show>
+      <button
+        type="button"
+        class="doppel-job-toggle focus-ring"
+        title="Open the revert and merge it once its checks pass"
+        disabled={busy()}
+        data-testid="doppel-merge-undo"
+        onClick={undo}
+      >
+        {busy() ? "Undoing…" : "Undo"}
+      </button>
+    </Show>
+  );
+};
+
+/** Line `seq` of a view's `merges`, when it told merges that can still be
+ *  undone. */
+const mergeLineOf = (
+  merges: readonly DoppelMergeLine[] | undefined,
+  seq: number,
+): DoppelMergeLine | undefined => {
+  const line = doppelMergeLine(merges, [seq]);
+  return line?.state === "undo" ? line : undefined;
+};
+
 /**
  * One piece of doppel's work in the conversation: whose it is (the project's
  * mark in its colour), when it last changed, what it is with where it stands,
@@ -533,11 +584,19 @@ const JobFrame: Component<{
   choices?: JSX.Element;
   /** Toggles beside the steps', such as More details. */
   toggles?: JSX.Element;
+  /** The project's merge lines (`DoppelView.merges`): a job that told a
+   *  merge doppel made by itself offers its Undo. */
+  merges?: readonly DoppelMergeLine[];
   note?: JSX.Element;
   children?: JSX.Element;
 }> = (p) => {
   const [stepsOpen, setStepsOpen] = createSignal(false);
   const steps = () => p.job.messages.filter((m) => m.seq !== p.shownSeq);
+  const merge = () =>
+    doppelMergeLine(
+      p.merges,
+      p.job.messages.map((m) => m.seq),
+    );
   return (
     <article
       class="doppel-job"
@@ -593,7 +652,7 @@ const JobFrame: Component<{
           )}
         </Show>
         <div class="doppel-job-body">{p.children}</div>
-        <Show when={p.choices || p.toggles || steps().length > 0}>
+        <Show when={p.choices || p.toggles || steps().length > 0 || merge()?.state === "undo"}>
           <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
             <Show when={p.choices}>
               <div class="flex flex-wrap gap-1.5" data-testid="doppel-choices">
@@ -601,6 +660,9 @@ const JobFrame: Component<{
               </div>
             </Show>
             <div class="ml-auto flex items-center gap-3">
+              <Show when={merge()}>
+                {(line) => <MergeUndo slug={p.project.slug} line={line()} />}
+              </Show>
               {p.toggles}
               <Show when={steps().length > 0}>
                 <button
@@ -767,6 +829,7 @@ const CardJob: Component<{
       now={p.now}
       shownSeq={said()?.seq}
       projects={p.projects}
+      merges={p.view.merges}
       menuLabel={`Actions for: ${p.item.title}`}
       choices={
         fixQuestion() ? (
@@ -1127,6 +1190,7 @@ const DutyJob: Component<{
       now={p.now}
       shownSeq={shown()?.seq}
       projects={p.projects}
+      merges={p.view.merges}
       menuLabel={`Actions for: ${title() ?? "this"}`}
       choices={p.lineChoices?.()}
       menu={
@@ -2314,6 +2378,9 @@ export const DoppelChat: Component<{
                           <Show when={tag(row().slug)}>{(name) => <>{name()} · </>}</Show>
                           <Inline text={m().text} projects={projects()} />
                         </Notice>
+                        <Show when={mergeLineOf(src()?.view.merges, m().seq)}>
+                          {(line) => <MergeUndo slug={row().slug} line={line()} />}
+                        </Show>
                         <Show when={menu()}>
                           {(items) => (
                             <DropdownMenu placement="bottom-start">

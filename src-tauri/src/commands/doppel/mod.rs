@@ -104,6 +104,53 @@ pub struct PlanShare {
     pub resets_at_ms: Option<i64>,
 }
 
+/// A line that told merges doppel made by itself, and where its Undo
+/// stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeLine {
+    pub seq: u64,
+    /// `undo`: something on it is merged and not reverted. `reverting`: a
+    /// revert doppel opened waits for its checks. `reverted`: all of it is.
+    /// `yours`: a revert doppel opened is the developer's now.
+    pub state: &'static str,
+}
+
+/// The merge lines of `ledger`, oldest first.
+fn merge_lines(ledger: &raum_core::doppel::Ledger) -> Vec<MergeLine> {
+    use raum_core::doppel::RevertState;
+    let mut seqs: Vec<u64> = ledger.merged.iter().filter_map(|m| m.line_seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs.into_iter()
+        .map(|seq| {
+            let on: Vec<_> = ledger
+                .merged
+                .iter()
+                .filter(|m| m.line_seq == Some(seq))
+                .collect();
+            let revert = |state| {
+                on.iter().any(|m| {
+                    m.reverted
+                        .as_ref()
+                        .and_then(|r| r.pr.as_ref())
+                        .is_some_and(|pr| pr.state == state)
+                })
+            };
+            let state = if revert(RevertState::Open) {
+                "reverting"
+            } else if revert(RevertState::Yours) {
+                "yours"
+            } else if on.iter().any(|m| m.reverted.is_none()) {
+                "undo"
+            } else {
+                "reverted"
+            };
+            MergeLine { seq, state }
+        })
+        .collect()
+}
+
 /// doppel's share of `window`, given what it spent since the window began.
 fn plan_share(window: PlanWindow, spent_since: impl FnOnce(u64) -> u64) -> PlanShare {
     let usd = window
@@ -189,6 +236,9 @@ pub struct DoppelView {
     /// What the messages in `thread` changed, asked or offer to undo, as
     /// the chat shows it (receipts, questions, Undo).
     pub effects: Vec<EffectView>,
+    /// The lines that told merges doppel made by itself, and where their
+    /// Undo stands.
+    pub merges: Vec<MergeLine>,
     /// Open items the user has not seen — what lights the dot.
     pub unseen: usize,
     pub last_run: Option<RunRecord>,
@@ -423,6 +473,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         ),
         strong_model: cfg.strong.model.clone().unwrap_or_default(),
         unseen: unseen(&ledger, &thread),
+        merges: merge_lines(&ledger),
         items,
         closed,
         rules: ledger.rules.clone(),
@@ -791,6 +842,19 @@ pub fn doppel_effect_undo<R: Runtime>(
     effect_id: u64,
 ) -> Result<EffectView, String> {
     svc.effect_undo(&app, &project_slug, effect_id)
+}
+
+/// Undo on a line that told merges doppel made by itself: GitHub's own
+/// revert is opened for each, and doppel merges it once its checks pass.
+/// Only ever called from a click.
+#[tauri::command]
+pub async fn doppel_undo_merges<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    seq: u64,
+) -> Result<(), String> {
+    let svc = app.state::<DoppelService>().inner().clone();
+    svc.undo_merges(&app, &project_slug, seq).await
 }
 
 /// Older messages of the chat, before `before_seq`, with their effects.
@@ -1539,6 +1603,40 @@ mod tests {
         let share = plan_share(unstarted, |_| unreachable!());
         assert_eq!(share.doppel_percent, None);
         assert!(share.doppel_usd.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_merge_line_offers_undo_until_its_reverts_land() {
+        use raum_core::doppel::{Ledger, Revert, RevertPr, RevertState};
+        let mut ledger = Ledger::default();
+        ledger.note_merged(1, "u/1", "a", 1);
+        ledger.note_merged(2, "u/2", "b", 1);
+        ledger.note_merged(3, "u/3", "c", 1);
+        ledger.note_merge_line(&[1, 2], 40);
+        ledger.note_merge_line(&[3], 30);
+        let states = |l: &Ledger| {
+            merge_lines(l)
+                .into_iter()
+                .map(|m| (m.seq, m.state))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states(&ledger), vec![(30, "undo"), (40, "undo")]);
+        let opened = |state| Revert {
+            at_ms: 2,
+            pr: Some(RevertPr {
+                number: 9,
+                state,
+                ..RevertPr::default()
+            }),
+        };
+        ledger.note_reverted(1, "u/1", opened(RevertState::Open));
+        assert_eq!(states(&ledger)[1], (40, "reverting"));
+        ledger.note_revert_state(1, "u/1", RevertState::Merged);
+        assert_eq!(states(&ledger)[1], (40, "undo"), "#2 is still merged");
+        ledger.note_reverted(2, "u/2", Revert::default());
+        assert_eq!(states(&ledger)[1], (40, "reverted"));
+        ledger.note_reverted(3, "u/3", opened(RevertState::Yours));
+        assert_eq!(states(&ledger)[0], (30, "yours"));
     }
 
     #[test]

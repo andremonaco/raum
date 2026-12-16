@@ -644,6 +644,40 @@ export interface DoppelView {
   effects: DoppelEffect[];
   /** What doppel follows here, live (plan 40). */
   duties: DoppelDuty[];
+  /** The lines that told merges doppel made by itself, and where their
+   *  Undo stands. Absent from older backends. */
+  merges?: DoppelMergeLine[];
+}
+
+/** A line that told merges doppel made by itself. `undo`: something on it
+ *  is merged and can be reverted; `reverting`: a revert waits for its
+ *  checks; `reverted`; `yours`: a revert doppel opened is the user's now. */
+export interface DoppelMergeLine {
+  seq: number;
+  state: "undo" | "reverting" | "reverted" | "yours";
+}
+
+/** The newest of `seqs` that told merges doppel made by itself. */
+export function doppelMergeLine(
+  lines: readonly DoppelMergeLine[] = [],
+  seqs: readonly number[],
+): DoppelMergeLine | undefined {
+  return [...seqs]
+    .sort((a, b) => b - a)
+    .map((seq) => lines.find((l) => l.seq === seq))
+    .find((l) => l !== undefined);
+}
+
+/** Undo on a merge line: GitHub's own revert is opened for each merge it
+ *  told, and doppel merges it once its checks pass. `null` when it went
+ *  through, otherwise what went wrong. */
+export async function undoDoppelMerges(slug: string, seq: number): Promise<string | null> {
+  try {
+    await invoke("doppel_undo_merges", { projectSlug: slug, seq });
+    return null;
+  } catch (e) {
+    return sentence(e, "The revert could not be opened.");
+  }
 }
 
 /** Where a custom source, or a project setting, was declared. */

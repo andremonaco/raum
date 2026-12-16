@@ -1867,12 +1867,14 @@ impl DoppelService {
                     ledger.note_fix_prs(&[(branch.clone(), merged.clone())], now);
                     true
                 });
-                self.post(
-                    slug,
-                    ThreadRole::Event,
-                    &own_merge_line(pr.number, &title),
-                    Some(&id),
-                );
+                let line = ThreadMessage {
+                    at_ms: now_ms(),
+                    role: ThreadRole::Event,
+                    text: own_merge_line(pr.number, &title),
+                    item_id: Some(id.clone()),
+                    ..ThreadMessage::default()
+                };
+                self.tell_merge(slug, line, vec![pr.number]);
             }
             Err(e) => {
                 warn!(project = slug, pr = pr.number, error = %e, "doppel: merging its own fix failed");
@@ -1881,9 +1883,11 @@ impl DoppelService {
     }
 
     /// One line for what one beat merged, on the project's dependency
-    /// updates job when it has one: not a line per pull request.
-    fn tell_merged(&self, slug: &str, merged: &[String]) {
-        let Some(text) = merged_line(merged) else {
+    /// updates job when it has one: not a line per pull request. Its Undo
+    /// reverts them.
+    fn tell_merged(&self, slug: &str, merged: &[(u64, String)]) {
+        let named: Vec<String> = merged.iter().map(|(_, named)| named.clone()).collect();
+        let Some(text) = merged_line(&named) else {
             return;
         };
         let duty_id = self
@@ -1892,16 +1896,26 @@ impl DoppelService {
             .into_iter()
             .find(raum_core::doppel::duty::maintain::batch::is_batch)
             .map(|d| d.id);
-        self.post_message(
-            slug,
-            ThreadMessage {
-                at_ms: now_ms(),
-                role: ThreadRole::Event,
-                text,
-                duty_id,
-                ..ThreadMessage::default()
-            },
-        );
+        let line = ThreadMessage {
+            at_ms: now_ms(),
+            role: ThreadRole::Event,
+            text,
+            duty_id,
+            ..ThreadMessage::default()
+        };
+        self.tell_merge(slug, line, merged.iter().map(|(n, _)| *n).collect());
+    }
+
+    /// Post the line that tells merges `numbers`, where their Undo is.
+    fn tell_merge(&self, slug: &str, line: ThreadMessage, numbers: Vec<u64>) {
+        match self.append(slug, line) {
+            Ok(posted) => {
+                self.mutate(slug, |ledger, _| {
+                    ledger.note_merge_line(&numbers, posted.seq)
+                });
+            }
+            Err(e) => warn!(error = %e, project = slug, "doppel: thread append failed"),
+        }
     }
 
     /// Ask of the listed Dependabot pull requests what [`nudges_due`] says
@@ -2043,6 +2057,11 @@ impl DoppelService {
                 self.merge_own_fix(app, slug, root, cfg).await;
             }
         }
+        // Reverts of what doppel merged: the ones the developer asked for
+        // are merged once green; one anyone made stops doppel merging that
+        // work here.
+        self.merge_reverts(app, slug, root).await;
+        self.notice_reverts(app, slug, root).await;
         drop(watching);
 
         // DOPPEL.md and `.raum.toml` instructions nobody approved as they
@@ -2121,18 +2140,28 @@ impl DoppelService {
         }
 
         if merging {
-            let candidates: Vec<_> = report
-                .dependabot
-                .iter()
-                .filter(|pr| watch::can_auto_merge(pr, merge_policy))
-                .collect();
+            // The day's cap, and nothing red on the default branch or in a
+            // deploy: checked again before each merge.
+            let held = || super::publish::update_merge_refusal(&self.ledger(slug), now_ms());
+            let candidates: Vec<_> = if held().is_some() {
+                Vec::new()
+            } else {
+                report
+                    .dependabot
+                    .iter()
+                    .filter(|pr| watch::can_auto_merge(pr, merge_policy))
+                    .collect()
+            };
             // Shown only while there is something to merge.
             let activity = (!candidates.is_empty()).then(|| {
                 self.begin_activity(app, slug, ActivityKind::Merging, None, None, !manual)
             });
             let mut attempts = 0;
-            let mut merged: Vec<String> = Vec::new();
+            let mut merged: Vec<(u64, String)> = Vec::new();
             for pr in candidates {
+                if held().is_some() {
+                    break;
+                }
                 if let Some(activity) = &activity {
                     activity.set_detail(Some(format!("#{}", pr.number)));
                 }
@@ -2149,6 +2178,7 @@ impl DoppelService {
                             .ok()
                             .and_then(|store| self.current_merge_policy(&store, slug, root))
                             .is_some_and(|policy| watch::can_auto_merge(pr, policy))
+                            && held().is_none()
                     },
                 )
                 .await;
@@ -2162,7 +2192,7 @@ impl DoppelService {
                             pr = pr.number,
                             "doppel: merged Dependabot PR"
                         );
-                        merged.push(format!("#{} {title}", pr.number));
+                        merged.push((pr.number, format!("#{} {title}", pr.number)));
                         self.mutate(slug, |ledger, now| {
                             ledger.note_merged(pr.number, &url, &title, now)
                         });
@@ -5152,6 +5182,7 @@ mod chat;
 pub use chat::{Outgoing, ReplyTarget, SentMessage, ThreadPage};
 #[cfg(test)]
 mod look_tests;
+mod revert;
 #[cfg(test)]
 mod split_tests;
 mod verify;

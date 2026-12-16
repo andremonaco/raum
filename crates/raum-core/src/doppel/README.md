@@ -86,7 +86,10 @@ Each names the code that enforces it. Never loosen one without a test.
   (`WorkStage::can_be_merged`); releases and production at most get a
   pull request, requests, reviews and deploys at most get ready. There it
   merges, at exactly the head it polled, a green Dependabot update within
-  the merge range (`watch::can_auto_merge`), and the pull request of its
+  the merge range (`watch::can_auto_merge`; green needs one check that
+  passed, never only skipped or neutral ones), at most
+  `UPDATE_MERGES_PER_DAY` a day and none while something is red
+  (`publish::update_merge_refusal`), and the pull request of its
   own fix only when `publish::merge_refusal` finds nothing: pushed unasked,
   nobody took it over, open and green at the commit raum pushed, at most
   `SMALL_FIX_LINES` lines, nothing `publish::asks_first` names, at most
@@ -103,6 +106,14 @@ Each names the code that enforces it. Never loosen one without a test.
   a merge
   (`github::merge::tests::doppel_writes_one_comment_and_only_on_dependabot_updates`,
   `publish::tests::a_fix_is_merged_only_where_its_stage_is_merged_and_every_guard_holds`).
+- A merge doppel made by itself is undone only on the developer's Undo
+  click (`service::revert::undo_merges`, the only caller of
+  `github::open_revert`): GitHub's own revert pull request, which doppel
+  merges only open, green and at the commit GitHub made
+  (`revert::revert_waits`, the only guard of `github::merge_revert`).
+  A revert, by that Undo or seen on the default branch, lowers the
+  project's own level for that stage from Merge to Handle
+  (`revert::pull_back`); only the developer's words raise it again.
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel never writes to a project's agent instruction files

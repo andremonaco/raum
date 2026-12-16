@@ -1075,7 +1075,7 @@ fn written_by_dependabot(commits: Option<&Value>) -> bool {
         })
 }
 
-fn rollup(rollup: Option<&Value>) -> Checks {
+pub(crate) fn rollup(rollup: Option<&Value>) -> Checks {
     rollup_checks(check_items(rollup))
 }
 
@@ -1113,18 +1113,20 @@ fn check_failed(item: &Value) -> bool {
     )
 }
 
+/// Green needs at least one check that passed: a PR whose checks were all
+/// skipped or neutral proved nothing, so it counts as having none.
 fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
-    let mut any = false;
+    let mut passed = false;
     let mut pending = false;
     for item in items {
-        any = true;
         // CheckRun: status + conclusion. StatusContext: state.
         let verdict = match str_at(item, &["conclusion"]) {
             "" => str_at(item, &["state"]),
             c => c,
         };
         match verdict {
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "SUCCESS" => passed = true,
+            "NEUTRAL" | "SKIPPED" => {}
             "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
             | "STARTUP_FAILURE" => return Checks::Red,
             _ => pending = true,
@@ -1132,7 +1134,7 @@ fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
     }
     if pending {
         Checks::Pending
-    } else if any {
+    } else if passed {
         Checks::Green
     } else {
         Checks::None
@@ -1739,6 +1741,14 @@ mod tests {
                 { "status": "COMPLETED", "conclusion": "FAILURE" } ] },
             { "number": 4, "title": "t", "url": "u4", "mergeable": "MERGEABLE",
               "statusCheckRollup": [] },
+            { "number": 5, "title": "t", "url": "u5", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SKIPPED" },
+                { "status": "COMPLETED", "conclusion": "NEUTRAL" } ] },
+            { "number": 6, "title": "t", "url": "u6", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SKIPPED" },
+                { "status": "COMPLETED", "conclusion": "SUCCESS" } ] },
             { "title": "no number" }
         ]);
         let prs = parse_dependabot_prs(&json);
@@ -1752,9 +1762,12 @@ mod tests {
                 (2, Checks::Pending, false),
                 (3, Checks::Red, true),
                 (4, Checks::None, true),
+                // Only skipped and neutral checks: nothing passed.
+                (5, Checks::None, true),
+                (6, Checks::Green, true),
             ]
         );
-        let fact = dependabot_fact(&prs).unwrap();
+        let fact = dependabot_fact(&prs[..4]).unwrap();
         assert_eq!(fact.key, "dependabot_prs:open");
         assert_eq!(
             fact.summary,

@@ -2021,16 +2021,19 @@ place of the oldest open card that is not a risk, and when every slot is a
 risk it goes on top of the cap (five more at most).
 
 Auto-merge is strictly opt-in. When enabled, a heartbeat merges (squash) a
-Dependabot PR only if it is not a draft, GitHub reports it mergeable, it has
-checks and every one is green, and its title is a single-package bump of plain release versions (never a
+Dependabot PR only if it is not a draft, GitHub reports it mergeable, at
+least one check passed and none failed or is still running (a pull request
+whose checks were all skipped or neutral counts as having none), and its
+title is a single-package bump of plain release versions (never a
 prerelease) within
 the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
 require a merge queue, grouped updates, `0.x` minor bumps and anything
-doppel cannot classify are left for you. At most three merges per heartbeat;
-what one heartbeat merged is one line in the thread, on the project's
-dependency updates job when it has one.
+doppel cannot classify are left for you. At most three merges per heartbeat
+and ten per project a day, and none while CI on the default branch fails or
+a deploy failed; what one heartbeat merged is one line in the thread, on
+the project's dependency updates job when it has one.
 
-Where you set Maintain to **Handle it** in the setup, doppel also keeps
+Where you set Maintain to **Merge it** in the setup, doppel also keeps
 those updates moving. For a Dependabot pull request it would merge once
 green (its bump is within the allowed range) and that only Dependabot
 wrote, it asks two things on GitHub, each at most once per head commit:
@@ -2182,6 +2185,22 @@ It merges (squash) at exactly the commit it checked, at most one a
 heartbeat, and reads your settings again right before it does; GitHub
 still enforces the branch's protection. The fix's own entry in the chat
 says "Merged #52 … once its checks passed."
+
+### Undoing a merge
+
+Every line that says doppel merged something by itself (its own fix, or
+Dependabot updates) has **Undo**. It opens GitHub's own revert of each
+merge on the line ("Opened #60 to revert #52. I merge it once its checks
+pass.") and doppel merges that revert once its checks pass on the commit
+GitHub made for it. If its checks fail, someone pushes to it or closes it,
+or no check runs on it in a day, doppel leaves it to you and says so.
+
+A revert, by your Undo or by anyone on the default branch (`git revert`
+or GitHub's Revert button, within a week of the merge), also stops doppel
+merging that kind of work in the project: the project's own level for
+that stage goes from **Merge it** to **Handle it**, and doppel says so on
+the same job. Tell it in the chat to merge there again ("merge dependency
+updates in raum") when you want it back.
 ### Per-project settings
 
 `config.toml` is the default. A project can change it in two places, read in

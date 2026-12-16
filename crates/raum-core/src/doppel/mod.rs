@@ -190,8 +190,8 @@ pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, IngestState, ItemKind, ItemStatus,
     JournalEntry, JournalKind, Ledger, Lesson, MergedPr, MessageScope, PROBABLE_REPLY_MS, Refusal,
-    ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
-    ThreadRole, answerable, new_run_id, probable_reply_to,
+    ReplyCertainty, Reported, Response, Revert, RevertPr, RevertState, Rule, RunOutcome, RunRecord,
+    Stage, ThreadMessage, ThreadRole, answerable, new_run_id, probable_reply_to,
 };
 pub use model::{ApprovedText, Cited, Episode, EpisodeKind, TextQuestion, Unlearned};
 pub use origin::{Origin, PromptAuthor};
