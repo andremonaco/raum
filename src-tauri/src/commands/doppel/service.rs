@@ -1890,20 +1890,23 @@ impl DoppelService {
         let Some(text) = merged_line(&named) else {
             return;
         };
-        let duty_id = self
-            .store
-            .duties(slug, DutyFilter::Live)
-            .into_iter()
-            .find(raum_core::doppel::duty::maintain::batch::is_batch)
-            .map(|d| d.id);
         let line = ThreadMessage {
             at_ms: now_ms(),
             role: ThreadRole::Event,
             text,
-            duty_id,
+            duty_id: self.updates_duty(slug),
             ..ThreadMessage::default()
         };
         self.tell_merge(slug, line, merged.iter().map(|(n, _)| *n).collect());
+    }
+
+    /// The project's live dependency updates job, if it has one.
+    fn updates_duty(&self, slug: &str) -> Option<String> {
+        self.store
+            .duties(slug, DutyFilter::Live)
+            .into_iter()
+            .find(raum_core::doppel::duty::maintain::batch::is_batch)
+            .map(|d| d.id)
     }
 
     /// Post the line that tells merges `numbers`, where their Undo is.
@@ -2139,83 +2142,14 @@ impl DoppelService {
             );
         }
 
-        if merging {
-            // The day's cap, and nothing red on the default branch or in a
-            // deploy: checked again before each merge.
-            let held = || super::publish::update_merge_refusal(&self.ledger(slug), now_ms());
-            let candidates: Vec<_> = if held().is_some() {
-                Vec::new()
-            } else {
-                report
-                    .dependabot
-                    .iter()
-                    .filter(|pr| watch::can_auto_merge(pr, merge_policy))
-                    .collect()
-            };
-            // Shown only while there is something to merge.
-            let activity = (!candidates.is_empty()).then(|| {
-                self.begin_activity(app, slug, ActivityKind::Merging, None, None, !manual)
-            });
-            let mut attempts = 0;
-            let mut merged: Vec<(u64, String)> = Vec::new();
-            for pr in candidates {
-                if held().is_some() {
-                    break;
-                }
-                if let Some(activity) = &activity {
-                    activity.set_detail(Some(format!("#{}", pr.number)));
-                }
-                let state = app.state::<AppHandleState>();
-                let result = crate::commands::github::merge_dependabot_pr(
-                    root,
-                    pr.number,
-                    &pr.url,
-                    &pr.head_sha,
-                    || {
-                        state
-                            .config_store
-                            .lock()
-                            .ok()
-                            .and_then(|store| self.current_merge_policy(&store, slug, root))
-                            .is_some_and(|policy| watch::can_auto_merge(pr, policy))
-                            && held().is_none()
-                    },
-                )
-                .await;
-                match result {
-                    Ok(DependabotMergeOutcome::Waiting) => continue,
-                    Ok(DependabotMergeOutcome::Merged) => {
-                        let title = redact_text(&pr.title);
-                        let url = redact_text(&pr.url);
-                        info!(
-                            project = slug,
-                            pr = pr.number,
-                            "doppel: merged Dependabot PR"
-                        );
-                        merged.push((pr.number, format!("#{} {title}", pr.number)));
-                        self.mutate(slug, |ledger, now| {
-                            ledger.note_merged(pr.number, &url, &title, now)
-                        });
-                        super::learning::acted(
-                            self,
-                            slug,
-                            &format!("pr:{}", pr.number),
-                            &title,
-                            "merge",
-                        );
-                    }
-                    Err(e) => {
-                        warn!(project = slug, pr = pr.number, error = %e, "doppel: merge failed");
-                    }
-                }
-                attempts += 1;
-                if attempts == MAX_MERGES_PER_BEAT {
-                    break;
-                }
-            }
-            drop(activity);
-            self.tell_merged(slug, &merged);
-        }
+        // Dependabot updates: two or more go into one pull request that is
+        // checked and merged together (`service::updates`).
+        let grouped = if merging {
+            self.merge_updates(app, slug, root, &report.dependabot, merge_policy, manual)
+                .await
+        } else {
+            Vec::new()
+        };
         // Maintenance the developer let doppel handle: it asks Dependabot to
         // rebase what conflicts and re-runs what failed, once per head, for
         // the updates it would merge once green.
@@ -2224,6 +2158,8 @@ impl DoppelService {
                 .nudge_updates(app, slug, root, &report.dependabot, merge_policy)
                 .await;
         }
+        // The updates in the open group: it speaks for them.
+        report.asked.extend(grouped);
 
         // Operate: run the probes the user allowed and tell triage when the
         // running system looks different from last time.
@@ -5185,6 +5121,7 @@ mod look_tests;
 mod revert;
 #[cfg(test)]
 mod split_tests;
+mod updates;
 mod verify;
 #[cfg(test)]
 mod verify_tests;

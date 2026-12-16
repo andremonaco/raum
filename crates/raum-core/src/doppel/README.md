@@ -89,7 +89,13 @@ Each names the code that enforces it. Never loosen one without a test.
   the merge range (`watch::can_auto_merge`; green needs one check that
   passed, never only skipped or neutral ones), at most
   `UPDATE_MERGES_PER_DAY` a day and none while something is red
-  (`publish::update_merge_refusal`), and the pull request of its
+  (`publish::update_merge_refusal`). Two or more go into one group
+  (`service::updates`): the only branches doppel makes, merges into and
+  deletes on GitHub are `github::GROUP_BRANCH_PREFIX` ones, made from the
+  default branch with nothing in them but each update's own head merged
+  in; the group's pull request is merged only green at the commit GitHub
+  made, each write checked against the setup right before
+  (`service::updates::groups_updates`). It merges the pull request of its
   own fix only when `publish::merge_refusal` finds nothing: pushed unasked,
   nobody took it over, open and green at the commit raum pushed, at most
   `SMALL_FIX_LINES` lines, nothing `publish::asks_first` names, at most

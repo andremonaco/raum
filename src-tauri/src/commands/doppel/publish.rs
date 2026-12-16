@@ -325,14 +325,16 @@ pub(crate) const REVERT_LOOKBACK_MS: u64 = 7 * DAY_MS;
 /// Whether commit `message` on the default branch reverts the merge of
 /// pull request `number` titled `title`: `git revert` and GitHub's Revert
 /// button write `Revert "<title> (#n)"` or `Revert "<title>"`, GitHub's
-/// body says `Reverts owner/repo#n`.
+/// body says `Reverts owner/repo#n`, and `git revert` of a merge commit
+/// writes `Revert "Merge pull request #n from …"`.
 pub(crate) fn reverts(message: &str, number: u64, title: &str) -> bool {
-    let quoted = !title.trim().is_empty()
-        && message.lines().any(|line| {
-            line.trim()
-                .strip_prefix("Revert \"")
-                .is_some_and(|rest| rest.starts_with(title.trim()))
-        });
+    let merge_commit = format!("Merge pull request #{number} from ");
+    let quoted = message.lines().any(|line| {
+        line.trim().strip_prefix("Revert \"").is_some_and(|rest| {
+            (!title.trim().is_empty() && rest.starts_with(title.trim()))
+                || rest.starts_with(&merge_commit)
+        })
+    });
     let named = message.lines().any(|line| {
         line.trim()
             .strip_prefix("Reverts ")

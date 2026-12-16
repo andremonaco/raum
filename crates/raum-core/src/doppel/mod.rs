@@ -194,6 +194,7 @@ pub use model::{
     Stage, ThreadMessage, ThreadRole, answerable, new_run_id, probable_reply_to,
 };
 pub use model::{ApprovedText, Cited, Episode, EpisodeKind, TextQuestion, Unlearned};
+pub use model::{GroupMember, UpdateGroup};
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,

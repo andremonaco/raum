@@ -53,12 +53,27 @@ pub(super) fn revert_step(
     checks: Checks,
     now_ms: u64,
 ) -> RevertStep {
+    own_pr_step(&opened.head_sha, opened_ms, state, head, checks, now_ms)
+}
+
+/// What a pull request doppel opened asks for (a revert, a group of
+/// updates), as GitHub has it now: `state` (`OPEN`, `MERGED`, `CLOSED`),
+/// its `head` against `expected` (the commit doppel knows it at) and its
+/// `checks`.
+pub(super) fn own_pr_step(
+    expected: &str,
+    opened_ms: u64,
+    state: &str,
+    head: &str,
+    checks: Checks,
+    now_ms: u64,
+) -> RevertStep {
     match state {
         "MERGED" => return RevertStep::Done,
         "CLOSED" => return RevertStep::Yours("was closed"),
         _ => {}
     }
-    if head != opened.head_sha {
+    if head != expected {
         return RevertStep::Yours("was changed by someone else");
     }
     match checks {

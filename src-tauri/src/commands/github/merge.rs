@@ -240,11 +240,332 @@ pub(crate) async fn pr_state(
     ))
 }
 
+// ---- grouped Dependabot updates ---------------------------------------------
+
+/// The branches doppel makes on GitHub to merge several Dependabot updates
+/// together: the only ones it creates, merges into and deletes there.
+pub(crate) const GROUP_BRANCH_PREFIX: &str = "doppel/dependency-updates-";
+
+/// What a group needs to know of the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupRepo {
+    pub default_branch: String,
+    /// The default branch's commit now: where the group starts.
+    pub base_sha: String,
+    /// The repository allows merge commits: a group merged with one marks
+    /// each update's own pull request merged too.
+    pub merge_commits: bool,
+}
+
+/// What merging one update into the group's branch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Folded {
+    /// The branch is at this merge commit now.
+    Merged(String),
+    /// It conflicts with what is in the group: left out.
+    Conflict,
+    /// Its changes are in the branch already.
+    Nothing,
+}
+
+/// The pull request doppel opened for a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedGroup {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+}
+
+/// The repository of pull request `url`.
+fn repo_of(url: &str) -> Option<gh::Remote> {
+    let number = url.rsplit_once("/pull/")?.1.parse().ok()?;
+    dependabot_remote(url, number)
+}
+
+fn group_branch(branch: &str) -> Result<&str, String> {
+    match branch.strip_prefix(GROUP_BRANCH_PREFIX) {
+        Some(rest) if !rest.is_empty() && !rest.contains(['/', ' ', '.']) => Ok(branch),
+        _ => Err(format!("`{branch}` is not a group branch")),
+    }
+}
+
+/// The first line of what gh said on failure.
+fn refused(out: &gh::GhOut) -> String {
+    out.stderr
+        .lines()
+        .next()
+        .unwrap_or("gh refused")
+        .to_string()
+}
+
+/// The repository of Dependabot pull request `url`, as a group needs it.
+pub(crate) async fn group_repo(root: &Path, url: &str) -> Result<GroupRepo, String> {
+    let remote = repo_of(url).ok_or("invalid pull request URL")?;
+    let repo = format!("repos/{}/{}", remote.owner, remote.repo);
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "--hostname",
+            &remote.host,
+            &repo,
+            "--jq",
+            "[.default_branch, .allow_merge_commit]",
+        ],
+    )
+    .await?;
+    if !out.ok {
+        return Err(refused(&out));
+    }
+    let (default_branch, merge_commits) =
+        serde_json::from_str::<(String, Option<bool>)>(out.stdout.trim())
+            .map_err(|e| e.to_string())?;
+    let branch = format!("{repo}/git/ref/heads/{default_branch}");
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "--hostname",
+            &remote.host,
+            &branch,
+            "--jq",
+            ".object.sha",
+        ],
+    )
+    .await?;
+    let base_sha = out.stdout.trim().to_string();
+    if !out.ok || base_sha.is_empty() {
+        return Err(refused(&out));
+    }
+    Ok(GroupRepo {
+        default_branch,
+        base_sha,
+        merge_commits: merge_commits.unwrap_or(true),
+    })
+}
+
+/// Make group branch `branch` at `sha` on GitHub, if `allowed` still says
+/// so when it runs. `Ok(false)`: not made, as `allowed` said.
+pub(crate) async fn create_group_branch(
+    root: &Path,
+    url: &str,
+    branch: &str,
+    sha: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let remote = repo_of(url).ok_or("invalid pull request URL")?;
+    let branch = group_branch(branch)?;
+    let endpoint = format!("repos/{}/{}/git/refs", remote.owner, remote.repo);
+    let refname = format!("ref=refs/heads/{branch}");
+    let sha = format!("sha={sha}");
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "-X",
+        "POST",
+        &endpoint,
+        "-f",
+        &refname,
+        "-f",
+        &sha,
+    ];
+    finished(gh::run_if(root, &args, || Ok(allowed())).await?)
+}
+
+/// Merge commit `head` (one Dependabot update's head) into group branch
+/// `branch` on GitHub, if `allowed` still says so when it runs.
+/// `Ok(None)`: not asked, as `allowed` said.
+pub(crate) async fn fold_into_group(
+    root: &Path,
+    url: &str,
+    branch: &str,
+    head: &str,
+    message: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<Option<Folded>, String> {
+    let remote = repo_of(url).ok_or("invalid pull request URL")?;
+    let branch = group_branch(branch)?;
+    let endpoint = format!("repos/{}/{}/merges", remote.owner, remote.repo);
+    let base = format!("base={branch}");
+    let head = format!("head={head}");
+    let message = format!("commit_message={message}");
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "-X",
+        "POST",
+        &endpoint,
+        "-f",
+        &base,
+        "-f",
+        &head,
+        "-f",
+        &message,
+        "--jq",
+        ".sha",
+    ];
+    let Some(out) = gh::run_if(root, &args, || Ok(allowed())).await? else {
+        return Ok(None);
+    };
+    Ok(Some(folded(&out)?))
+}
+
+fn folded(out: &gh::GhOut) -> Result<Folded, String> {
+    if out.ok {
+        let sha = out.stdout.trim();
+        // 204: nothing to merge, and no body.
+        return Ok(if sha.is_empty() {
+            Folded::Nothing
+        } else {
+            Folded::Merged(sha.to_string())
+        });
+    }
+    if out.stderr.contains("HTTP 409") {
+        return Ok(Folded::Conflict);
+    }
+    Err(refused(out))
+}
+
+/// Open the group's pull request from `branch` into `base`, if `allowed`
+/// still says so when it runs. `Ok(None)`: not opened, as `allowed` said.
+pub(crate) async fn open_group_pr(
+    root: &Path,
+    url: &str,
+    branch: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<Option<OpenedGroup>, String> {
+    let remote = repo_of(url).ok_or("invalid pull request URL")?;
+    let branch = group_branch(branch)?;
+    let endpoint = format!("repos/{}/{}/pulls", remote.owner, remote.repo);
+    let head = format!("head={branch}");
+    let base = format!("base={base}");
+    let title = format!("title={title}");
+    let body = format!("body={body}");
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "-X",
+        "POST",
+        &endpoint,
+        "-f",
+        &head,
+        "-f",
+        &base,
+        "-f",
+        &title,
+        "-f",
+        &body,
+        "--jq",
+        "[.number, .html_url, .head.sha]",
+    ];
+    let Some(out) = gh::run_if(root, &args, || Ok(allowed())).await? else {
+        return Ok(None);
+    };
+    if !out.ok {
+        return Err(refused(&out));
+    }
+    let (number, url, head_sha) = serde_json::from_str::<(u64, String, String)>(out.stdout.trim())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(OpenedGroup {
+        number,
+        url,
+        head_sha,
+    }))
+}
+
+/// Close the group's pull request `number` (`url`) and delete its branch,
+/// if `allowed` still says so when it runs. `Ok(false)`: not closed.
+pub(crate) async fn close_group(
+    root: &Path,
+    number: u64,
+    url: &str,
+    branch: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let remote = dependabot_remote(url, number).ok_or("invalid pull request URL")?;
+    let branch = group_branch(branch)?;
+    let pull = format!("repos/{}/{}/pulls/{number}", remote.owner, remote.repo);
+    let args = [
+        "api",
+        "--hostname",
+        &remote.host,
+        "-X",
+        "PATCH",
+        &pull,
+        "-f",
+        "state=closed",
+    ];
+    if !finished(gh::run_if(root, &args, || Ok(allowed())).await?)? {
+        return Ok(false);
+    }
+    delete_branch(root, &remote, branch).await;
+    Ok(true)
+}
+
+/// Delete group branch `branch` that never got its pull request (fewer
+/// than two updates went in, or opening it failed).
+pub(crate) async fn delete_group_branch(root: &Path, url: &str, branch: &str) {
+    let (Some(remote), Ok(branch)) = (repo_of(url), group_branch(branch)) else {
+        return;
+    };
+    delete_branch(root, &remote, branch).await;
+}
+
+async fn delete_branch(root: &Path, remote: &gh::Remote, branch: &str) {
+    let refname = format!(
+        "repos/{}/{}/git/refs/heads/{branch}",
+        remote.owner, remote.repo
+    );
+    match gh::run(
+        root,
+        &["api", "--hostname", &remote.host, "-X", "DELETE", &refname],
+    )
+    .await
+    {
+        // A branch GitHub already deleted is fine.
+        Ok(out) if out.ok || out.stderr.contains("Reference does not exist") => {}
+        Ok(out) => warn!(error = %refused(&out), "doppel: deleting a group branch failed"),
+        Err(e) => warn!(error = %e, "doppel: deleting a group branch failed"),
+    }
+}
+
+/// Merge the group's pull request at exactly `head`: with a merge commit
+/// when the repository allows one, so GitHub marks each update merged too;
+/// else squashed. If `allowed` still says so when it runs.
+pub(crate) async fn merge_group(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    merge_commits: bool,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
+    let method = if merge_commits { "merge" } else { "squash" };
+    merge_with(root, number, url, head, method, allowed).await
+}
+
 async fn merge_at_head(
     root: &Path,
     number: u64,
     url: &str,
     head: &str,
+    allowed: impl Fn() -> bool,
+) -> Result<DependabotMergeOutcome, String> {
+    merge_with(root, number, url, head, "squash", allowed).await
+}
+
+async fn merge_with(
+    root: &Path,
+    number: u64,
+    url: &str,
+    head: &str,
+    method: &str,
     allowed: impl Fn() -> bool,
 ) -> Result<DependabotMergeOutcome, String> {
     if head.is_empty() {
@@ -259,6 +580,7 @@ async fn merge_at_head(
         remote.owner, remote.repo
     );
     let sha = format!("sha={head}");
+    let method = format!("merge_method={method}");
     // The merge endpoint checks the SHA atomically and can only merge now.
     // A branch requiring a merge queue may refuse this request.
     let Some(out) = gh::run_if(
@@ -273,7 +595,7 @@ async fn merge_at_head(
             "-f",
             &sha,
             "-f",
-            "merge_method=squash",
+            &method,
         ],
         || Ok(allowed()),
     )
@@ -460,6 +782,44 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn doppel_writes_only_to_its_own_group_branches() {
+        let ok = |b: &str| super::group_branch(b).is_ok();
+        assert!(ok("doppel/dependency-updates-1765900000"));
+        for not in [
+            "main",
+            "doppel/dependency-updates-",
+            "doppel/fix-cache-aa0001",
+            "doppel/dependency-updates-1/x",
+            "doppel/dependency-updates-a..b",
+            "dependabot/cargo/serde-1.0.2",
+        ] {
+            assert!(!ok(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_merge_into_the_group_is_told_from_what_github_answers() {
+        let out = |ok: bool, stdout: &str, stderr: &str| super::gh::GhOut {
+            ok,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        assert_eq!(
+            super::folded(&out(true, "abc\n", "")),
+            Ok(super::Folded::Merged("abc".into()))
+        );
+        assert_eq!(
+            super::folded(&out(true, "", "")),
+            Ok(super::Folded::Nothing)
+        );
+        assert_eq!(
+            super::folded(&out(false, "", "gh: Merge conflict (HTTP 409)")),
+            Ok(super::Folded::Conflict)
+        );
+        assert!(super::folded(&out(false, "", "gh: Not Found (HTTP 404)")).is_err());
+    }
+
+    #[test]
     fn default_branch_commits_are_read_with_their_time() {
         let out = r#"[{"message":"Revert \"x\"","at":"2026-12-16T10:00:00Z"},
             {"message":"no time"},{"message":"y","at":"not a time"}]"#;
@@ -584,6 +944,37 @@ mod tests {
         let reverting = &reverting[..reverting.find("\n    }\n").unwrap()];
         assert!(reverting.contains("revert_waits(&ledger, &m.url, &head)"));
         assert!(reverting.contains("::merge_revert("));
+        // A group's branch, its merges and its pull request are written
+        // only from the one place that reads the setup again right before.
+        let updates = files
+            .iter()
+            .find(|(path, _)| path.ends_with("doppel/service/updates.rs"))
+            .map(|(_, text)| text.as_str())
+            .unwrap();
+        for name in [
+            "create_group_branch",
+            "fold_into_group",
+            "open_group_pr",
+            "close_group",
+            "delete_group_branch",
+            "merge_group",
+        ] {
+            let callers = calls(name);
+            assert_eq!(callers.len(), 1, "{name} is called from {callers:?}");
+            assert!(callers[0].ends_with("doppel/service/updates.rs"));
+        }
+        assert!(updates.contains("self.groups_updates(&store, slug, root)"));
+        for (path, text) in &files {
+            if path.ends_with("github/merge.rs") {
+                continue;
+            }
+            for write in ["/merges", "/git/refs"] {
+                assert!(
+                    !text.contains(write),
+                    "{path} writes to GitHub with {write}"
+                );
+            }
+        }
         let nudging = &service[service.find("async fn nudge_updates").unwrap()..];
         let nudging = &nudging[..nudging.find("\n    }\n").unwrap()];
         assert!(

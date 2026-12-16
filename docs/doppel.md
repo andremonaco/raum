@@ -2020,18 +2020,37 @@ hours goes back to open. A full ledger never swallows a risk: it takes the
 place of the oldest open card that is not a risk, and when every slot is a
 risk it goes on top of the cap (five more at most).
 
-Auto-merge is strictly opt-in. When enabled, a heartbeat merges (squash) a
-Dependabot PR only if it is not a draft, GitHub reports it mergeable, at
-least one check passed and none failed or is still running (a pull request
-whose checks were all skipped or neutral counts as having none), and its
-title is a single-package bump of plain release versions (never a
-prerelease) within
-the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
-require a merge queue, grouped updates, `0.x` minor bumps and anything
-doppel cannot classify are left for you. At most three merges per heartbeat
-and ten per project a day, and none while CI on the default branch fails or
-a deploy failed; what one heartbeat merged is one line in the thread, on
-the project's dependency updates job when it has one.
+Auto-merge is strictly opt-in. When enabled, doppel merges a Dependabot PR
+only if it is not a draft, GitHub reports it mergeable, at least one check
+passed and none failed or is still running (a pull request whose checks
+were all skipped or neutral counts as having none), and its title is a
+single-package bump of plain release versions (never a prerelease) within
+the allowed range. Pull requests that require a merge queue, Dependabot's
+own grouped updates, `0.x` minor bumps and anything doppel cannot classify
+are left for you.
+
+Two or more such updates are merged together, in one pull request, so CI
+runs once for all of them and nothing lands that was not checked together.
+doppel makes a `doppel/dependency-updates-…` branch on GitHub from the
+default branch and merges each update's own commit into it there, exactly
+as Dependabot made it; one that conflicts with the others is left for the
+next group. It opens the pull request ("Update 6 dependencies (#45, #46,
+…)", the updates listed in it) and merges it once its checks pass on the
+commit GitHub made, with a merge commit where the repository allows one,
+so each update's own pull request shows as merged too (squashed
+otherwise; Dependabot then closes them). If the group fails its checks,
+doppel closes it and tries again with half as many, down to one update
+merged alone, which finds the update that breaks the others in a few
+rounds. A group someone else closes, pushes to or merges is theirs, and
+its updates stay theirs at those commits. A single update is merged
+(squash) as it is, at the head commit doppel checked.
+
+At most ten merges per project a day (a group counts once), none while CI
+on the default branch fails or a deploy failed, and the settings are read
+again before each write. The thread says it once on the project's
+dependency updates job: "Grouped 6 updates in #70. I merge them together
+once its checks pass.", then "Merged #70 with 6 Dependabot updates once
+its checks passed: …", with **Undo**.
 
 Where you set Maintain to **Merge it** in the setup, doppel also keeps
 those updates moving. For a Dependabot pull request it would merge once

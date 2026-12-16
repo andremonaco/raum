@@ -1021,6 +1021,19 @@ pub struct Ledger {
     /// (a rebase, a re-run), by number, at its head.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub nudged: std::collections::BTreeMap<u64, crate::doppel::duty::maintain::Nudged>,
+    /// The pull request doppel opened to merge several Dependabot updates
+    /// together, while it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_group: Option<UpdateGroup>,
+    /// After a group failed its checks: at most this many updates go into
+    /// the next one, halved each time until one is merged alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_limit: Option<usize>,
+    /// Dependabot pull requests doppel leaves alone at these heads (by
+    /// number): already in a group it merged, or in one someone closed or
+    /// changed. A new head is a new update.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ungrouped: std::collections::BTreeMap<u64, String>,
     /// Where the project stands: commitments, focus, what was observed.
     #[serde(skip_serializing_if = "crate::doppel::situation::Situation::is_empty")]
     pub situation: crate::doppel::situation::Situation,
@@ -1051,6 +1064,35 @@ pub struct MergedPr {
     /// It was reverted: by doppel on the developer's Undo, or by anyone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverted: Option<Revert>,
+}
+
+/// The pull request that merges several Dependabot updates together. Its
+/// branch is made on GitHub from the default branch with each update's own
+/// commit merged in; nothing else is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateGroup {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub branch: String,
+    /// The commit GitHub has it at after the last update went in: the only
+    /// one doppel merges.
+    pub head_sha: String,
+    pub opened_ms: u64,
+    pub members: Vec<GroupMember>,
+    /// The repository allows merge commits: the group is merged with one,
+    /// which marks each update's own pull request merged too.
+    pub merge_commit: bool,
+}
+
+/// One Dependabot update in an [`UpdateGroup`], at the head it went in at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupMember {
+    pub number: u64,
+    pub title: String,
+    pub head_sha: String,
 }
 
 /// A revert of a merge doppel made by itself.

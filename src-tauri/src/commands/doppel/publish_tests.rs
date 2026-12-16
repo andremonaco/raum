@@ -1333,4 +1333,16 @@ fn a_revert_is_told_from_what_git_and_github_write() {
         !reverts("Revert \"\"", 45, ""),
         "no title matches everything"
     );
+    // `git revert -m 1` of a group merged with a merge commit.
+    let group = "Update 2 dependencies (#45, #46)";
+    assert!(reverts(
+        "Revert \"Merge pull request #70 from ada/doppel/dependency-updates-1\"",
+        70,
+        group
+    ));
+    assert!(!reverts(
+        "Revert \"Merge pull request #700 from ada/x\"",
+        70,
+        group
+    ));
 }
