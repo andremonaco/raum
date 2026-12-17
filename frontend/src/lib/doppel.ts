@@ -20,6 +20,7 @@
  * the last "while you were away" briefing, and the reactions it plays.
  */
 
+import { projectReader } from "./doppelReader";
 import { createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
@@ -511,12 +512,9 @@ export const doppelStageCanBeHandled = (stage: DoppelWorkStage): boolean =>
 export const doppelStageCanBeMerged = (stage: DoppelWorkStage): boolean =>
   stage === "build" || stage === "test" || stage === "maintain";
 
-/** Save the setup's levels for every project. */
-export const setDoppelLifecycle = (levels: DoppelLifecycle) =>
-  invoke<void>("doppel_lifecycle_set", { levels });
-
 /** Global preferences as stored in config.toml. */
 export interface DoppelPreferences {
+  lifecycle?: DoppelLifecycle | null;
   enabled: boolean;
   research: DoppelAutonomy;
   fix: DoppelAutonomy;
@@ -534,7 +532,9 @@ export interface DoppelPreferences {
   harness?: AgentKind | null;
 }
 
-export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled" | "harness">> & {
+export type DoppelPreferencesPatch = Partial<
+  Omit<DoppelPreferences, "enabled" | "harness" | "lifecycle">
+> & {
   /** `"auto"` unpins it. */
   harness?: AgentKind | "auto";
 };
@@ -1535,40 +1535,13 @@ export function doppelNeedsFirstLook(view: DoppelView): boolean {
   );
 }
 
-/** Per project, the last `doppel_get` sent and the last one applied. The
- *  backend answers concurrent reads in any order; an answer older than one
- *  already shown is dropped, so a burst of `doppel-changed` events never
- *  leaves an earlier state (a finished activity, a card since closed) on
- *  screen. */
-const requested = new Map<string, number>();
-const applied = new Map<string, number>();
-
-export async function refreshDoppel(slug: string): Promise<void> {
-  const seq = (requested.get(slug) ?? 0) + 1;
-  requested.set(slug, seq);
-  try {
-    const view = await invoke<DoppelView | null>("doppel_get", { projectSlug: slug });
-    if (!view || seq <= (applied.get(slug) ?? 0)) return;
-    applied.set(slug, seq);
-    setViews(slug, reconcile(view));
-  } catch {
-    // Tauri unavailable (unit tests) or doppel not registered — stay empty.
-  }
-}
-
-let listening: Promise<void> | undefined;
-/** Subscribe once to `doppel-changed` (an empty slug means "every project").
- *  Fixes doppel starts on its own are dispatched by the backend. */
-export function ensureDoppelListener(): Promise<void> {
-  listening ??= listen<{ projectSlug: string }>("doppel-changed", (ev) => {
-    const slug = ev.payload?.projectSlug;
-    const targets = slug ? [slug] : Object.keys(views);
-    for (const s of targets) void refreshDoppel(s);
-  })
-    .then(() => undefined)
-    .catch(() => undefined);
-  return listening;
-}
+const projects = projectReader<DoppelView>(
+  "doppel_get",
+  (slug, view) => setViews(slug, reconcile(view)),
+  () => Object.keys(views),
+);
+export const refreshDoppel = projects.refresh;
+export const ensureDoppelListener = projects.subscribe;
 
 /** Tell the backend whether the user is at the window, so it knows when they
  *  left and what a briefing has to cover. */
@@ -2406,8 +2379,7 @@ export interface DoppelBriefing {
   /** What doppel follows, project by project: what waits on the user, then
    *  failures still reported, then what was settled. */
   duties: DoppelBriefDuty[];
-  /** When raum was closed in the window, oldest first: nothing was watched
-   *  then. Said first. */
+  /** When raum was closed in the window, oldest first. Said first. */
   closed: DoppelClosedSpan[];
 }
 
@@ -3257,6 +3229,52 @@ export interface DoppelWeek {
   wrong: number;
   inputTokens: number;
   outputTokens: number;
+  /** What came of the work doppel was given; absent from an older backend. */
+  results?: DoppelWeekResults;
+  /** How long raum was closed in those days while doppel was on: nothing
+   *  was observed then. */
+  unobservedMs?: number;
+}
+
+/** What came of the work doppel was given over the week (backend
+ *  `tally::Results`), counted from its attempts' receipts. */
+export interface DoppelWeekResults {
+  /** Occurrences an accepted responsibility or outcome asked doppel for:
+   *  no rate without them. */
+  eligible: number;
+  /** Of those, done and verified before anyone asked, not taken back. */
+  unasked: number;
+  /** Results doppel got on its own and code verified, not taken back. */
+  verified: number;
+  /** Where the owner asked for it themselves, declined it or took it over. */
+  steppedIn: number;
+  /** Questions the owner said were unnecessary. Never from silence. */
+  unnecessary: number;
+  /** Results the owner said were wrong. */
+  corrected: number;
+  /** Merges doppel made by itself that were reverted. */
+  reverted: number;
+  /** The jobs these rest on. */
+  links: DoppelWeekLink[];
+}
+
+/** What a count in the week's results rests on (backend `tally::LinkKind`). */
+export type DoppelWeekLinkKind =
+  | "unasked"
+  | "stepped_in"
+  | "corrected"
+  | "reverted"
+  | "unnecessary";
+
+/** One job a count rests on (backend `tally::ResultLink`). */
+export interface DoppelWeekLink {
+  attemptId?: number;
+  projectSlug: string;
+  kind: DoppelWeekLinkKind;
+  /** The card's, duty's or pull request's title; absent when doppel no
+   *  longer keeps it. */
+  title?: string;
+  url?: string;
 }
 
 /** The last 7 days of one project (`projectSlug`), or of every visible one
@@ -3808,9 +3826,7 @@ export function __resetDoppelForTests(): void {
   setBriefingSignal(null);
   memoryFlags.clear();
   setIntroRead(readFlag(INTRO_KEY));
-  listening = undefined;
-  requested.clear();
-  applied.clear();
+  projects.reset();
 }
 
 export function __setDoppelViewForTests(view: DoppelView): void {

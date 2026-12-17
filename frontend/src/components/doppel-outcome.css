@@ -1,0 +1,71 @@
+/* An outcome doppel owns, as one job in the conversation (doppel-outcome.tsx).
+   It shares the look of the chat's other jobs (.doppel-job, doppel-chat.css). */
+.doppel-row[data-kind="outcome"] {
+  margin-top: 22px;
+}
+
+/* What ready needs: each required check with the evidence it rests on. */
+.doppel-outcome-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  border-inline-start: 1px solid var(--border-subtle);
+  padding-inline-start: 12px;
+}
+
+.doppel-outcome-checks > li {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.doppel-outcome-mark {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.doppel-outcome-mark[data-status="satisfied"] {
+  color: var(--success);
+}
+
+.doppel-outcome-mark[data-status="failed"] {
+  color: var(--destructive);
+}
+
+.doppel-outcome-mark[data-status="blocked"] {
+  color: var(--warning);
+}
+
+/* The terms, folded: what the owner said, what is checked, where it stops. */
+.doppel-outcome-terms {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.doppel-outcome-terms > dt {
+  color: var(--muted-foreground);
+}
+
+.doppel-outcome-terms > dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+}
+
+.doppel-outcome-input {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  padding: 3px 7px;
+  font-size: 12.5px;
+  color: var(--foreground);
+}

@@ -181,6 +181,26 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { DoppelLifecycleSetup } from "./doppel-lifecycle";
+import {
+  doppelResponsibilityAnswer,
+  doppelResponsibilityAsked,
+  doppelResponsibilityAsks,
+  doppelResponsibilityMenu,
+  doppelResponsibilityOfJob,
+  doppelResponsibilityPin,
+  doppelWorkflow,
+  doppelWorkflowPending,
+  watchDoppelWorkflow,
+} from "../lib/doppelWorkflow";
+import {
+  DoppelWorkflowEvidence,
+  DoppelWorkflowJobNote,
+  DoppelWorkflowMenuItems,
+  doppelWorkflowAbout,
+  doppelWorkflowChoices,
+  doppelWorkflowHasMenu,
+} from "./doppel-workflow";
+import { DoppelOutcomeJobs } from "./doppel-outcome";
 import "./doppel-chat.css";
 
 /** Messages from the same side this close together read as one run. */
@@ -739,6 +759,8 @@ const CardJob: Component<{
   /** The newest line's question, with its answers, when its duty asks. */
   lineChoices?: () => JSX.Element | undefined;
   lineDetail?: () => JSX.Element | undefined;
+  /** More of its ⋯ menu: a learned responsibility that acted on it. */
+  more?: () => JSX.Element;
 }> = (p) => {
   const [open, setOpen] = createSignal(false);
   const [why, setWhy] = createSignal(false);
@@ -925,6 +947,14 @@ const CardJob: Component<{
                 </DropdownMenuItem>
               )}
             </For>
+          </Show>
+          <Show when={p.more}>
+            {(more) => (
+              <>
+                <DropdownMenuSeparator />
+                {more()()}
+              </>
+            )}
           </Show>
         </div>
       )}
@@ -1180,6 +1210,8 @@ const DutyJob: Component<{
   lineChoices?: () => JSX.Element | undefined;
   /** What the newest line's question looks like below its text. */
   lineDetail?: () => JSX.Element | undefined;
+  /** More of its ⋯ menu: a learned responsibility that acted on it. */
+  more?: () => JSX.Element;
 }> = (p) => {
   const state = () => doppelJobState(p.job, p.view);
   const shown = () => p.job.messages.at(-1);
@@ -1200,18 +1232,30 @@ const DutyJob: Component<{
       menuLabel={`Actions for: ${title() ?? "this"}`}
       choices={p.lineChoices?.()}
       menu={
-        p.lineActions().length > 0
+        p.lineActions().length > 0 || p.more
           ? () => (
-              <For each={p.lineActions()}>
-                {(a) => (
-                  <DropdownMenuItem
-                    class="text-[13px]"
-                    onSelect={() => p.onLineAction(shown()!, a)}
-                  >
-                    {a.label}
-                  </DropdownMenuItem>
-                )}
-              </For>
+              <>
+                <For each={p.lineActions()}>
+                  {(a) => (
+                    <DropdownMenuItem
+                      class="text-[13px]"
+                      onSelect={() => p.onLineAction(shown()!, a)}
+                    >
+                      {a.label}
+                    </DropdownMenuItem>
+                  )}
+                </For>
+                <Show when={p.more}>
+                  {(more) => (
+                    <>
+                      <Show when={p.lineActions().length > 0}>
+                        <DropdownMenuSeparator />
+                      </Show>
+                      {more()()}
+                    </>
+                  )}
+                </Show>
+              </>
             )
           : undefined
       }
@@ -1633,6 +1677,17 @@ export const DoppelChat: Component<{
   const sourceOf = (s: string) => sources().find((src) => src.view.projectSlug === s);
   const viewOf = (s: string) =>
     s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
+  // Recurring work doppel asked to take over, in every project it speaks for.
+  createEffect(() => sources().forEach((src) => watchDoppelWorkflow(src.view.projectSlug)));
+  /** Message `seq` of `s` asks to take over recurring work, unanswered yet. */
+  const workflowAsks = (s: string, seq: number) => {
+    const r = doppelResponsibilityAsked(doppelWorkflow(s), seq);
+    return r && doppelResponsibilityAsks(r) ? r : undefined;
+  };
+  const workflowPin = (s: string, seq: number) => {
+    const r = workflowAsks(s, seq);
+    return r ? doppelResponsibilityPin(r) : "";
+  };
   // ── One project alone ────────────────────────────────────────────────
   // The chat speaks for every project, or shows one of them alone: its
   // messages, cards and questions, what waits there, and what is written
@@ -1763,7 +1818,8 @@ export const DoppelChat: Component<{
     r.kind === "offer" ||
     r.kind === "situation_question" ||
     r.kind === "text_approval" ||
-    owedDuty(r) !== undefined;
+    owedDuty(r) !== undefined ||
+    (r.kind === "message" && workflowAsks(r.slug, r.message.seq) !== undefined);
   /** What still waits for the user where the chat shows, oldest first:
    *  pinned above the chat. */
   const pinned = createMemo(() => rows().filter(waits));
@@ -1790,7 +1846,7 @@ export const DoppelChat: Component<{
     r.kind === "job"
       ? (doppelJobTitle(r.job) ?? firstChars(r.job.messages.at(-1)?.text ?? "", 80))
       : r.kind === "message"
-        ? (owedDuty(r)?.title ?? "")
+        ? (owedDuty(r)?.title ?? workflowPin(r.slug, r.message.seq))
         : r.kind === "checks"
           ? doppelChecksAsk(r.question)
           : r.kind === "consent"
@@ -2314,19 +2370,44 @@ export const DoppelChat: Component<{
                     duties: viewOf(row().slug)?.duties,
                   }),
                 );
+                // A question to take over recurring work: Yes and No under it,
+                // the rest in its menu, the failures behind it unfolded there.
+                const asked = () => doppelResponsibilityAsked(doppelWorkflow(row().slug), m().seq);
+                const [behind, setBehind] = createSignal(false);
+                const workflowMenu = () => {
+                  const question = asked();
+                  return question !== undefined && doppelWorkflowHasMenu(question, true);
+                };
                 const menu = () =>
-                  actions().length > 0
+                  actions().length > 0 || workflowMenu()
                     ? () => (
-                        <For each={actions()}>
-                          {(a) => (
-                            <DropdownMenuItem
-                              class="text-[13px]"
-                              onSelect={() => runAction(row().slug, m(), a)}
-                            >
-                              {a.label}
-                            </DropdownMenuItem>
-                          )}
-                        </For>
+                        <>
+                          <For each={actions()}>
+                            {(a) => (
+                              <DropdownMenuItem
+                                class="text-[13px]"
+                                onSelect={() => runAction(row().slug, m(), a)}
+                              >
+                                {a.label}
+                              </DropdownMenuItem>
+                            )}
+                          </For>
+                          <Show when={workflowMenu() && asked()}>
+                            {(question) => (
+                              <>
+                                <Show when={actions().length > 0}>
+                                  <DropdownMenuSeparator />
+                                </Show>
+                                <DoppelWorkflowMenuItems
+                                  slug={row().slug}
+                                  responsibility={question()}
+                                  onHint={setHint}
+                                  behind={{ shown: behind(), toggle: () => setBehind((o) => !o) }}
+                                />
+                              </>
+                            )}
+                          </Show>
+                        </>
                       )
                     : undefined;
                 // ⋯ Show examples on this message: a popover by it.
@@ -2366,10 +2447,14 @@ export const DoppelChat: Component<{
                     (said) => setHint(said || null),
                     (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
                   );
-                const outcomes = () =>
-                  r().effects.flatMap((e) =>
+                const outcomes = () => {
+                  const said = r().effects.flatMap((e) =>
                     e.state !== "awaiting" && e.outcome ? [e.outcome] : [],
                   );
+                  const got = asked();
+                  const answered = got ? doppelResponsibilityAnswer(got) : undefined;
+                  return answered ? [...said, answered] : said;
+                };
                 return (
                   <Show
                     when={m().role !== "event"}
@@ -2458,6 +2543,12 @@ export const DoppelChat: Component<{
                                 />
                               )}
                             </For>
+                          ) : workflowAsks(row().slug, m().seq) ? (
+                            <Choices
+                              what={doppelWorkflowAbout(asked()!)}
+                              disabled={doppelWorkflowPending(asked()!.id)}
+                              choices={doppelWorkflowChoices(row().slug, asked()!, setHint)}
+                            />
                           ) : undefined
                         }
                         note={outcomes().length > 0 ? outcomes().join(" ") : undefined}
@@ -2485,6 +2576,11 @@ export const DoppelChat: Component<{
                         <span class="whitespace-pre-wrap break-words">
                           <Inline text={m().text} projects={projects()} />
                         </span>
+                        <Show when={behind() && asked()}>
+                          {(question) => (
+                            <DoppelWorkflowEvidence responsibility={question()} now={now()} />
+                          )}
+                        </Show>
                         <Show when={fixDuty()}>
                           {(ask) => (
                             <>
@@ -2576,7 +2672,37 @@ export const DoppelChat: Component<{
                         />
                       );
                     };
+                    // What a learned responsibility did about this failure: said
+                    // on the job, its actions in the job's menu.
+                    const owned = createMemo(() =>
+                      doppelResponsibilityOfJob(doppelWorkflow(row().slug), job()),
+                    );
+                    const more = () => {
+                      const o = owned();
+                      return o && doppelResponsibilityMenu(o.responsibility).length > 0
+                        ? () => (
+                            <DoppelWorkflowMenuItems
+                              slug={row().slug}
+                              responsibility={o.responsibility}
+                              onHint={setHint}
+                            />
+                          )
+                        : undefined;
+                    };
                     const lineDetail = () => (
+                      <>
+                        <Show when={owned()}>
+                          {(o) => (
+                            <DoppelWorkflowJobNote
+                              responsibility={o().responsibility}
+                              run={o().run}
+                            />
+                          )}
+                        </Show>
+                        {fixDetail()}
+                      </>
+                    );
+                    const fixDetail = () => (
                       <Show when={fixAsk()}>
                         {(ask) => (
                           <>
@@ -2637,6 +2763,7 @@ export const DoppelChat: Component<{
                               onLineAction={onLineAction}
                               lineChoices={lineChoices}
                               lineDetail={lineDetail}
+                              more={more()}
                             />
                           }
                         >
@@ -2656,6 +2783,7 @@ export const DoppelChat: Component<{
                               onLineAction={onLineAction}
                               lineChoices={lineChoices}
                               lineDetail={lineDetail}
+                              more={more()}
                             />
                           )}
                         </Show>
@@ -3051,6 +3179,14 @@ export const DoppelChat: Component<{
                   </li>
                 </Show>
                 <For each={rows().map((r) => r.key)}>{renderRow}</For>
+                {/* Results doppel owns ("get 0.3.0 ready for release"): one
+                    job each that changes in place; mounting only reads them. */}
+                <DoppelOutcomeJobs
+                  projects={shown().map((s) => s.project)}
+                  named={mixed()}
+                  now={now()}
+                  onHint={setHint}
+                />
                 <Show when={outgoingShown()}>
                   {(out) => (
                     <li class="doppel-row mt-3" data-arrived="" data-testid="doppel-outgoing">
