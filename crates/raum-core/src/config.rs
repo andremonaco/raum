@@ -504,6 +504,20 @@ impl LifecycleOverlay {
             WorkStage::Maintain => self.maintain,
         }
     }
+
+    /// Set `stage` here, or with `None` let it inherit.
+    pub fn set(&mut self, stage: WorkStage, level: Option<Level>) {
+        *match stage {
+            WorkStage::Plan => &mut self.plan,
+            WorkStage::Build => &mut self.build,
+            WorkStage::Review => &mut self.review,
+            WorkStage::Test => &mut self.test,
+            WorkStage::Release => &mut self.release,
+            WorkStage::Deploy => &mut self.deploy,
+            WorkStage::Operate => &mut self.operate,
+            WorkStage::Maintain => &mut self.maintain,
+        } = level;
+    }
 }
 
 /// The stronger agent doppel dispatches for research and fixes. Unset
@@ -1091,6 +1105,22 @@ impl DoppelConfig {
             DependabotMerge::Off
         };
         self.lifecycle = Some(levels);
+    }
+
+    /// Set the level of one stage, and nothing else, as a chat edit, its
+    /// replay and its Undo do. Unlike [`Self::set_lifecycle`] no switch
+    /// moves: `research`, `fix`, `observe`, `research_web` and
+    /// `auto_merge_dependabot` are grants of their own, which a stage only
+    /// caps, so raising a stage never gives one back and lowering one never
+    /// takes one away. `None` before the setup ran (there are no levels to
+    /// change); otherwise whether the level changed.
+    pub fn set_stage(&mut self, stage: WorkStage, level: Level) -> Option<bool> {
+        let levels = self.lifecycle.as_mut()?;
+        if levels.level(stage) == level {
+            return Some(false);
+        }
+        levels.set(stage, level);
+        Some(true)
     }
 }
 
@@ -3004,6 +3034,167 @@ mod tests {
         assert_eq!(back.lifecycle, cfg.lifecycle);
         let none: DoppelConfig = toml::from_str("").unwrap();
         assert_eq!(none.lifecycle, None);
+    }
+
+    /// The switches a stage only caps, as one value to compare.
+    fn grants(cfg: &DoppelConfig) -> (Autonomy, Autonomy, Autonomy, bool, DependabotMerge) {
+        (
+            cfg.research,
+            cfg.fix,
+            cfg.observe,
+            cfg.research_web,
+            cfg.auto_merge_dependabot,
+        )
+    }
+
+    /// Every stage, every level, against every value of the independent
+    /// grants: a stage edit changes that stage and nothing else, setting it
+    /// back restores the config exactly, and what is in force never goes
+    /// beyond a grant.
+    #[test]
+    fn a_stage_edit_moves_no_switch() {
+        let autonomies = [Autonomy::Off, Autonomy::Ask, Autonomy::Auto];
+        let ranges = [
+            DependabotMerge::Off,
+            DependabotMerge::Patch,
+            DependabotMerge::Minor,
+        ];
+        let levels = [Level::Tell, Level::Prepare, Level::Handle, Level::Merge];
+        let mut starts = Vec::new();
+        for research in autonomies {
+            for fix in autonomies {
+                for observe in autonomies {
+                    for research_web in [false, true] {
+                        starts.extend(ranges.map(|range| DoppelConfig {
+                            research,
+                            fix,
+                            observe,
+                            research_web,
+                            auto_merge_dependabot: range,
+                            lifecycle: Some(Lifecycle::default()),
+                            ..DoppelConfig::default()
+                        }));
+                    }
+                }
+            }
+        }
+        for start in &starts {
+            for (stage, level) in WorkStage::ALL
+                .into_iter()
+                .flat_map(|s| levels.map(|l| (s, l)))
+            {
+                let mut cfg = start.clone();
+                let was = Lifecycle::default().level(stage);
+                assert_eq!(cfg.set_stage(stage, level), Some(was != level));
+                assert_eq!(grants(&cfg), grants(start), "{stage:?} {level:?}");
+                let mut expected = Lifecycle::default();
+                expected.set(stage, level);
+                assert_eq!(cfg.lifecycle, Some(expected));
+                let live = effective_doppel_config(&cfg, None, None);
+                for s in WorkStage::ALL {
+                    assert!(live.research_for(s) <= start.research);
+                    assert!(live.fix_for(s) <= start.fix);
+                    assert!(!live.pushes_for(s) || start.fix == Autonomy::Auto);
+                }
+                assert!(live.observe <= start.observe);
+                assert!(live.auto_merge_dependabot <= start.auto_merge_dependabot);
+                assert_eq!(live.research_web, start.research_web);
+                // Undo: the level it had, and the config is the one it
+                // started from.
+                cfg.set_stage(stage, was);
+                assert_eq!(&cfg, start, "{stage:?} {level:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_edit_before_the_setup_changes_nothing() {
+        let mut cfg = DoppelConfig {
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
+        let before = cfg.clone();
+        assert_eq!(cfg.set_stage(WorkStage::Release, Level::Handle), None);
+        assert_eq!(cfg, before);
+    }
+
+    /// The failure this setter replaces: fixes revoked after the setup, a
+    /// global stage lowered and set back. Recomputing the switches from the
+    /// levels (the setup's own `set_lifecycle`) gave fixes back and let
+    /// Build push; a stage edit keeps the revocation through both.
+    #[test]
+    fn a_revoked_grant_survives_a_global_stage_edit_and_its_undo() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle::default());
+        cfg.fix = Autonomy::Ask;
+        cfg.research = Autonomy::Off;
+        cfg.observe = Autonomy::Off;
+        cfg.research_web = false;
+        cfg.auto_merge_dependabot = DependabotMerge::Off;
+        let revoked = grants(&cfg);
+        let mut levels = cfg.lifecycle.unwrap();
+        levels.set(WorkStage::Review, Level::Tell);
+        let mut recomputed = cfg.clone();
+        recomputed.set_lifecycle(levels);
+        assert_eq!(recomputed.fix, Autonomy::Auto, "what the setup does");
+        for to in [Level::Tell, Level::Prepare] {
+            assert!(cfg.set_stage(WorkStage::Review, to).is_some());
+            assert_eq!(grants(&cfg), revoked);
+            let live = effective_doppel_config(&cfg, None, None);
+            assert!(!live.pushes_for(WorkStage::Build));
+            assert!(!live.merges_for(WorkStage::Maintain));
+            assert_eq!(live.research_for(WorkStage::Test), Autonomy::Off);
+        }
+        // Through config.toml, as a restart reads it.
+        let back: DoppelConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(grants(&back), revoked);
+        assert!(!effective_doppel_config(&back, None, None).pushes_for(WorkStage::Build));
+    }
+
+    /// A global stage edit reaches the projects that inherit the stage, and
+    /// none of a project's own values: its stages and its grants stay.
+    #[test]
+    fn a_global_stage_edit_keeps_what_a_project_set_itself() {
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let local = overlay(
+            r#"
+            [doppel]
+            fix = "ask"
+            research_web = false
+            auto_merge_dependabot = "off"
+            [doppel.lifecycle]
+            release = "handle"
+            "#,
+        );
+        for (stage, level) in [
+            (WorkStage::Release, Level::Tell),
+            (WorkStage::Test, Level::Merge),
+            (WorkStage::Maintain, Level::Merge),
+            (WorkStage::Build, Level::Tell),
+        ] {
+            let mut edited = global.clone();
+            edited.set_stage(stage, level);
+            let here = effective_doppel_config(&edited, Some(&local), None);
+            let plain = effective_doppel_config(&edited, None, None);
+            assert_eq!(
+                here.level(WorkStage::Release),
+                Some(Level::Handle),
+                "{stage:?}"
+            );
+            assert_eq!(here.fix, Autonomy::Ask);
+            assert!(!here.research_web);
+            assert_eq!(here.auto_merge_dependabot, DependabotMerge::Off);
+            for s in WorkStage::ALL {
+                assert!(!here.pushes_for(s), "{s:?} pushes where fixes ask");
+            }
+            if stage != WorkStage::Release {
+                assert_eq!(here.level(stage), Some(level.min(stage.most())));
+            }
+            // A project with nothing of its own follows every project's.
+            assert_eq!(plain.level(stage), Some(level.min(stage.most())));
+            assert_eq!(plain.fix, Autonomy::Auto);
+        }
     }
 
     #[test]
