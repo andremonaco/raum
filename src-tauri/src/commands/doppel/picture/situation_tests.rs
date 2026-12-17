@@ -65,9 +65,12 @@ fn picture_has_situation_and_next() {
     });
     let cfg = DoppelConfig::default();
     // Before the project's overview only due work would start: nothing next.
-    assert_eq!(situation_view(&ledger, &cfg, &[], NOW, 0).next, None);
+    assert_eq!(
+        situation_view(&ledger, &cfg, &[], NOW, 0, Vec::new()).next,
+        None
+    );
     ledger.understanding.overview.shown_ms = NOW - 2 * DAY_MS;
-    let view = situation_view(&ledger, &cfg, &[], NOW, 0);
+    let view = situation_view(&ledger, &cfg, &[], NOW, 0, Vec::new());
 
     assert_eq!(view.commitments.len(), 1);
     assert_eq!(view.commitments[0].subject, "v2.1.0");
@@ -88,7 +91,7 @@ fn picture_has_situation_and_next() {
     );
 
     // The picture carries it, as the frontend reads it.
-    let picture = picture("p", &ledger, &cfg, &[], NOW, 0);
+    let picture = picture("p", &ledger, &cfg, &[], NOW, 0, Vec::new());
     assert_eq!(picture.situation, view);
     let json = serde_json::to_value(picture).unwrap();
     assert_eq!(json["projectSlug"], "p");
@@ -107,7 +110,7 @@ fn picture_has_situation_and_next() {
         muted: vec!["pull_requests".into()],
         ..DoppelConfig::default()
     };
-    let later = situation_view(&ledger, &muted, &[], NOW + 7 * DAY_MS, 0);
+    let later = situation_view(&ledger, &muted, &[], NOW + 7 * DAY_MS, 0, Vec::new());
     assert_eq!(later.focus, None);
     assert_eq!(later.next, None);
 }

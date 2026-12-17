@@ -16,11 +16,17 @@
 //! Work the developer typed themself (a fix, an investigation, work in
 //! every project, their dependency updates) is their click: committed
 //! with the turn, then started (`start_committed`); what was pasted or
-//! answers outside text asks first.
+//! answers outside text asks first. A result they hand doppel ("get raum
+//! 0.3.0 ready for release by Friday") is read by code alone
+//! (`outcome::read_delegation`), never from the ingestion, and taken on
+//! once: on their own typed order, or their click on the proposed terms.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 
-use raum_core::config::{DependabotMerge, Level, WorkStage};
+use raum_core::config::{
+    DependabotMerge, Level, LifecycleOverlay, WorkStage, effective_doppel_config,
+};
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt, build_ingest_prompt,
     chat_schema, chat_system_prompt, ingest_focus, ingest_schema, offered_commitments,
@@ -33,7 +39,13 @@ use raum_core::doppel::effects::{
     effects_from_ingest, looks_pasted, question_text, receipt_lines, writes_config,
 };
 use raum_core::doppel::knowledge::Probe;
+use raum_core::doppel::origin::Origin;
+use raum_core::doppel::outcome::{
+    self as outcome_rules, Clarify, DelegationInput, DelegationRead, DelegationTerms,
+    MessageAuthor, OutcomeSource, absorbs, read_delegation, version_token,
+};
 use raum_core::doppel::prompt::held_back;
+use raum_core::doppel::store::outcome::OutcomeFilter;
 use raum_core::doppel::understanding::Understanding;
 use raum_core::doppel::{
     DoppelItem, DutyFilter, EscalationMode, IngestState, LogTargetRoute, Rule, Situation,
@@ -53,6 +65,7 @@ use super::{
     set_global_rule, short_reason, skip_text, understanding_lines, unrule_target_present, verify,
     warn, watch,
 };
+use crate::commands::doppel::outcome::{accept_in, reconcile_soon};
 
 /// The most an ingestion run may take.
 pub(super) const INGEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -75,6 +88,11 @@ const NOT_STORED: &str = "That is no longer there.";
 const ALREADY_ANSWERED: &str = "That was already answered.";
 const NOT_OFFERED: &str = "That answer is not offered here.";
 const NOT_FAILED: &str = "Only a message doppel could not read can be sent again.";
+/// After the one question about a result: nothing is pieced together from
+/// several messages.
+const RESTATE: &str = "I take it on once one message says all of it.";
+/// A result asked for where doppel is no longer on.
+const OUTCOME_OFF: &str = "I can't take this on: doppel is not on in this project.";
 
 /// What the developer replied to: one of doppel's rows (`seq`), or a card's
 /// bubble (`item_id`). Older callers send the seq alone.
@@ -176,8 +194,9 @@ pub(super) trait ChatEnv: Clone + Send + Sync + 'static {
         timeout: Duration,
     ) -> impl Future<Output = RunOut> + Send;
     /// Start what an accepted `Start` effect asks for, as the developer's
-    /// own click on the card would. `Err` with the reason when it did not
-    /// start; a run that fails later marks the effect itself
+    /// own click on the card would, or the first read of an outcome the
+    /// message opened. `Err` with the reason when it did not start; a run
+    /// that fails later marks the effect itself
     /// ([`DoppelService::start_failed`]).
     fn start(
         &self,
@@ -252,6 +271,14 @@ impl<R: Runtime> ChatEnv for AppEnv<R> {
                 }
                 Effect::Updates { mode, projects } => {
                     return super::asked::updates(&env.app, &svc, *mode, projects).await;
+                }
+                // An outcome the message opened is read at once.
+                Effect::Outcome {
+                    outcome_id: Some(id),
+                    ..
+                } => {
+                    reconcile_soon(&svc, &env.app, &slug, id);
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -372,6 +399,66 @@ struct IngestPrep {
     /// The duty the row they chose Reply on tells of (no card): what a
     /// verdict on it decides (`work::apply_reply`).
     answered_duty: Option<String>,
+    /// Whose words a result the message may hand doppel is in.
+    delegating: Delegating,
+}
+
+/// Whose words a message is, as a result it may hand doppel reads them
+/// (`outcome::read_delegation`), and whether an order in it waits for the
+/// owner's click all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delegating {
+    author: MessageAuthor,
+    /// It may answer something else: a reply they chose on a row that is
+    /// not doppel's own about a result, or one raum guessed on a duty's or
+    /// a card's row.
+    fail_closed: bool,
+}
+
+/// Whether `e` is the delegated result again as the ingestion read it: a
+/// card (or work in every project) named for it, an aim or a promise of
+/// it, or the release stage's level, which one result never changes.
+fn absorbed(e: &Effect, terms: &DelegationTerms) -> bool {
+    match e {
+        Effect::Task { title, .. } | Effect::Tasks { title, .. } => absorbs(terms, title),
+        Effect::Focus { text, .. } | Effect::Promise { text, .. } => absorbs(terms, text),
+        Effect::Stage { stage, .. } => *stage == WorkStage::Release,
+        _ => false,
+    }
+}
+
+/// Leave out what [`absorbed`] says is the result again, and the start
+/// that would have worked on a card left out, so the same order never
+/// starts twice.
+fn absorb(effects: &mut Vec<MessageEffect>, terms: &DelegationTerms) {
+    let mut kept = Vec::with_capacity(effects.len());
+    let mut after_dropped_task = false;
+    for e in std::mem::take(effects) {
+        let its_start = after_dropped_task
+            && matches!(&e.effect, Effect::Start { item_id, .. } if item_id.is_empty());
+        after_dropped_task = false;
+        if its_start {
+            continue;
+        }
+        if absorbed(&e.effect, terms) {
+            after_dropped_task = matches!(e.effect, Effect::Task { .. });
+            continue;
+        }
+        kept.push(e);
+    }
+    *effects = kept;
+}
+
+/// The checkout of project `slug` while doppel is on there: where an
+/// outcome reads how the project proposes a release.
+fn outcome_root<E: ChatEnv>(env: &E, slug: &str) -> Option<PathBuf> {
+    env.with_state(|state| {
+        let store = state.config_store.lock().ok()?;
+        let project = store.effective_project(slug).ok().flatten()?;
+        crate::commands::doppel::config_for_project(&store, slug)
+            .enabled
+            .then_some(project.root_path)
+    })
 }
 
 /// What the answering run was shown, kept for applying its answer.
@@ -505,11 +592,96 @@ pub(super) fn take_back(
     }
 }
 
+/// A grant a stage's level needs and the developer has not given. A stage
+/// only caps these; a chat message never gives one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// Investigating on its own.
+    Research,
+    /// Starting (and so pushing) a fix on its own.
+    Fix,
+    /// A range of Dependabot updates it may merge.
+    UpdateRange,
+}
+
+/// What keeps `level` for `stage` from meaning what it says, in `would`:
+/// the settings in force once the level is set. Telling needs nothing.
+fn missing_grant(would: &DoppelConfig, stage: WorkStage, level: Level) -> Option<Missing> {
+    if level == Level::Tell {
+        return None;
+    }
+    if level == Level::Prepare && would.research_for(stage) != Autonomy::Auto {
+        return Some(Missing::Research);
+    }
+    let fixes = match level {
+        Level::Tell => true,
+        Level::Prepare => !stage.can_be_handled() || would.fix_for(stage) == Autonomy::Auto,
+        Level::Handle => would.pushes_for(stage),
+        Level::Merge => would.merges_for(stage),
+    };
+    if !fixes {
+        return Some(Missing::Fix);
+    }
+    let range = level == Level::Merge
+        && stage == WorkStage::Maintain
+        && would.auto_merge_dependabot == DependabotMerge::Off;
+    range.then_some(Missing::UpdateRange)
+}
+
+/// Why a stage was not raised in `place` (a project's name, or "all
+/// projects"): the grant it would need, which no message gives.
+fn missing_note(missing: Missing, stage: WorkStage, place: &str) -> String {
+    let work = stage.work();
+    match missing {
+        Missing::Research => format!(
+            "Not changed: in {place} I ask before every investigation, so I could not take \
+             {work} further. Investigating on my own is a permission of its own, and a message \
+             does not give it."
+        ),
+        Missing::Fix => format!(
+            "Not changed: in {place} I ask before every fix, so I could not take {work} \
+             further. Starting fixes on my own is a permission of its own, and a message does \
+             not give it."
+        ),
+        Missing::UpdateRange => format!(
+            "Not changed: in {place} no Dependabot update is in a range I may merge, so I could \
+             not merge {work}. That range is a permission of its own, and a message does not \
+             give it."
+        ),
+    }
+}
+
+/// What project `slug` would have in force with its own `stage` set to
+/// `level`: its files read as they are, that one stage changed in its own.
+fn project_with_stage(
+    store: &ConfigStore,
+    global: &DoppelConfig,
+    slug: &str,
+    stage: WorkStage,
+    level: Level,
+) -> DoppelConfig {
+    let project = store.read_project(slug).ok().flatten();
+    let repo = project
+        .as_ref()
+        .and_then(|p| store.read_raum_toml(&p.root_path).ok().flatten())
+        .and_then(|r| r.doppel);
+    let mut local = project.and_then(|p| p.doppel).unwrap_or_default();
+    local
+        .lifecycle
+        .get_or_insert_with(LifecycleOverlay::default)
+        .set(stage, Some(level));
+    effective_doppel_config(global, Some(&local), repo.as_ref())
+}
+
 /// Fill in what a stage the developer set in the chat owes the config:
 /// here, the project's own `[doppel.lifecycle]`; for every project, the
-/// levels the setup saved. Before the setup ran nothing is changed: a
-/// stage alone would claim more than the switches let doppel do. A level
-/// already in force writes nothing.
+/// levels the setup saved, that one stage alone
+/// ([`DoppelConfig::set_stage`]). Before the setup ran nothing is changed:
+/// a stage alone would claim more than the switches let doppel do. A level
+/// already in force writes nothing. A higher level never brings a grant
+/// with it: where it would need one the developer has not given
+/// (investigating or fixing on its own, a range of updates to merge), the
+/// stage and the grants stay as they are and the receipt says why.
 pub(super) fn set_stage(
     store: &ConfigStore,
     slug: &str,
@@ -529,9 +701,23 @@ pub(super) fn set_stage(
         e.note = Some(effects::NO_SETUP.to_string());
         return;
     };
+    let refuse = |e: &mut MessageEffect, note: String| {
+        e.state = EffectState::Refused;
+        e.note = Some(note);
+    };
+    let raises = |from: Option<Level>| Some(level.min(stage.most())) > from;
     match scope {
         MessageScope::All => {
             if levels.level(stage) == level {
+                return;
+            }
+            let mut would = global.clone();
+            would.set_stage(stage, level);
+            let would = effective_doppel_config(&would, None, None);
+            if raises(Some(levels.level(stage).min(stage.most())))
+                && let Some(missing) = missing_grant(&would, stage, level)
+            {
+                refuse(e, missing_note(missing, stage, "all projects"));
                 return;
             }
             e.before = Some(effects::location(
@@ -546,45 +732,41 @@ pub(super) fn set_stage(
             if current.level(stage) == Some(level) {
                 return;
             }
-            // What this project would do with it: a stage here cannot lift
-            // what the switches in force hold back (asking before every
-            // fix, after "ask me before you fix anything").
-            let mut would = current.clone();
-            let mut set = would.lifecycle.unwrap_or(levels);
-            set.set(stage, level);
-            would.lifecycle = Some(set);
-            // Merging Dependabot updates is a switch for every project: a
+            // Merging Dependabot updates starts for every project: a
             // project's stage never turns it on. Read from every project's
             // own setting, not this one's: a revert may have held this
             // project back, and its own words take it up again.
-            if level == Level::Merge
-                && stage == WorkStage::Maintain
-                && (global.auto_merge_dependabot == DependabotMerge::Off
-                    || levels.maintain != Level::Merge)
-            {
-                e.state = EffectState::Refused;
-                e.note = Some(format!(
+            if level == Level::Merge && stage == WorkStage::Maintain {
+                let start = format!(
                     "Not changed: I merge Dependabot updates in no project now, so I could not \
-                     start in {project} alone. Say it for all projects to change both."
-                ));
-                return;
-            }
-            let held = match level {
-                Level::Tell => false,
-                Level::Prepare => {
-                    would.research_for(stage) != Autonomy::Auto
-                        || (stage.can_be_handled() && would.fix_for(stage) != Autonomy::Auto)
+                     start in {project} alone."
+                );
+                if global.auto_merge_dependabot == DependabotMerge::Off {
+                    refuse(
+                        e,
+                        format!(
+                            "{start} The range of updates I may merge is a permission of its \
+                             own, and a message does not give it."
+                        ),
+                    );
+                    return;
                 }
-                Level::Handle => !would.pushes_for(stage),
-                Level::Merge => !would.merges_for(stage),
-            };
-            if held {
-                e.state = EffectState::Refused;
-                e.note = Some(format!(
-                    "Not changed: in {project} I ask before every fix, so I could not take \
-                     {} further there. Say it for all projects to change both.",
-                    stage.work()
-                ));
+                if levels.maintain != Level::Merge {
+                    refuse(
+                        e,
+                        format!("{start} Say it for all projects, with @all, to change that."),
+                    );
+                    return;
+                }
+            }
+            // What this project would do with it: a stage here cannot lift
+            // what the grants in force hold back (asking before every fix,
+            // after "ask me before you fix anything").
+            let would = project_with_stage(store, &global, slug, stage, level);
+            if raises(current.level(stage))
+                && let Some(missing) = missing_grant(&would, stage, level)
+            {
+                refuse(e, missing_note(missing, stage, project));
                 return;
             }
             let own = own_stage(store, slug, stage);
@@ -1098,6 +1280,7 @@ impl DoppelService {
         )
         .ok_or_else(|| skip_text(RunSkip::NoHarness).to_string())?;
         let card_is_none = card.is_none();
+        let delegating = self.delegating(slug, message, answered.as_ref(), card.as_ref());
         let prep = IngestPrep {
             harness,
             model: spec.model.clone(),
@@ -1114,6 +1297,7 @@ impl DoppelService {
             understanding,
             probes,
             answered_duty: answered_duty.filter(|_| card_is_none).map(|d| d.id),
+            delegating,
         };
         Ok((
             Job {
@@ -1187,13 +1371,16 @@ impl DoppelService {
         };
         let result = effects_from_ingest(&ops, &facts, now);
         let mut effects = result.effects;
+        // A result it hands doppel is answered by code alone: the receipt,
+        // the one question or the terms to confirm, and no answering run.
+        let delegated = self.delegate(env, slug, message, &prep, &mut effects, now);
         if let Some(duty_id) = &prep.answered_duty {
             self.decide_duty(slug, duty_id, &message.text, &mut effects, now);
         }
         env.with_state(|state| {
             owe_config(&state.config_store, slug, &prep.project_name, &mut effects);
         });
-        let state = if result.wants_reply || effects.is_empty() {
+        let state = if (result.wants_reply && !delegated) || effects.is_empty() {
             IngestState::Answering
         } else {
             IngestState::Done
@@ -1361,6 +1548,247 @@ impl DoppelService {
         }
     }
 
+    /// Whose words message `message` is, for [`Self::delegate`]. A reply
+    /// they chose on a duty's or a card's row is no order (a reply never
+    /// starts a result); pasted or quoted text, or a reply to text written
+    /// outside the team, only proposes terms. Any other reply waits for
+    /// their click as well, except one they chose on doppel's own row about
+    /// a result (its one question): there a message that says the whole
+    /// order again is their order.
+    fn delegating(
+        &self,
+        slug: &str,
+        message: &ThreadMessage,
+        answered: Option<&ThreadMessage>,
+        card: Option<&DoppelItem>,
+    ) -> Delegating {
+        let explicit = message.reply_certainty == Some(ReplyCertainty::Explicit);
+        let on_duty = message.item_id.is_some()
+            || card.is_some()
+            || answered.is_some_and(|a| a.duty_id.is_some());
+        // Quoted lines are someone else's words, as pasted text is.
+        let quoted = message
+            .text
+            .lines()
+            .any(|l| l.trim_start().starts_with('>'));
+        let author = if explicit && on_duty {
+            MessageAuthor::DutyReply
+        } else if looks_pasted(&message.text) || quoted {
+            MessageAuthor::Pasted
+        } else if card.is_some_and(|c| c.outside_input) {
+            MessageAuthor::ReplyToOutside
+        } else {
+            MessageAuthor::Typed
+        };
+        let replied = message.reply_to.is_some() || message.item_id.is_some();
+        let restates = explicit && answered.is_some_and(|a| self.tells_of_outcome(slug, a));
+        Delegating {
+            author,
+            fail_closed: replied && !restates && (explicit || on_duty),
+        }
+    }
+
+    /// Is `row` doppel's own row about a result a message handed it: the
+    /// receipt, the one question, or the terms it proposed?
+    fn tells_of_outcome(&self, slug: &str, row: &ThreadMessage) -> bool {
+        row.role == ThreadRole::Doppel
+            && row.reply_to.is_some_and(|seq| {
+                self.store.effects_for(slug, seq).iter().any(|e| {
+                    e.receipt_seq == Some(row.seq) && matches!(e.effect, Effect::Outcome { .. })
+                })
+            })
+    }
+
+    /// The result message `message` hands doppel, read by code alone
+    /// (`outcome::read_delegation`), as one [`Effect::Outcome`] after what
+    /// else the ingestion read, which loses what is that result again
+    /// ([`absorb`]). The owner's own typed order, when it is all the
+    /// message asks, is taken on at once ([`Self::take_on`], before the
+    /// turn's commit, once per message); proposed terms wait for their
+    /// click; a missing project, version or day gets the one question; a
+    /// result for another project is sent to its own chat; a goal doppel
+    /// cannot own yet gets the alternative, when nothing else was read.
+    /// `true` when such an effect answers the message.
+    fn delegate<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        message: &ThreadMessage,
+        prep: &IngestPrep,
+        effects: &mut Vec<MessageEffect>,
+        now: u64,
+    ) -> bool {
+        let here = ProjectRef {
+            slug: slug.to_string(),
+            name: prep.project_name.clone(),
+        };
+        let read = read_delegation(&DelegationInput {
+            text: &message.text,
+            author: prep.delegating.author,
+            project: (message.scope == MessageScope::Project).then_some(&here),
+            projects: &prep.projects,
+            // The day it says is the one it meant when it was sent.
+            now_ms: if message.at_ms == 0 {
+                now
+            } else {
+                message.at_ms
+            },
+            utc_offset_minutes: prep.offset_min,
+        });
+        let ordered = matches!(read, DelegationRead::Accept(_));
+        let outcome = |terms| Effect::Outcome {
+            terms,
+            outcome_id: None,
+        };
+        let effect = match read {
+            DelegationRead::NotOne(_) => return false,
+            DelegationRead::Unsupported(_) if !effects.is_empty() => return false,
+            DelegationRead::Unsupported(alternative) => MessageEffect::refused(
+                message.seq,
+                outcome(DelegationTerms::default()),
+                alternative,
+                now,
+            ),
+            DelegationRead::Clarify(clarify) => {
+                let version = message
+                    .text
+                    .split_whitespace()
+                    .find_map(version_token)
+                    .unwrap_or_default();
+                absorb(
+                    effects,
+                    &DelegationTerms {
+                        version,
+                        ..DelegationTerms::default()
+                    },
+                );
+                let question = format!("{} {RESTATE}", clarify.question());
+                MessageEffect::refused(
+                    message.seq,
+                    outcome(DelegationTerms::default()),
+                    question,
+                    now,
+                )
+            }
+            DelegationRead::Accept(terms) | DelegationRead::Confirm(terms) => {
+                absorb(effects, &terms);
+                // It asks more than the result: each part as its own rules
+                // say, and the result waits for their click.
+                let mixed = effects
+                    .iter()
+                    .any(|e| matches!(e.state, EffectState::Applied | EffectState::Awaiting));
+                let elsewhere = (terms.project_slug != slug).then(|| terms.project_name.clone());
+                let mut e =
+                    MessageEffect::new(message.seq, outcome(terms), EffectState::Awaiting, now);
+                if let Some(name) = elsewhere {
+                    e.state = EffectState::Refused;
+                    e.note = Some(format!(
+                        "Say this in {name}'s own chat: I keep a result with its project."
+                    ));
+                } else if ordered && !prep.delegating.fail_closed && !mixed {
+                    let root = outcome_root(env, slug);
+                    self.take_on(&mut e, slug, root.as_deref(), MessageAuthor::Typed, now);
+                }
+                e
+            }
+        };
+        effects.push(effect);
+        for (ord, e) in effects.iter_mut().enumerate() {
+            e.ord = u32::try_from(ord).unwrap_or(u32::MAX);
+            e.message_seq = message.seq;
+            e.asked = e.state == EffectState::Awaiting;
+        }
+        true
+    }
+
+    /// Take on the terms of outcome effect `e` (`outcome::accept_in`): it
+    /// becomes `Applied`, with the receipt code made from the record as its
+    /// note and the outcome it opened, or `Refused` with why not. Nothing
+    /// is granted: every preparation still passes the project's settings,
+    /// the budget and the pace.
+    fn take_on(
+        &self,
+        e: &mut MessageEffect,
+        slug: &str,
+        root: Option<&Path>,
+        author: MessageAuthor,
+        now: u64,
+    ) {
+        let seq = e.message_seq;
+        let Effect::Outcome { terms, outcome_id } = &mut e.effect else {
+            return;
+        };
+        let (state, note, opened) = self.accept_terms(slug, root, terms, seq, author, now);
+        *outcome_id = opened;
+        e.state = state;
+        e.note = Some(note);
+        e.updated_at_ms = now;
+    }
+
+    /// [`Self::take_on`]'s answer: the effect's state, its note, and the
+    /// outcome message `seq` opened. A message opens one outcome once: a
+    /// replay (its turn, or the click, cut short before its commit) finds
+    /// the one it opened and gives its receipt again.
+    fn accept_terms(
+        &self,
+        slug: &str,
+        root: Option<&Path>,
+        terms: &DelegationTerms,
+        seq: u64,
+        author: MessageAuthor,
+        now: u64,
+    ) -> (EffectState, String, Option<String>) {
+        if let Some(due) = terms.due.as_ref().filter(|d| d.due_ms < now) {
+            let question = Clarify::Date(due.said.clone()).question();
+            return (EffectState::Refused, question, None);
+        }
+        let Some(root) = root else {
+            return (EffectState::Refused, OUTCOME_OFF.to_string(), None);
+        };
+        if let Some(o) = self
+            .store
+            .outcomes(slug, OutcomeFilter::All)
+            .into_iter()
+            .find(|o| o.source.message_seq == Some(seq))
+        {
+            return (
+                EffectState::Applied,
+                outcome_rules::receipt(&o, now),
+                Some(o.id),
+            );
+        }
+        let source = OutcomeSource {
+            message_seq: Some(seq),
+            origin: if author == MessageAuthor::Confirmed {
+                Origin::DeveloperClick
+            } else {
+                Origin::DeveloperTyped
+            },
+            author,
+            said: terms.said.clone(),
+            at_ms: now,
+        };
+        match accept_in(self.store(), slug, Some(root), terms.clone(), source, now) {
+            Ok(reply) if reply.opened.is_some() => (EffectState::Applied, reply.text, reply.opened),
+            // The same result is open already: it keeps this order too.
+            Ok(reply)
+                if self
+                    .store
+                    .outcomes(slug, OutcomeFilter::Live)
+                    .iter()
+                    .any(|o| o.terms.version == terms.version) =>
+            {
+                (EffectState::Applied, reply.text, None)
+            }
+            Ok(reply) => (EffectState::Refused, reply.text, None),
+            Err(why) => (
+                EffectState::Refused,
+                format!("I can't take this on: {why}."),
+                None,
+            ),
+        }
+    }
+
     /// The ingestion did not run, or failed: say so under the message, which
     /// becomes `Failed` (Send again), in one commit with the run's record.
     /// A run that failed is answered anyway; one that never ran is not.
@@ -1512,24 +1940,13 @@ impl DoppelService {
         let held = held_back(&ledger);
         // What learned mutes hold back is outside text too.
         let outside = outside_input(&cfg, &ledger, std::iter::empty()) || !held.is_empty();
-        let mut allowed: Vec<String> = Capability::ALL
-            .into_iter()
-            .filter(|c| c.of(&cfg) == Autonomy::Auto)
-            .map(|c| c.key().to_string())
-            .collect();
-        // What the setup said, so "what do you handle?" has its answer.
-        if let Some(levels) = cfg.lifecycle {
-            let stages: Vec<String> = WorkStage::ALL
-                .into_iter()
-                .map(|s| format!("{} {}", s.work(), levels.level(s).as_str()))
-                .collect();
-            allowed.push(format!(
-                "and by stage of the developer's work (tell: only tell them; prepare: get it \
-                 ready, they decide; handle: do it end to end; they change one by saying so \
-                 here): {}",
-                stages.join(", ")
-            ));
-        }
+        // What doppel does on its own here, stage by stage, and why not
+        // where it does not: the decisions its automatic steps read now
+        // (`policy::now`), so "what do you handle?" cannot claim more.
+        let allowed = env
+            .with_state(|state| crate::commands::doppel::policy::now(state, self, slug))
+            .view()
+            .lines();
         let on_its_own: Vec<&str> = allowed.iter().map(String::as_str).collect();
         let strong_left = runs_today(&ledger, true) < cfg.daily_strong_cap as usize;
         let base = ObserverContext {
@@ -1580,7 +1997,13 @@ impl DoppelService {
             };
             recorded_lines(&effects, &project.name, title_of, offset_min)
         };
-        let prompt = build_chat_prompt(&base, &context, message.scope, &recorded, &held);
+        let mut prompt = build_chat_prompt(&base, &context, message.scope, &recorded, &held);
+        if let Some(detail) =
+            super::super::workflow::reply_directive(self.store(), slug, &cfg, &ledger, now)
+        {
+            prompt.push('\n');
+            prompt.push_str(detail);
+        }
         let scratch = self.run_dir(slug);
         let spec = headless_spec(
             harness,
@@ -1988,6 +2411,9 @@ impl DoppelService {
                 ..ThreadMessage::default()
             });
         let offset_min = watch::local_utc_offset() / 60;
+        // Read before the io lock, as every config read is.
+        let delegated = matches!(effect.effect, Effect::Outcome { .. });
+        let root = delegated.then(|| outcome_root(env, slug)).flatten();
         let written = {
             let _io = self.inner.io.lock();
             match self.store.effect_by_id(slug, id) {
@@ -1999,6 +2425,12 @@ impl DoppelService {
             let before = ledger.clone();
             ledger.tick(now);
             if choice != Choice::Decline {
+                // Their click on exactly the proposed terms: taken on under
+                // the lock, so a second click finds it answered.
+                if delegated {
+                    let author = MessageAuthor::Confirmed;
+                    self.take_on(&mut effect, slug, root.as_deref(), author, now);
+                }
                 let ctx = ApplyCtx {
                     message: &message,
                     clicked: true,

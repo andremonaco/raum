@@ -40,6 +40,7 @@ use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::look::{
     LookInput, drop_unoffered, fill_from_inputs, followed_on_a_claim, look_schema,
 };
+use raum_core::doppel::policy::{Action, Approval, Subject};
 use raum_core::doppel::prompt::{
     OutsideContext, build_outside_prompt, look_inputs_of, outside_spec,
 };
@@ -1763,34 +1764,71 @@ impl DoppelService {
         if !global.enabled || project.hidden || project.root_path != root {
             return None;
         }
-        let repo = store.read_raum_toml(root).ok()?.and_then(|r| r.doppel);
+        // A committed `.raum.toml` that cannot be read holds the merge.
+        let repo = super::publish::current_overlay(store, root).ok()?;
         let cfg = resolve_doppel_config(&global, project.doppel.as_ref(), repo.as_ref()).0;
         let ledger = self.store.try_load_ledger(slug).ok()?;
         Some(dependabot_policy(&cfg, &ledger))
     }
 
     /// Whether doppel still handles maintenance in `slug` (the setup's level
-    /// for it, a merge policy in force), read fresh: checked again right
-    /// before anything is asked of GitHub.
+    /// for it, a merge policy in force, the shared decision on it:
+    /// [`Self::maintains_now`]), read fresh: checked again right before
+    /// anything is asked of GitHub.
     fn handles_maintenance(&self, store: &ConfigStore, slug: &str, root: &Path) -> bool {
         self.fresh(store, slug, root).is_some_and(|(cfg, ledger)| {
             cfg.level(WorkStage::Maintain) == Some(Level::Merge)
                 && dependabot_policy(&cfg, &ledger) != DependabotMerge::Off
-        })
+        }) && self.maintains_now(store, slug)
     }
 
-    /// Whether doppel may merge the pull request of fix `item_id` in
-    /// `slug`, read fresh (`publish::merge_refusal`): checked again right
-    /// before the merge is asked of GitHub.
-    fn may_merge_fix(&self, store: &ConfigStore, slug: &str, root: &Path, item_id: &str) -> bool {
+    /// The shared decision on maintaining Dependabot updates in `slug` on
+    /// its own (`policy::decide`, `Action::MergeUpdates`: the merges, the
+    /// groups they go in, the rebases and re-runs asked for them), on
+    /// everything as read now: each settings file and every key in it that
+    /// decides this, the ledger. Asked beside `dependabot_policy`,
+    /// `watch::can_auto_merge` and `publish::update_merge_refusal`, never
+    /// instead of them.
+    fn maintains_now(&self, store: &ConfigStore, slug: &str) -> bool {
+        // No fix worker takes part in maintaining updates.
+        let now = super::policy::read_in(store, self, slug, false);
+        now.decide(Action::MergeUpdates, &Subject::stage(WorkStage::Maintain))
+            .automatic()
+    }
+
+    /// [`Self::maintains_now`] from the app's state.
+    fn maintains<R: Runtime>(&self, app: &AppHandle<R>, slug: &str) -> bool {
+        let state = app.state::<AppHandleState>();
+        state
+            .config_store
+            .lock()
+            .is_ok_and(|store| self.maintains_now(&store, slug))
+    }
+
+    /// Whether doppel may merge exactly `target`, the pull request it
+    /// selected for one of its own fixes in `slug`, read fresh
+    /// (`publish::merge_decision`, an approval of that target only): checked
+    /// again right before the merge is asked of GitHub. A fix that is gone,
+    /// a project that moved, a `.raum.toml` that cannot be read or another
+    /// pull request in its place sends nothing. The shared decision on the
+    /// merge (`publish::policy_hold`) must let it go on its own as well.
+    pub(super) fn may_merge_fix(
+        &self,
+        store: &ConfigStore,
+        slug: &str,
+        root: &Path,
+        target: &super::publish::MergeTarget,
+    ) -> bool {
         self.fresh(store, slug, root).is_some_and(|(cfg, ledger)| {
-            super::publish::merge_refusal(&cfg, &ledger, item_id, now_ms()).is_none()
-        })
+            super::publish::merge_decision(&cfg, &ledger, target, now_ms())
+                .is_ok_and(|approved| approved.target() == target)
+        }) && super::publish::policy_hold(store, self, slug, &target.item_id, Action::MergeFix)
+            .is_none()
     }
 
     /// The configuration in force for `slug` and its ledger, read now;
-    /// `None` while doppel is off, the project hidden or moved, or either
-    /// cannot be read.
+    /// `None` while doppel is off, the project hidden, moved or gone, its
+    /// committed `.raum.toml` there but unreadable, or either cannot be read.
     fn fresh(
         &self,
         store: &ConfigStore,
@@ -1803,11 +1841,7 @@ impl DoppelService {
         if !global.enabled || project.hidden || project.root_path != root {
             return None;
         }
-        let repo = store
-            .read_raum_toml(root)
-            .ok()
-            .flatten()
-            .and_then(|r| r.doppel);
+        let repo = super::publish::current_overlay(store, root).ok()?;
         let cfg = resolve_doppel_config(&global, project.doppel.as_ref(), repo.as_ref()).0;
         let ledger = self.store.try_load_ledger(slug).ok()?;
         Some((cfg, ledger))
@@ -1824,31 +1858,115 @@ impl DoppelService {
         root: &Path,
         cfg: &DoppelConfig,
     ) {
+        let state = app.state::<AppHandleState>();
+        let github = super::publish::AppEnv;
+        self.merge_own_fix_with(&github, &state.config_store, slug, root, cfg)
+            .await;
+    }
+
+    /// [`Self::merge_own_fix`] through `github`, with the configuration in
+    /// `config`: GitHub is asked to merge the pull request selected now only
+    /// if [`Self::may_merge_fix`] still approves exactly it right before the
+    /// call.
+    ///
+    /// The merge is one attempt per card, pull request and head
+    /// (`delegation::publication`), launched when that final check approves
+    /// it and settled by GitHub's answer: verified when it confirms the
+    /// merge, cancelled when it was never asked, and uncertain when it did
+    /// not confirm or raum stopped while it waited. Nothing merges again
+    /// over an uncertain one: the card settles it once the poll shows the
+    /// pull request merged at exactly that head, or closed. Until then it
+    /// counts toward the day's cap.
+    pub(super) async fn merge_own_fix_with(
+        &self,
+        github: &impl super::publish::MergeEnv,
+        config: &Mutex<ConfigStore>,
+        slug: &str,
+        root: &Path,
+        cfg: &DoppelConfig,
+    ) {
+        use super::delegation::publication::{self, Publication};
+        use raum_core::doppel::store::delegation::{AttemptState, Evidence};
         let ledger = self.ledger(slug);
-        let Some(id) = super::publish::mergeable_fixes(cfg, &ledger, now_ms())
+        publication::reconcile_merges(&self.store, slug, &ledger, now_ms());
+        let Some(target) = super::publish::mergeable_fixes(cfg, &ledger, now_ms())
             .into_iter()
             .next()
         else {
             return;
         };
-        let Some(item) = ledger.items.iter().find(|i| i.id == id) else {
+        let Some(item) = ledger.items.iter().find(|i| i.id == target.item_id) else {
             return;
         };
         let Some(pr) = item.pr.clone() else {
             return;
         };
-        let head = pr.head_sha.clone().unwrap_or_default();
-        let state = app.state::<AppHandleState>();
-        let allowed = || {
-            state
-                .config_store
-                .lock()
-                .is_ok_and(|store| self.may_merge_fix(&store, slug, root, &id))
-        };
-        match crate::commands::github::merge_own_fix(root, pr.number, &pr.url, &head, allowed).await
+        let id = target.item_id.clone();
+        let since = now_ms().saturating_sub(raum_core::doppel::tally::DAY_MS);
+        if publication::merges_launched_since(&self.store, slug, since)
+            >= super::publish::OWN_MERGES_PER_DAY
         {
-            Ok(DependabotMergeOutcome::Waiting) => {}
+            info!(
+                project = slug,
+                pr = pr.number,
+                "doppel: the day's merges are launched"
+            );
+            return;
+        }
+        let repository = super::delegation::repository_of(root);
+        let claimed = publication::claim_merge(
+            &self.store,
+            slug,
+            repository.clone(),
+            &id,
+            target.number,
+            &target.head,
+            now_ms(),
+        );
+        let claim = match claimed {
+            Publication::Start(claim) => Mutex::new(*claim),
+            other => {
+                info!(
+                    project = slug,
+                    pr = pr.number,
+                    ?other,
+                    "doppel: merge not claimed"
+                );
+                return;
+            }
+        };
+        let evidence = Evidence {
+            pr: Some(target.number),
+            commit: Some(target.head.clone()),
+            ..Evidence::default()
+        };
+        let allowed = || {
+            config
+                .lock()
+                .is_ok_and(|store| self.may_merge_fix(&store, slug, root, &target))
+                && publication::launch(
+                    &mut claim
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &repository,
+                    &evidence,
+                    now_ms(),
+                )
+        };
+        let merged = github.merge_fix(root, &target, allowed).await;
+        let claim = Some(
+            claim
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        match merged {
+            Ok(DependabotMergeOutcome::Waiting) => {
+                let note = "GitHub was not asked: the last check held it";
+                publication::finish(claim, AttemptState::Cancelled, note, now_ms());
+            }
             Ok(DependabotMergeOutcome::Merged) => {
+                let note = "GitHub merged it at exactly its head";
+                publication::finish(claim, AttemptState::Verified, note, now_ms());
                 info!(project = slug, pr = pr.number, item = %id, "doppel: merged its own fix");
                 let title = redact_text(pr.title.as_deref().unwrap_or(&item.title));
                 let url = redact_text(&pr.url);
@@ -1877,6 +1995,8 @@ impl DoppelService {
                 self.tell_merge(slug, line, vec![pr.number]);
             }
             Err(e) => {
+                let note = "GitHub did not confirm it; whether it merged is not known";
+                publication::finish(claim, AttemptState::Uncertain, note, now_ms());
                 warn!(project = slug, pr = pr.number, error = %e, "doppel: merging its own fix failed");
             }
         }
@@ -2142,9 +2262,13 @@ impl DoppelService {
             );
         }
 
+        // The watches polled, the shared decision on maintaining updates is
+        // read again, beside the merge range read when the beat began; each
+        // write to GitHub reads both once more.
+        let maintaining = merging && self.maintains(app, slug);
         // Dependabot updates: two or more go into one pull request that is
         // checked and merged together (`service::updates`).
-        let grouped = if merging {
+        let grouped = if maintaining {
             self.merge_updates(app, slug, root, &report.dependabot, merge_policy, manual)
                 .await
         } else {
@@ -2153,7 +2277,7 @@ impl DoppelService {
         // Maintenance the developer let doppel handle: it asks Dependabot to
         // rebase what conflicts and re-runs what failed, once per head, for
         // the updates it would merge once green.
-        if merging && cfg.level(WorkStage::Maintain) == Some(Level::Merge) {
+        if maintaining && cfg.level(WorkStage::Maintain) == Some(Level::Merge) {
             report.asked = self
                 .nudge_updates(app, slug, root, &report.dependabot, merge_policy)
                 .await;
@@ -2175,6 +2299,12 @@ impl DoppelService {
                 self.begin_activity(app, slug, ActivityKind::Probing, None, None, !manual)
             });
             for probe in probes {
+                // Each read again right before it runs: what the owner
+                // answered on exactly that check, the settings and the
+                // project's switch as they are now.
+                if !self.may_probe(app, slug, &probe.id) {
+                    continue;
+                }
                 if let Some(activity) = &activity {
                     activity.set_detail(Some(probe.command.clone()));
                 }
@@ -2300,6 +2430,9 @@ impl DoppelService {
     /// from text a stranger can write (an issue) — that would let anyone
     /// who can open an issue hand a coding agent its instructions.
     pub(super) fn may_auto_fix(&self, slug: &str, item_id: &str) -> bool {
+        if super::workflow::holds_fix(self.store(), slug, item_id) {
+            return false;
+        }
         let ledger = self.ledger(slug);
         let since = now_ms().saturating_sub(DAY_MS);
         // In flight until its pull request is settled: a session that
@@ -3438,6 +3571,37 @@ impl DoppelService {
         {
             return Err(RunSkip::AlreadyRunning);
         }
+        // The picker's look is one attempt of its turn, reserved and checked
+        // again right before it runs (`delegation::picked`).
+        let picked = match plan.selection.clone() {
+            Some(selection) => {
+                let (svc, handle, owned, run) =
+                    (self.clone(), app.clone(), slug.to_string(), run_id.clone());
+                let claimed = tauri::async_runtime::spawn_blocking(move || {
+                    let state: tauri::State<'_, AppHandleState> = handle.state();
+                    super::delegation::picked::claim_look(
+                        &svc,
+                        &state,
+                        &owned,
+                        &selection,
+                        &run,
+                        now_ms(),
+                    )
+                })
+                .await
+                .unwrap_or(Err(RunSkip::AlreadyRunning));
+                match claimed {
+                    Ok(claim) => Some(claim),
+                    Err(skip) => {
+                        if let Ok(mut r) = self.inner.running.lock() {
+                            r.remove(slug);
+                        }
+                        return Err(skip);
+                    }
+                }
+            }
+            None => None,
+        };
         if let Ok(mut m) = self.inner.last_run_at.lock() {
             m.insert(slug.to_string(), Instant::now());
         }
@@ -3518,12 +3682,23 @@ impl DoppelService {
                 .with_followed(followed),
         };
         let (svc, owned) = (self.clone(), slug.to_string());
+        let (cost, came_back) = (super::delegation::run_cost(&record), result.is_ok());
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let mut outcome = Outcome::default();
             svc.mutate(&owned, |ledger, now| {
                 outcome = applying.apply(ledger, now, &owned, &result, record).0;
                 true
             });
+            // After its run is recorded: a quit in between leaves the run,
+            // which the next start adopts (`runtime::recover_attempts`).
+            if let Some(attempt) = picked {
+                let note = if came_back {
+                    "its answer was applied"
+                } else {
+                    "the look failed"
+                };
+                super::delegation::picked::settle(attempt, came_back, note, cost);
+            }
             outcome
         })
         .await
@@ -3614,6 +3789,23 @@ impl DoppelService {
         what: Research,
         manual: bool,
     ) -> Result<(), RunSkip> {
+        self.research_from(app, slug, what, manual, None).await
+    }
+
+    /// [`Self::research`], asked for by `source` (an outcome's step, an
+    /// accepted responsibility: its own reference, so withdrawing it leaves
+    /// what others ask for); `None`: the click when `manual`, else doppel's
+    /// own. Everyone who asks for the same investigation shares one attempt
+    /// (`delegation.rs`): reserved before the run, checked again right
+    /// before it starts, settled with its result and its cost.
+    pub async fn research_from<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        what: Research,
+        manual: bool,
+        source: Option<raum_core::doppel::store::delegation::SourceRef>,
+    ) -> Result<(), RunSkip> {
         let key = (
             slug.to_string(),
             match &what {
@@ -3630,6 +3822,29 @@ impl DoppelService {
         .map_err(|_| RunSkip::UnknownProject)??;
 
         self.reserve_research(&key, cap)?;
+        // The shared attempt: one paid start however many ask, and nothing
+        // started that the settings, the owner or another session's work
+        // no longer allow now.
+        let run_id = new_run_id(now_ms());
+        let (svc, handle, owned, target, run) = (
+            self.clone(),
+            app.clone(),
+            slug.to_string(),
+            what.clone(),
+            run_id.clone(),
+        );
+        let claimed = tauri::async_runtime::spawn_blocking(move || {
+            super::delegation::claim_research(&svc, &handle, &owned, &target, manual, source, &run)
+        })
+        .await
+        .unwrap_or(Err(RunSkip::AlreadyRunning));
+        let claim = match claimed {
+            Ok(claim) => claim,
+            Err(skip) => {
+                self.release_research(&key);
+                return Err(skip);
+            }
+        };
         if let Research::Item(id) = &what {
             // One doppel starts on its own is kept for learning; the
             // developer's own request was kept as their click.
@@ -3667,6 +3882,8 @@ impl DoppelService {
             Err(e) => (Err(e), RunUsage::default()),
         };
         let mut record = RunRecord {
+            // What recovery finds the attempt's result by.
+            id: run_id,
             at_ms: now_ms(),
             kind: Some(kind),
             strong: true,
@@ -3682,7 +3899,15 @@ impl DoppelService {
         let id = match &what {
             Research::Item(id) => id.clone(),
             Research::Explore(duty_id) => {
+                use raum_core::doppel::store::delegation::AttemptState;
+                let (state, note) = if result.is_ok() {
+                    (AttemptState::Verified, "the exploration came back")
+                } else {
+                    (AttemptState::Failed, "the exploration did not finish")
+                };
+                let cost = super::delegation::run_cost(&record);
                 self.finish_explore(app, slug, duty_id, result, record);
+                claim.settle(state, note, cost, now_ms());
                 self.release_research(&key);
                 drop(activity);
                 return Ok(());
@@ -3709,6 +3934,18 @@ impl DoppelService {
                 );
             }
         }
+        let (settled, note) = if result.is_ok() {
+            (
+                raum_core::doppel::store::delegation::AttemptState::Verified,
+                "its report is on the card",
+            )
+        } else {
+            (
+                raum_core::doppel::store::delegation::AttemptState::Failed,
+                "the investigation failed",
+            )
+        };
+        let cost = super::delegation::run_cost(&record);
         let (svc, owned) = (self.clone(), slug.to_string());
         let attach = result.ok();
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -3731,6 +3968,17 @@ impl DoppelService {
                 ledger.record_run(record);
                 true
             });
+            super::workflow::investigation_finished(
+                &svc,
+                &owned,
+                &id,
+                manual,
+                attach.is_some(),
+                now_ms(),
+            );
+            // After the card and its run: a quit in between leaves the run,
+            // which the next start adopts (`runtime::recover_attempts`).
+            claim.settle(settled, note, cost, now_ms());
         })
         .await;
 
@@ -4294,6 +4542,9 @@ impl DoppelService {
             if !self.pace(&state, &cfg, cfg.harness).routine() {
                 return Err(RunSkip::SavingBudget);
             }
+            if let Some(skip) = self.research_hold(&state, slug, what, research_web(false, &cfg)) {
+                return Err(skip);
+            }
         }
         let harness = resolve_strong_harness(&cfg, project.agent_defaults.default)
             .ok_or(RunSkip::NoHarness)?;
@@ -4307,6 +4558,12 @@ impl DoppelService {
                     .find(|i| &i.id == id && i.status.is_live())
                     .ok_or(RunSkip::NothingNew)?;
                 let mut brief = build_research_prompt(&project.name, &root_str, item);
+                if let Some(detail) =
+                    super::workflow::reply_directive(self.store(), slug, &cfg, &ledger, now_ms())
+                {
+                    brief.push('\n');
+                    brief.push_str(detail);
+                }
                 brief.push_str(&raum_core::doppel::lessons_section(&ledger));
                 brief.push_str(&raum_core::doppel::playbook_section(&approved_playbook(
                     &root, &ledger,
@@ -4364,6 +4621,39 @@ impl DoppelService {
             cap: (!manual).then_some(cfg.daily_strong_cap as usize),
             web,
         })
+    }
+
+    /// Why doppel does not start investigation `what` on its own now, by
+    /// the shared decision (`policy::decide`, `Action::Investigate`, or
+    /// `Action::WebResearch` when it would read the web: `web`) on
+    /// everything as read now (`policy::now`): each settings file and every
+    /// key in it that decides this, the ledger, the budget and the plan,
+    /// the card's stage, where it came from and what the developer said of
+    /// it. `None` when it may. Beside the guards of
+    /// [`Self::plan_research`], never instead of them.
+    fn research_hold(
+        &self,
+        state: &AppHandleState,
+        slug: &str,
+        what: &Research,
+        web: bool,
+    ) -> Option<RunSkip> {
+        let now = super::policy::now(state, self, slug);
+        let action = if web {
+            Action::WebResearch
+        } else {
+            Action::Investigate
+        };
+        let subject = match what {
+            Research::Item(id) => match now.card(id) {
+                Some(item) => super::policy::subject_for(action, item),
+                None => return Some(RunSkip::NothingNew),
+            },
+            Research::Explore(_) => Subject::stage(WorkStage::Plan),
+        };
+        let why = now.decide(action, &subject).refusal()?;
+        debug!(project = slug, why = %why, "doppel: an investigation waits");
+        Some(RunSkip::Disabled)
     }
 }
 
@@ -5350,14 +5640,15 @@ fn write_location(
             };
             if key == effects::EVERY_PROJECT {
                 let mut cfg = store.read_config().map_err(|e| e.to_string())?;
-                let mut levels = cfg
-                    .doppel
-                    .lifecycle
-                    .ok_or_else(|| effects::NO_SETUP.to_string())?;
                 let to = to.ok_or("every project's stage cannot follow itself")?;
-                if levels.level(*stage) != to {
-                    levels.set(*stage, to);
-                    cfg.doppel.set_lifecycle(levels);
+                // That stage alone: the edit, its replay and its Undo never
+                // move a grant (`research`, `fix`, `observe`, the web, the
+                // update range), so none comes back with a level.
+                if cfg
+                    .doppel
+                    .set_stage(*stage, to)
+                    .ok_or_else(|| effects::NO_SETUP.to_string())?
+                {
                     store.write_config(&cfg).map_err(|e| e.to_string())?;
                 }
                 Ok(())
@@ -5833,6 +6124,38 @@ impl DoppelService {
             .runnable_probes()
             .cloned()
             .collect()
+    }
+
+    /// [`Self::probe_allowed`] from the app's state.
+    fn may_probe<R: Runtime>(&self, app: &AppHandle<R>, slug: &str, id: &str) -> bool {
+        let state = app.state::<AppHandleState>();
+        state
+            .config_store
+            .lock()
+            .is_ok_and(|store| self.probe_allowed(&store, slug, id))
+    }
+
+    /// The shared decision on running probe `id` in `slug` on its own
+    /// (`Action::Probe`), on everything as read now: the owner's answer on
+    /// exactly that probe, the observe switch, the mutes of the operations
+    /// watch, each settings file and every key in it that decides this, the
+    /// project's switch. Asked right before each probe of a beat, beside
+    /// `Knowledge::runnable_probes`, never instead of it.
+    fn probe_allowed(&self, store: &ConfigStore, slug: &str, id: &str) -> bool {
+        // No fix worker takes part in a read-only check.
+        let now = super::policy::read_in(store, self, slug, false);
+        let Some(ledger) = now.ledger.as_ref() else {
+            return false;
+        };
+        let approval = Approval::of_probe(ledger.knowledge.probes.iter().find(|p| p.id == id));
+        // `observed` reads the mutes, `Now::decide` the files that do not.
+        let muted_or_answered =
+            super::policy::observed(Action::Probe, &now.cfg, ledger, approval, WATCH_OPERATIONS);
+        let subject = Subject {
+            approval: Some(approval),
+            ..Subject::default()
+        };
+        muted_or_answered.automatic() && now.decide(Action::Probe, &subject).automatic()
     }
 
     /// Run one probe and record its result; journal it when the running
@@ -9873,6 +10196,218 @@ mod tests {
         std::fs::remove_file(root.join(".raum.toml")).unwrap();
         assert!(handles());
         assert!(!svc.handles_maintenance(&config, "repo", &dir.path().join("elsewhere")));
+    }
+
+    /// One project "repo" at `<dir>/repo`, doppel on with the setup's
+    /// levels, neither the budget nor this machine's plan deciding: what
+    /// the shared decision reads.
+    fn set_up_repo(dir: &Path) -> (ConfigStore, PathBuf) {
+        let root = dir.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let config = ConfigStore::new(dir.join("config"));
+        config.ensure_layout().unwrap();
+        config
+            .write_project(&raum_core::project::project_with_defaults(
+                "Repo",
+                root.clone(),
+            ))
+            .unwrap();
+        let mut settings = config.read_config().unwrap();
+        settings.doppel.enabled = true;
+        settings
+            .doppel
+            .set_lifecycle(raum_core::config::Lifecycle::default());
+        settings.doppel.daily_budget_cents = 0;
+        settings.doppel.plan_ceiling_percent = 0;
+        config.write_config(&settings).unwrap();
+        (config, root)
+    }
+
+    /// `[doppel]` of `config.toml`, changed by `f`.
+    fn edit_doppel(config: &ConfigStore, f: impl FnOnce(&mut DoppelConfig)) {
+        let mut settings = config.read_config().unwrap();
+        f(&mut settings.doppel);
+        config.write_config(&settings).unwrap();
+    }
+
+    fn pause(svc: &DoppelService, paused: bool) {
+        svc.mutate("repo", |ledger, _| {
+            ledger.paused = paused;
+            true
+        });
+    }
+
+    /// Task 2.2: every write maintenance makes on GitHub (a merge, a
+    /// group, a rebase or re-run asked for) also asks the shared decision on
+    /// what the files and the ledger say right then. A key of the committed
+    /// file that does not read holds it, though the lenient read would let
+    /// the merge range above it through.
+    #[test]
+    fn maintenance_waits_for_the_shared_decision_read_right_before_each_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, root) = set_up_repo(dir.path());
+        let svc = DoppelService::with_root(&dir.path().join("doppel"));
+        assert!(svc.maintains_now(&config, "repo"));
+        assert!(svc.handles_maintenance(&config, "repo", &root));
+        let unreadable = "[doppel]\nauto_merge_dependabot = \"all of them\"\n";
+        std::fs::write(root.join(".raum.toml"), unreadable).unwrap();
+        assert_eq!(
+            svc.current_merge_policy(&config, "repo", &root),
+            Some(DependabotMerge::Patch),
+            "the lenient read lets the range above through"
+        );
+        assert!(!svc.maintains_now(&config, "repo"));
+        assert!(!svc.handles_maintenance(&config, "repo", &root));
+        std::fs::remove_file(root.join(".raum.toml")).unwrap();
+        assert!(svc.maintains_now(&config, "repo"));
+        // Paused meanwhile, or doppel switched off.
+        pause(&svc, true);
+        assert!(!svc.maintains_now(&config, "repo"));
+        pause(&svc, false);
+        edit_doppel(&config, |d| d.enabled = false);
+        assert!(!svc.maintains_now(&config, "repo"));
+        edit_doppel(&config, |d| d.enabled = true);
+        // Maintenance lowered to Handle it: nothing is merged on its own.
+        edit_doppel(&config, |d| {
+            d.lifecycle
+                .as_mut()
+                .unwrap()
+                .set(WorkStage::Maintain, Level::Handle);
+        });
+        assert!(!svc.maintains_now(&config, "repo"));
+        edit_doppel(&config, |d| {
+            d.lifecycle
+                .as_mut()
+                .unwrap()
+                .set(WorkStage::Maintain, Level::Merge);
+        });
+        assert!(svc.maintains_now(&config, "repo"));
+        // A project raum does not know.
+        assert!(!svc.maintains_now(&config, "nosuch"));
+    }
+
+    /// Task 2.2: each probe of a beat is decided again right before it runs,
+    /// on the ledger and the files as they are then: a check the owner never
+    /// approved does not run, nor one they denied meanwhile, nor any while
+    /// observing is off, its watch muted, the project paused or a key that
+    /// decides it does not read.
+    #[test]
+    fn a_probe_runs_only_on_the_shared_decision_read_right_before_it() {
+        use raum_core::doppel::knowledge::ProbeStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, root) = set_up_repo(dir.path());
+        edit_doppel(&config, |d| d.observe = Autonomy::Ask);
+        let svc = DoppelService::with_root(&dir.path().join("doppel"));
+        let probe = |id: &str, status: ProbeStatus| Probe {
+            id: id.into(),
+            command: "curl -fsS https://example.invalid/health".into(),
+            status,
+            ..Probe::default()
+        };
+        svc.mutate("repo", |ledger, _| {
+            ledger.knowledge.probes = vec![
+                probe("ok", ProbeStatus::Allowed),
+                probe("new", ProbeStatus::Proposed),
+            ];
+            true
+        });
+        let set_status = |status: ProbeStatus| {
+            svc.mutate("repo", |ledger, _| {
+                ledger.knowledge.probes[0].status = status;
+                true
+            });
+        };
+        let allowed = |id: &str| svc.probe_allowed(&config, "repo", id);
+        assert!(allowed("ok"));
+        // Never approved, or not there.
+        assert!(!allowed("new"));
+        assert!(!allowed("gone"));
+        // Denied meanwhile.
+        set_status(ProbeStatus::Denied);
+        assert!(!allowed("ok"));
+        set_status(ProbeStatus::Allowed);
+        assert!(allowed("ok"));
+        // Observing off, or the operations watch muted.
+        edit_doppel(&config, |d| d.observe = Autonomy::Off);
+        assert!(!allowed("ok"));
+        edit_doppel(&config, |d| d.observe = Autonomy::Ask);
+        edit_doppel(&config, |d| d.muted.push(WATCH_OPERATIONS.to_string()));
+        assert!(!allowed("ok"));
+        edit_doppel(&config, |d| d.muted.clear());
+        // Paused, or a key of the committed file that does not read.
+        pause(&svc, true);
+        assert!(!allowed("ok"));
+        pause(&svc, false);
+        std::fs::write(root.join(".raum.toml"), "[doppel]\nobserve = \"always\"\n").unwrap();
+        assert!(!allowed("ok"));
+        std::fs::remove_file(root.join(".raum.toml")).unwrap();
+        assert!(allowed("ok"));
+    }
+
+    /// Task 2.2: an investigation doppel starts on its own also waits for
+    /// the shared decision on what the files and the ledger say now, beside
+    /// the guards of `plan_research`: where the card came from, the stage it
+    /// is in, a key that does not read, a card that is gone, the web where
+    /// it is switched off.
+    #[test]
+    fn an_investigation_on_its_own_waits_for_the_shared_decision_read_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, root) = set_up_repo(dir.path());
+        edit_doppel(&config, |d| d.research_web = false);
+        let state = AppHandleState {
+            config_store: Mutex::new(config),
+            ..AppHandleState::default()
+        };
+        let svc = DoppelService::with_root(&dir.path().join("doppel"));
+        let card = |outside: bool| raum_core::doppel::DoppelItem {
+            id: "ci0001".into(),
+            title: "CI fails on main".into(),
+            watch: Some(raum_core::doppel::WATCH_CI.into()),
+            outside_input: outside,
+            ..raum_core::doppel::DoppelItem::default()
+        };
+        let put = |item: raum_core::doppel::DoppelItem| {
+            svc.mutate("repo", |ledger, _| {
+                ledger.items = vec![item];
+                true
+            });
+        };
+        put(card(false));
+        let ci = Research::Item("ci0001".into());
+        let hold = |web: bool| svc.research_hold(&state, "repo", &ci, web);
+        assert_eq!(hold(false), None);
+        // The web, where the project switched it off.
+        assert_eq!(hold(true), Some(RunSkip::Disabled));
+        // A card from outside text waits for a click.
+        put(card(true));
+        assert_eq!(hold(false), Some(RunSkip::Disabled));
+        put(card(false));
+        // Only told about tests now.
+        let edit = |f: fn(&mut DoppelConfig)| edit_doppel(&state.config_store.lock().unwrap(), f);
+        edit(|d| {
+            d.lifecycle
+                .as_mut()
+                .unwrap()
+                .set(WorkStage::Test, Level::Tell);
+        });
+        assert_eq!(hold(false), Some(RunSkip::Disabled));
+        edit(|d| {
+            d.lifecycle
+                .as_mut()
+                .unwrap()
+                .set(WorkStage::Test, Level::Handle);
+        });
+        assert_eq!(hold(false), None);
+        // A key of the committed file that does not read.
+        std::fs::write(root.join(".raum.toml"), "[doppel]\nresearch = \"often\"\n").unwrap();
+        assert_eq!(hold(false), Some(RunSkip::Disabled));
+        std::fs::remove_file(root.join(".raum.toml")).unwrap();
+        // The card is gone.
+        svc.mutate("repo", |ledger, _| {
+            ledger.items.clear();
+            true
+        });
+        assert_eq!(hold(false), Some(RunSkip::NothingNew));
     }
 
     use raum_core::doppel::duty::maintain::Checks;

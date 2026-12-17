@@ -332,7 +332,16 @@ pub(super) async fn sync<L: LogReader>(
         let Some(_reading) = Reading::take(&key) else {
             continue;
         };
+        // The owner may have stopped this target, or doppel here, since
+        // the beat began or while the reads before it ran: each read and
+        // each lookup goes by what the ledger says right before it.
+        if !may_read(svc, slug, &target.id) {
+            continue;
+        }
         if !find_workspace(svc, slug, root, &mut target, reader, now).await {
+            continue;
+        }
+        if !may_read(svc, slug, &target.id) {
             continue;
         }
         let digest = match read_target(reader, root, &target, since, until).await {
@@ -357,6 +366,17 @@ pub(super) async fn sync<L: LogReader>(
         ));
     }
     tells
+}
+
+/// Whether target `id` of `slug` may be read on its own now: the shared
+/// decision (`policy::read_logs_now`) on the ledger as read now. A ledger
+/// that does not read has no target to read.
+fn may_read(svc: &DoppelService, slug: &str, id: &str) -> bool {
+    let decision = super::super::policy::read_logs_now(&svc.ledger(slug), id);
+    if let Some(why) = decision.refusal() {
+        debug!(project = slug, target = id, %why, "doppel: log target not read");
+    }
+    decision.automatic()
 }
 
 /// A Log Analytics target without its workspace id looks it up first, once

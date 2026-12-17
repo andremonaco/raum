@@ -9,6 +9,7 @@ use super::{
 };
 use crate::config::Level;
 use crate::doppel::model::{EscalationMode, MessageScope};
+use crate::doppel::outcome::deadline_label;
 use crate::doppel::situation::{FILES_SERVICE_ID, RELEASE_ID};
 use crate::doppel::sources::source_label;
 use crate::doppel::trust::Capability;
@@ -273,7 +274,8 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 format!("Forgot: \"{text}\"")
             }
         }
-        Effect::Learned { .. } | Effect::Verdict { .. } => return None,
+        // An outcome's receipt is its note, made by code from the record.
+        Effect::Learned { .. } | Effect::Verdict { .. } | Effect::Outcome { .. } => return None,
     })
 }
 
@@ -477,6 +479,17 @@ fn question<F: Fn(&str) -> Option<String>>(
                 }
             }
         }
+        Effect::Outcome { terms, .. } => {
+            // The day as it was said, labelled in its own year.
+            let by = terms.due.as_ref().map_or_else(String::new, |d| {
+                format!(" by {} (end of day)", deadline_label(d, d.due_ms))
+            });
+            format!(
+                "Should I get {} {} ready for release{by}? I stop at ready: merging it, \
+                 tagging and publishing stay with you.",
+                terms.project_name, terms.version
+            )
+        }
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -565,6 +578,7 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         | Effect::Note { .. } => pair("Note it", "Don't"),
         Effect::Wrong { .. } => pair("Forget it", "Keep it"),
         Effect::Stage { .. } => pair("Change it", "Keep it"),
+        Effect::Outcome { .. } => pair("Take it on", "Don't"),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -601,10 +615,12 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
         },
         Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
         Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
+        // An outcome is cancelled in its job, never by Undo.
         Effect::Start { .. }
         | Effect::Tasks { .. }
         | Effect::Updates { .. }
-        | Effect::Verdict { .. } => return None,
+        | Effect::Verdict { .. }
+        | Effect::Outcome { .. } => return None,
     })
 }
 
@@ -625,6 +641,7 @@ fn outcome(e: &MessageEffect) -> Option<String> {
             ..
         }
     );
+    let delegated = matches!(e.effect, Effect::Outcome { .. });
     Some(match e.state {
         EffectState::Awaiting => return None,
         EffectState::Undone => "Undone.".to_string(),
@@ -633,6 +650,11 @@ fn outcome(e: &MessageEffect) -> Option<String> {
             None => "It did not start.".to_string(),
         },
         _ if !e.asked => return None,
+        // The receipt code made from the record it accepted.
+        EffectState::Applied if delegated => {
+            e.note.clone().unwrap_or_else(|| "Taken on.".to_string())
+        }
+        EffectState::Declined if delegated => "Not taken on.".to_string(),
         EffectState::Applied if start => "Started.".to_string(),
         EffectState::Applied if everywhere => "Saved for all projects.".to_string(),
         EffectState::Applied | EffectState::Recorded => "Saved.".to_string(),

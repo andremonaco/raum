@@ -27,6 +27,8 @@ without touching them.
 | `reflect.md` | The reflection on how the developer works (`prompt::build_reflect_prompt`). |
 | `focus.md` | The guess at what the developer is working toward (`situation::build_focus_prompt`). |
 | `scout.md` | A scout about one dependency (`prompt::build_scout_prompt`); not doppel itself. |
+| `reply_detail.md` | The chosen level of detail for a reply or investigation report. |
+| `release.md` | The brief for an isolated correction to release files. |
 | `research.md` | The stronger agent investigating one card (`prompt::build_research_prompt`); not doppel itself. |
 | `fix.md` | How a fix session's brief ends (`prompt::build_fix_prompt`); not doppel itself. |
 | `duty.md` | A duty step (`duty::work::job`): its system prompt, each work kind's task, choices and `summary`, a tidy pass's task, an exploration's task and job (`evolve.brief` is the clicked exploration's brief, a research run, not doppel itself). |

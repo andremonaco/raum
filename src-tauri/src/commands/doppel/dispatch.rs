@@ -10,6 +10,17 @@
 //! pushing, it is an ordinary session with the developer's own flags, and
 //! raum never publishes it (no destination is recorded); they push it.
 //!
+//! Every fix is one durable attempt (`delegation.rs`), keyed by its card
+//! and the revision of its evidence, shared by whoever asks for it: reserved
+//! before its worktree is made ([`reserve_fix`]), checked again with what
+//! is read right before its session launches ([`launch_fix`]: who else is
+//! on the card, the shared policy for each source, a responsibility's
+//! investigation, the owner's hold, the project's repository), and settled
+//! by what was seen, never by a worker's report ([`settle_started`]). A
+//! restart reconciles one a quit cut off by its exact session
+//! (`runtime::recover_attempts`). The owner's "Not now" holds it; only
+//! their own click that starts a fix hands it back.
+//!
 //! This runs in the backend so a fix doppel decides on starts whether or
 //! not a window is listening. The session is an ordinary background session
 //! ([`crate::commands::terminal::spawn_background`]): tracked in
@@ -18,7 +29,7 @@
 //! user-visible without a pane.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use raum_core::agent::AgentKind;
@@ -27,9 +38,14 @@ use raum_core::doppel::duty::{Opened, fix};
 use raum_core::doppel::harness::{
     HARNESSES, HeadlessHarness, fix_harness, harness_for, worker_git_dirs,
 };
+use raum_core::doppel::policy::{Action, Subject, Verdict};
 use raum_core::doppel::publish::{Destination, strip_userinfo};
+use raum_core::doppel::store::delegation::{
+    Attempt, AttemptAction, AttemptSource, AttemptState, ClaimRefusal, DecisionMode, Evidence,
+    Grant, Provenance, Repository, StopReason,
+};
 use raum_core::doppel::{
-    ActivityKind, Actor, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole,
+    ActivityKind, Actor, DoppelItem, DoppelStore, EscalationMode, ItemStatus, Ledger, ThreadRole,
     build_fix_prompt,
 };
 use raum_core::harness::ModelOverride;
@@ -38,10 +54,18 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{info, warn};
 
+use super::delegation::{
+    Claim, Claimed, SessionSeen, card_overlap, claim, fix_request, hand_back_card, hold_card,
+    policy_grant, repository_of, session_seen,
+};
 use super::service::{ActivityGuard, DoppelService, now_ms, resolve_strong_harness};
 use crate::commands::terminal::SessionFlags;
-use crate::commands::worktree::{WorktreeCreateOptions, worktree_create};
+use crate::commands::worktree::{WorktreeCreateOptions, WorktreeCreated, worktree_create};
 use crate::state::AppHandleState;
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod claim_tests;
 
 /// A fix session started. Payload: `projectSlug`, `itemId`, `sessionId`,
 /// `worktreePath`, `branch`, `auto`. The session itself reaches the
@@ -61,6 +85,31 @@ const NO_ISOLATED_WORKER: &str = "no installed agent can run a fix that cannot p
 /// click on a harness that cannot be kept from pushing.
 const FIX_NOT_PUBLISHED: &str = " It runs with your own agent settings, so raum does not push it: \
 push the branch yourself when it is done.";
+
+/// Why doppel does not start a fix on its own of a card whose investigation
+/// a responsibility the owner gave it ran: that work stops at its decision
+/// (`workflow::holds_fix`). Their click still starts one.
+const LEARNED: &str = "doppel investigates these for you and stops at the decision: the fix \
+is yours to start";
+
+/// What the owner's "Not now" under the question whether to fix a card
+/// holds: no fix of it starts on its own until they start one.
+const NOT_NOW: &str = "you said not now to fixing it";
+
+/// What the owner's click that starts a fix of a card hands back: doppel's
+/// own fix of it, and the push and merge of a fix, as the card forgets their
+/// earlier "not now", "no" and takeover ([`mark_fix_started`]).
+const HANDED_BACK: [AttemptAction; 3] = [
+    AttemptAction::Fix,
+    AttemptAction::Push,
+    AttemptAction::Merge,
+];
+
+/// Code-made notes of a fix's attempt that did not start.
+const NO_WORKTREE: &str = "its worktree could not be made";
+const NO_PLACE: &str = "git could not say where its worktree commits";
+const NO_FLAGS: &str = "its agent gave no flags for a fix that cannot push";
+const NO_SESSION: &str = "its session could not start";
 
 /// Unset in a fix session's environment. An extra layer only: credential
 /// files stay reachable without the sandbox, which is what keeps it from
@@ -226,7 +275,7 @@ pub(super) fn auto_fix_refusal(
 }
 
 /// The installed harnesses doppel can run on.
-fn installed_harnesses() -> Vec<AgentKind> {
+pub(super) fn installed_harnesses() -> Vec<AgentKind> {
     HARNESSES
         .iter()
         .map(|h| h.kind())
@@ -308,13 +357,29 @@ struct FixPlace {
     destination: Option<Destination>,
 }
 
+fn worker_dirs(path: &str) -> Option<Vec<String>> {
+    let common = crate::git::git_common_dir(path)?;
+    let own = git_output(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    Some(worker_git_dirs(Path::new(&common), Path::new(&own)))
+}
+
+/// A draft uses the isolated worker environment and has no publish destination.
+pub(super) fn draft_flags(
+    harness: &'static dyn HeadlessHarness,
+    path: &str,
+) -> Option<SessionFlags> {
+    worker_session(
+        FixWorker::Isolated(harness),
+        Path::new(path),
+        &worker_dirs(path)?,
+    )
+}
+
 /// [`FixPlace`] for the worktree at `path` on `branch`. `None` when git
 /// cannot say where its git directories are: without them the session
 /// could not commit.
 fn fix_place(path: &str, branch: &str) -> Option<FixPlace> {
-    use crate::git::{default_branch, git_common_dir};
-    let common = git_common_dir(path)?;
-    let own = git_output(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    use crate::git::default_branch;
     let destination =
         git_output(path, &["remote", "get-url", "--push", "origin"]).map(|url| Destination {
             url: strip_userinfo(&url),
@@ -322,7 +387,7 @@ fn fix_place(path: &str, branch: &str) -> Option<FixPlace> {
             base: default_branch(path),
         });
     Some(FixPlace {
-        git_dirs: worker_git_dirs(Path::new(&common), Path::new(&own)),
+        git_dirs: worker_dirs(path)?,
         destination,
     })
 }
@@ -418,6 +483,192 @@ pub(super) struct StartedFix {
     pub destination: Option<Destination>,
 }
 
+// ---- the fix's durable attempt (`delegation.rs`) ---------------------------------
+
+/// Reserve the fix of card `item_id` at the revision of its evidence for
+/// `origin` (`delegation::claim`), before anything is made: a new attempt
+/// to carry out, or why not, in words for the card. One fix at a time per
+/// card and evidence, whoever asks. doppel's own starts no other over one
+/// that started already for the same evidence or may have, a failure less
+/// than an hour old, too many failures, the owner's hold or outside text.
+/// The owner's click is an explicit try again over one left uncertain.
+pub(super) fn reserve_fix(
+    store: &DoppelStore,
+    slug: &str,
+    ledger: &Ledger,
+    item_id: &str,
+    repository: &Repository,
+    origin: FixOrigin,
+    now_ms: u64,
+) -> Result<Claim, String> {
+    let item = ledger
+        .items
+        .iter()
+        .find(|i| i.id == item_id && i.status == ItemStatus::Open)
+        .ok_or("item is not open")?;
+    let request = fix_request(repository.clone(), ledger, item, origin == FixOrigin::User);
+    match claim(store, slug, &request, now_ms) {
+        Ok(Claimed::Start(reserved)) => Ok(reserved),
+        Ok(Claimed::Joined(attempt)) => Err(joined_text(&attempt).to_string()),
+        Ok(Claimed::Refused(why)) => Err(refusal_text(why).to_string()),
+        Err(e) => {
+            warn!(project = slug, item = item_id, error = %e, "doppel: reserving a fix failed");
+            Err("raum could not record the attempt".to_string())
+        }
+    }
+}
+
+/// Why a request that found the card's fix attempt at this evidence starts
+/// nothing: it shares that attempt and its result.
+fn joined_text(attempt: &Attempt) -> &'static str {
+    match attempt.state {
+        AttemptState::Uncertain => {
+            "raum cannot tell yet whether its last fix started; it starts no other meanwhile"
+        }
+        AttemptState::Reserved | AttemptState::Running => "a fix for this is already starting",
+        _ => "a fix for the same evidence started already",
+    }
+}
+
+/// Why a fix's attempt was not reserved, in words for the card.
+fn refusal_text(why: ClaimRefusal) -> &'static str {
+    match why {
+        ClaimRefusal::HeldByOwner => {
+            "you have this fix: doppel starts none of it on its own until you start one"
+        }
+        ClaimRefusal::OutsideSource => "it came from text written outside the project",
+        ClaimRefusal::RetryLimit => "its fix failed too often to start again on its own",
+        ClaimRefusal::CoolingDown { .. } => "its last fix failed less than an hour ago",
+        ClaimRefusal::OtherRepository => "an earlier fix of it belongs to another repository",
+        ClaimRefusal::Unreadable => "an earlier fix of it cannot be read",
+        ClaimRefusal::Invalid(why) => why,
+    }
+}
+
+/// What is read right before a fix session launches, for [`launch_fix`].
+pub(super) struct LaunchCheck<'a> {
+    /// The project's ledger now.
+    pub ledger: &'a Ledger,
+    /// The project's repository now: one that points elsewhere since the
+    /// fix was reserved inherits nothing.
+    pub repository: &'a Repository,
+    /// What raum sees of an agent session now (`delegation::session_seen`).
+    pub seen: &'a dyn Fn(&str) -> SessionSeen,
+    /// The shared policy now (`policy::now(..).decide(..).verdict`).
+    pub decide: &'a dyn Fn(Action, &Subject) -> Verdict,
+    /// A responsibility the owner gave doppel investigated the card: its
+    /// result starts no fix on its own (`workflow::holds_fix`).
+    pub learned: bool,
+}
+
+/// The last check of a reserved fix, right before its session launches,
+/// with what is read now: the card still open; who else is on it
+/// (`delegation::card_overlap`: an agent at work there, or the owner who
+/// took its fix over, is followed; a session whose state cannot be read
+/// waits); each source by the shared policy on the card as it is now (its
+/// stage, the owner's "not now" and "no", outside text, a pause, the
+/// budget, the plan); a responsibility's investigation; the owner's hold;
+/// and the project's repository. The owner's click goes ahead wherever
+/// fixes run at all. On `Ok` the attempt is running with `evidence` and its
+/// one `launched` receipt, committed: launch the session. On `Err` nothing
+/// launched; give the reservation up.
+pub(super) fn launch_fix(
+    reserved: &mut Claim,
+    item_id: &str,
+    check: &LaunchCheck<'_>,
+    evidence: &Evidence,
+    now_ms: u64,
+) -> Result<DecisionMode, StopReason> {
+    let open = check
+        .ledger
+        .items
+        .iter()
+        .find(|i| i.id == item_id && i.status == ItemStatus::Open);
+    let Some(item) = open else {
+        return Err(StopReason::NoSource);
+    };
+    let overlap = card_overlap(item, check.seen);
+    let base = super::policy::subject_for(Action::Fix, item);
+    let by_policy = policy_grant(check.decide, Action::Fix, &base);
+    let learned = check.learned;
+    let grant = |source: &AttemptSource| {
+        if learned && source.source.provenance != Provenance::Owner {
+            Grant::Blocked
+        } else {
+            by_policy(source)
+        }
+    };
+    reserved.launch(check.repository, &overlap, grant, evidence, now_ms)
+}
+
+/// Settle a fix's attempt once its session launched, by what was seen:
+/// verified when tmux confirmed the session and the card records it;
+/// uncertain while tmux has yet to confirm it, or when the card did not
+/// record it, so that nothing starts another meanwhile and recovery or the
+/// owner decides. A worker's own report never settles it.
+pub(super) fn settle_started(
+    launched: Claim,
+    recorded: bool,
+    unconfirmed: bool,
+    now_ms: u64,
+) -> Option<Attempt> {
+    let state = if recorded && !unconfirmed {
+        AttemptState::Verified
+    } else {
+        AttemptState::Uncertain
+    };
+    let note = match (recorded, unconfirmed) {
+        (true, false) => "its session started and the card records it",
+        (true, true) => "tmux has yet to confirm its session",
+        (false, _) => "the card did not record its session",
+    };
+    launched.settle(state, note, None, now_ms)
+}
+
+/// A fix whose attempt was reserved or launched and then could not start:
+/// the attempt failed, a known failure that bounds doppel's own retries
+/// of it; the error is said on the card.
+fn failed(attempt: Claim, note: &str, error: impl Into<String>, now_ms: u64) -> FixError {
+    attempt.settle(AttemptState::Failed, note, None, now_ms);
+    FixError::Failed(error.into())
+}
+
+/// The owner's click started a fix of card `item_id`: their new decision
+/// about it, which hands back to doppel what they held or took over there
+/// ([`HANDED_BACK`]). Returns how many attempts were held.
+pub(super) fn hand_back_on_click(store: &DoppelStore, slug: &str, item_id: &str) -> usize {
+    hand_back_card(store, slug, item_id, &HANDED_BACK)
+}
+
+/// Where project `slug` is checked out now; `None` when it is gone.
+fn project_root(state: &AppHandleState, slug: &str) -> Option<PathBuf> {
+    let store = state.config_store.lock().ok()?;
+    let project = store.effective_project(slug).ok().flatten()?;
+    Some(project.root_path)
+}
+
+/// The repository at `root` now (`delegation::repository_of`, off the
+/// async runtime: it runs git). Without a root, or when that did not run,
+/// an empty one, for which no attempt is reserved or launched.
+async fn repository_at(root: Option<PathBuf>) -> Repository {
+    let Some(root) = root else {
+        return Repository::default();
+    };
+    tauri::async_runtime::spawn_blocking(move || repository_of(&root))
+        .await
+        .unwrap_or_default()
+}
+
+/// A fix session [`start_fix`] launched: the session, the activity that
+/// shows it being started, whether tmux has yet to confirm it, and its
+/// running attempt, which the caller settles once the card records it.
+struct Launched<R: Runtime> {
+    fix: StartedFix,
+    activity: ActivityGuard<R>,
+    unconfirmed: bool,
+    attempt: Claim,
+}
+
 /// Reserve a card against duplicate launches and a project against
 /// concurrent automatic launches. A key with no item ID reserves the project.
 type StartingKey = (String, Option<String>);
@@ -470,8 +721,20 @@ pub async fn dispatch_fix<R: Runtime>(
         start_fix(app, &svc, slug, item_id, origin).await
     };
     match result {
-        Ok((fix, activity, unconfirmed)) => {
-            record_fix_started(&svc, slug, item_id, &fix, origin);
+        Ok(Launched {
+            fix,
+            activity,
+            unconfirmed,
+            attempt,
+        }) => {
+            let recorded = record_fix_started(&svc, slug, item_id, &fix, origin);
+            // Settled by what was seen, after the card: a quit in between
+            // leaves its session on record, which the next start adopts
+            // (`runtime::recover_attempts`).
+            settle_started(attempt, recorded, unconfirmed, now_ms());
+            if origin == FixOrigin::User && recorded {
+                hand_back_on_click(svc.store(), slug, item_id);
+            }
             let published = fix.destination.is_some();
             let started = fix.started;
             if origin == FixOrigin::Auto {
@@ -584,16 +847,17 @@ pub async fn dispatch_fix<R: Runtime>(
     }
 }
 
-/// Gates, worktree and session. Once every gate has passed, the fix shows
-/// as being started; the returned guard keeps it so until the caller has
-/// recorded the claim.
+/// Gates, the fix's attempt, worktree and session. Once every gate has
+/// passed and the attempt is reserved, the fix shows as being started; the
+/// returned guard keeps it so until the caller has recorded the claim and
+/// settled the attempt.
 async fn start_fix<R: Runtime>(
     app: &AppHandle<R>,
     svc: &DoppelService,
     slug: &str,
     item_id: &str,
     origin: FixOrigin,
-) -> Result<(StartedFix, ActivityGuard<R>, bool), FixError> {
+) -> Result<Launched<R>, FixError> {
     crate::native_term::ensure_library().map_err(FixError::Refused)?;
     // The settings in force for this project (its own `[doppel]` and the
     // repository's may only lower what doppel does).
@@ -632,12 +896,32 @@ async fn start_fix<R: Runtime>(
                 "one fix is already running, or two ran today".to_string(),
             ));
         }
+        // A responsibility's investigation stops at its decision: no fix
+        // starts from it on its own (`workflow::holds_fix`).
+        if super::workflow::holds_fix(svc.store(), slug, item_id) {
+            return Err(FixError::Refused(LEARNED.to_string()));
+        }
+        // The shared decision on what the files, the ledger and this
+        // machine say now (`policy`), beside the guards above: it adds a
+        // settings file that does not read and says where each reason
+        // comes from.
+        let state = app.state::<AppHandleState>();
+        if let Some(why) = super::policy::auto_fix_hold(&state, svc, slug, item_id, runs_on) {
+            return Err(FixError::Refused(why));
+        }
     }
     let job = plan_fix(&ledger, item_id, worker.map(FixWorker::kind), cfg, now)
         .map_err(FixError::Refused)?;
     let Some(worker) = worker else {
         return Err(FixError::Refused("no harness installed".to_string()));
     };
+    // The fix's attempt, reserved before anything is made: one start for
+    // everyone who asks for this card at this evidence, none over the
+    // owner's hold, and a record a restart reconciles before any retry.
+    let root = project_root(&app.state::<AppHandleState>(), slug);
+    let repo = repository_at(root).await;
+    let mut attempt = reserve_fix(svc.store(), slug, &ledger, item_id, &repo, origin, now)
+        .map_err(FixError::Refused)?;
     let activity = svc.begin_activity(
         app,
         slug,
@@ -647,52 +931,82 @@ async fn start_fix<R: Runtime>(
         origin == FixOrigin::Auto,
     );
 
-    let options = WorktreeCreateOptions {
-        create_branch: true,
-        from_ref: None,
-        base_branch: None,
-        skip_hydration: false,
-        path_strategy: None,
-        path_pattern_override: None,
+    let created = worker_worktree(app, slug, job.branch.clone(), None).await;
+    let created = match created {
+        Ok(created) => created,
+        Err(e) => return Err(failed(attempt, NO_WORKTREE, e, now_ms())),
     };
-    // Nobody watches the progress of a worktree doppel creates.
-    let progress = Channel::new(|_| Ok(()));
-    let created = worktree_create(
-        app.clone(),
-        app.state(),
-        slug.to_string(),
-        job.branch.clone(),
-        Some(options),
-        progress,
-    )
-    .await;
-    // The sidebar learns of the new worktree the way it learns of one made
-    // outside raum.
-    let _ = app.emit(
-        "worktree-branches-changed",
-        serde_json::json!({ "slug": slug }),
-    );
-    let created = created.map_err(FixError::Failed)?;
 
     // Where it may write, what the git directory looks like and where its
     // commit goes, before the session can touch any of it. A fix raum does
     // not publish records none of it.
     let place = if let FixWorker::Isolated(_) = worker {
         let (path, branch) = (created.path.clone(), created.branch.clone());
-        tauri::async_runtime::spawn_blocking(move || fix_place(&path, &branch))
+        let found = tauri::async_runtime::spawn_blocking(move || fix_place(&path, &branch))
             .await
             .ok()
-            .flatten()
-            .ok_or_else(|| {
-                FixError::Failed("git could not say where the worktree commits".into())
-            })?
+            .flatten();
+        match found {
+            Some(place) => place,
+            None => {
+                let error = "git could not say where the worktree commits";
+                return Err(failed(attempt, NO_PLACE, error, now_ms()));
+            }
+        }
     } else {
         FixPlace::default()
     };
-    let flags =
-        worker_session(worker, Path::new(&created.path), &place.git_dirs).ok_or_else(|| {
-            FixError::Failed("the harness gave no flags for a fix that cannot push".into())
-        })?;
+    let Some(flags) = worker_session(worker, Path::new(&created.path), &place.git_dirs) else {
+        let error = "the harness gave no flags for a fix that cannot push";
+        return Err(failed(attempt, NO_FLAGS, error, now_ms()));
+    };
+    // The worktree took a while: a fix doppel starts on its own launches
+    // only if the shared decision, read again now, still lets it. Nothing
+    // ran in the worktree, so it goes again with its branch.
+    if origin == FixOrigin::Auto {
+        let state = app.state::<AppHandleState>();
+        let hold = super::policy::auto_fix_hold(&state, svc, slug, item_id, Some(worker.kind()));
+        if let Some(why) = hold {
+            attempt.give_up(&StopReason::NotAllowed, now_ms());
+            discard_worktree(app, slug, &created.path).await;
+            return Err(FixError::Refused(why));
+        }
+    }
+    // The attempt's last check, for whoever asks, with what is read now:
+    // the card, who else is on it, the shared policy, a responsibility's
+    // investigation, the owner's hold and the project's repository.
+    let root = project_root(&app.state::<AppHandleState>(), slug);
+    let repo_now = repository_at(root).await;
+    let launched = {
+        let state = app.state::<AppHandleState>();
+        let policy = super::policy::now(&state, svc, slug);
+        let decide = |action: Action, subject: &Subject| policy.decide(action, subject).verdict;
+        let seen = |session: &str| session_seen(&state, session);
+        let ledger_now = svc.ledger(slug);
+        let check = LaunchCheck {
+            ledger: &ledger_now,
+            repository: &repo_now,
+            seen: &seen,
+            decide: &decide,
+            learned: super::workflow::holds_fix(svc.store(), slug, item_id),
+        };
+        let evidence = Evidence {
+            branch: Some(created.branch.clone()),
+            ..Evidence::default()
+        };
+        launch_fix(&mut attempt, item_id, &check, &evidence, now_ms())
+    };
+    if let Err(why) = launched {
+        info!(
+            project = slug,
+            item = item_id,
+            ?why,
+            "doppel: fix stopped before its session"
+        );
+        attempt.give_up(&why, now_ms());
+        discard_worktree(app, slug, &created.path).await;
+        return Err(FixError::Refused(why.note()));
+    }
     let launch = crate::commands::terminal::spawn_background(
         app.clone(),
         slug.to_string(),
@@ -703,10 +1017,19 @@ async fn start_fix<R: Runtime>(
         job.model,
         flags,
     )
-    .await
-    .map_err(FixError::Failed)?;
-    Ok((
-        StartedFix {
+    .await;
+    let launch = match launch {
+        Ok(launch) => launch,
+        Err(e) => return Err(failed(attempt, NO_SESSION, e, now_ms())),
+    };
+    // What a restart finds the attempt's session by.
+    let session = Evidence {
+        session: Some(launch.session_id.clone()),
+        ..Evidence::default()
+    };
+    attempt.record(&session, now_ms());
+    Ok(Launched {
+        fix: StartedFix {
             started: DoppelFixStarted {
                 session_id: launch.session_id,
                 worktree_path: created.path,
@@ -716,8 +1039,76 @@ async fn start_fix<R: Runtime>(
             destination: place.destination,
         },
         activity,
-        launch.unconfirmed.is_some(),
-    ))
+        unconfirmed: launch.unconfirmed.is_some(),
+        attempt,
+    })
+}
+
+/// A pinned release draft skips hydration and starts at the checked commit.
+/// Normal fixes use the project's default branch and hydration.
+pub(super) async fn worker_worktree<R: Runtime>(
+    app: &AppHandle<R>,
+    slug: &str,
+    branch: String,
+    from_ref: Option<String>,
+) -> Result<WorktreeCreated, String> {
+    let options = WorktreeCreateOptions {
+        create_branch: true,
+        skip_hydration: from_ref.is_some(),
+        from_ref,
+        base_branch: None,
+        path_strategy: None,
+        path_pattern_override: None,
+    };
+    // Nobody watches the progress of a worktree doppel creates.
+    let progress = Channel::new(|_| Ok(()));
+    let created = worktree_create(
+        app.clone(),
+        app.state(),
+        slug.to_string(),
+        branch,
+        Some(options),
+        progress,
+    )
+    .await;
+    // The sidebar learns of the new worktree the way it learns of one made
+    // outside raum.
+    let _ = app.emit(
+        "worktree-branches-changed",
+        serde_json::json!({ "slug": slug }),
+    );
+    created
+}
+
+/// Remove the worktree of an automatic fix the last check refused, with
+/// its branch: nothing ran there. One that cannot be removed stays, said
+/// in the log.
+pub(super) async fn discard_worktree<R: Runtime>(app: &AppHandle<R>, slug: &str, path: &str) {
+    let progress = Channel::new(|_| Ok(()));
+    let removed = crate::commands::worktree::worktree_remove(
+        app.clone(),
+        app.state(),
+        slug.to_string(),
+        path.to_string(),
+        true,
+        Some(true),
+        Some(true),
+        None,
+        progress,
+    )
+    .await;
+    if let Err(e) = removed {
+        warn!(
+            project = slug,
+            path,
+            error = %e,
+            "doppel: the worktree of a fix that did not start stays"
+        );
+    }
+    let _ = app.emit(
+        "worktree-branches-changed",
+        serde_json::json!({ "slug": slug }),
+    );
 }
 
 /// A look asked for a fix and fixes may run on their own: start it in the
@@ -746,19 +1137,23 @@ pub async fn doppel_fix<R: Runtime>(
 /// "Not now" under doppel's question whether to fix card `id`: the question
 /// is not asked again and no fix of it starts on its own. The card stays
 /// open and its menu still starts one. The click is kept for learning.
-#[tauri::command(async)]
-pub fn doppel_fix_not_now<R: Runtime>(
-    app: AppHandle<R>,
-    svc: tauri::State<'_, DoppelService>,
-    project_slug: String,
-    id: String,
-) {
-    fix_not_now(&svc, &project_slug, &id);
+#[tauri::command]
+pub async fn doppel_fix_not_now<R: Runtime>(app: AppHandle<R>, project_slug: String, id: String) {
+    let root = project_root(&app.state::<AppHandleState>(), &project_slug);
+    let repository = repository_at(root).await;
+    let svc = app.state::<DoppelService>().inner().clone();
+    fix_not_now(&svc, &project_slug, &id, &repository);
     super::notify(&app, &project_slug);
 }
 
-fn fix_not_now(svc: &DoppelService, slug: &str, id: &str) -> bool {
-    super::learning::clicked_card(svc, slug, id, "fix_not_now", |ledger, now| {
+/// Record the owner's "Not now" on card `id`, and while the card says so,
+/// their hold on its fix (`delegation::hold_card`): no automatic source
+/// reserves one, whatever the settings allow later, and one reserved
+/// meanwhile does not launch. Only their own click that starts a fix
+/// hands it back ([`hand_back_on_click`]). Returns whether the card
+/// changed.
+fn fix_not_now(svc: &DoppelService, slug: &str, id: &str, repository: &Repository) -> bool {
+    let changed = super::learning::clicked_card(svc, slug, id, "fix_not_now", |ledger, now| {
         let Some(item) = ledger
             .item_mut(id)
             .filter(|i| i.status == ItemStatus::Open && !i.fix_not_now)
@@ -768,7 +1163,17 @@ fn fix_not_now(svc: &DoppelService, slug: &str, id: &str) -> bool {
         item.fix_not_now = true;
         item.updated_at_ms = now;
         true
-    })
+    });
+    let said = svc
+        .ledger(slug)
+        .items
+        .iter()
+        .any(|i| i.id == id && i.fix_not_now);
+    if said {
+        let fix = [AttemptAction::Fix];
+        hold_card(svc.store(), slug, repository, id, &fix, NOT_NOW);
+    }
+    changed
 }
 
 /// Whether a fix the developer clicks runs where raum can keep it from

@@ -47,6 +47,7 @@ pub mod logs;
 pub mod look;
 pub mod model;
 pub mod origin;
+pub mod outcome;
 pub mod policy;
 pub mod prompt;
 pub(crate) mod prompts;
@@ -62,6 +63,7 @@ pub mod tally;
 pub mod tempo;
 pub mod trust;
 pub mod understanding;
+pub mod workflow;
 
 /// Names of the watches doppel knows. A standing instruction may switch any
 /// of them off; the collectors live in `src-tauri` (they shell out to `gh`

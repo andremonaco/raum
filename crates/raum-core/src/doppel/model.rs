@@ -231,6 +231,14 @@ pub struct DoppelItem {
     /// The commit raum pushed for that fix, last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_pushed: Option<String>,
+    /// What raum recorded about pushing that fix, before the push left raum
+    /// and after: under whose authority, and the exact repository,
+    /// destination, commit and pull request. Only a receipt of an automatic
+    /// push of exactly the commit at the pull request's head lets doppel
+    /// merge it on its own (`commands/doppel/publish.rs::merge_decision`).
+    /// `None`: not pushed, or pushed before receipts; never merged on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_push_receipt: Option<PushReceipt>,
     /// The developer said no to pushing a commit of this fix: no automatic
     /// attempt starts on it until they start one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -349,6 +357,70 @@ pub struct FixPr {
     /// doppel may merge it on its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+}
+
+/// Under whose authority raum pushed a fix's commit. The discriminants
+/// keep Unknown the narrowest even though serde requires it last.
+/// Only [`PushAuthority::Automatic`] lets doppel merge the fix's
+/// pull request on its own; an approval of one push is no approval to merge.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PushAuthority {
+    /// The developer's Allow on that fix's push question.
+    Owner = 1,
+    /// No question: the setup said to handle the fix's stage and nothing
+    /// about the fix asked first.
+    Automatic = 2,
+    /// Nobody can tell: raum found the commit on the remote without having
+    /// recorded first that it was about to push it. Also what an older build
+    /// reads a newer authority as.
+    #[default]
+    #[serde(other)]
+    Unknown = 0,
+}
+
+/// What raum records about pushing a fix's commit
+/// (`commands/doppel/publish.rs`). Written before the push leaves raum,
+/// confirmed once the remote shows the commit, and bound to the pull request
+/// once that is known. A publication a quit cut off resumes under the
+/// narrower of the authority it started with and the one it resumes under,
+/// never a broader one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PushReceipt {
+    pub authority: PushAuthority,
+    /// The card whose fix it is.
+    pub item_id: String,
+    /// `host/owner/repo` of the destination, lowercase; empty when its URL
+    /// names no such repository (a local path).
+    pub repository: String,
+    /// Where the commit goes: remote URL, branch and base.
+    pub destination: Destination,
+    /// The commit.
+    pub commit: String,
+    /// The remote showed `commit` on the branch after raum's push, or after
+    /// a push recorded here before a quit cut it off.
+    pub confirmed: bool,
+    /// The pull request raum opened, or found open, for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<u64>,
+    /// When this was last written.
+    pub at_ms: u64,
+}
+
+impl PushReceipt {
+    /// Whether this records exactly this push: the same card, destination
+    /// and commit.
+    #[must_use]
+    pub fn is_for(&self, item_id: &str, destination: &Destination, commit: &str) -> bool {
+        !item_id.is_empty()
+            && !commit.is_empty()
+            && self.item_id == item_id
+            && &self.destination == destination
+            && self.commit == commit
+    }
 }
 
 /// What changed about an item's pull request since it was last seen.
@@ -1824,5 +1896,86 @@ mod tests {
             ..DoppelItem::default()
         };
         assert_eq!(serde_json::to_value(&item).unwrap()["fixWorktree"], "/wt");
+    }
+
+    /// A fix pushed before receipts has none, and nothing is written for
+    /// it; a receipt round-trips, names one push only, and an authority a
+    /// newer raum wrote reads as unknown, which never merges on its own.
+    #[test]
+    fn a_push_receipt_names_one_push_and_old_fixes_have_none() {
+        let old: DoppelItem =
+            serde_json::from_str(r#"{"id":"ab12cd","fixPushed":"0123abc"}"#).unwrap();
+        assert_eq!(old.fix_pushed.as_deref(), Some("0123abc"));
+        assert_eq!(old.fix_push_receipt, None);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("fixPushReceipt")
+                .is_none()
+        );
+
+        let dest = Destination {
+            url: "https://github.com/o/r.git".into(),
+            branch: "doppel/fix-ab12cd".into(),
+            base: "main".into(),
+        };
+        let receipt = PushReceipt {
+            authority: PushAuthority::Automatic,
+            item_id: "ab12cd".into(),
+            repository: "github.com/o/r".into(),
+            destination: dest.clone(),
+            commit: "0123abc".into(),
+            confirmed: true,
+            pull_request: Some(7),
+            at_ms: 5,
+        };
+        let item = DoppelItem {
+            fix_push_receipt: Some(receipt.clone()),
+            ..old
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["fixPushReceipt"]["authority"], "automatic");
+        assert_eq!(json["fixPushReceipt"]["pullRequest"], 7);
+        assert_eq!(
+            json["fixPushReceipt"]["destination"]["branch"],
+            "doppel/fix-ab12cd"
+        );
+        let back: DoppelItem = serde_json::from_value(json).unwrap();
+        assert_eq!(back.fix_push_receipt.as_ref(), Some(&receipt));
+
+        let newer: PushReceipt =
+            serde_json::from_str(r#"{"authority":"delegated","commit":"0123abc"}"#).unwrap();
+        assert_eq!(newer.authority, PushAuthority::Unknown);
+        assert_eq!(PushReceipt::default().authority, PushAuthority::Unknown);
+        assert!(PushAuthority::Unknown < PushAuthority::Owner);
+        assert!(PushAuthority::Owner < PushAuthority::Automatic);
+        assert_eq!(
+            PushAuthority::Automatic.min(PushAuthority::Owner),
+            PushAuthority::Owner
+        );
+
+        assert!(receipt.is_for("ab12cd", &dest, "0123abc"));
+        assert!(
+            !receipt.is_for("ab12cd", &dest, "4567def"),
+            "another commit"
+        );
+        assert!(!receipt.is_for("ff0000", &dest, "0123abc"), "another card");
+        let elsewhere = Destination {
+            branch: "doppel/other".into(),
+            ..dest.clone()
+        };
+        assert!(
+            !receipt.is_for("ab12cd", &elsewhere, "0123abc"),
+            "another branch"
+        );
+        let other_remote = Destination {
+            url: "https://github.com/o/fork.git".into(),
+            ..dest.clone()
+        };
+        assert!(
+            !receipt.is_for("ab12cd", &other_remote, "0123abc"),
+            "another remote"
+        );
+        assert!(!PushReceipt::default().is_for("", &Destination::default(), ""));
     }
 }

@@ -914,15 +914,38 @@ mod tests {
             .find(|(path, _)| path.ends_with("doppel/service.rs"))
             .map(|(_, text)| text.as_str())
             .unwrap();
-        // A merge of doppel's own fix is asked only from the one place that
-        // checks the developer's setup again right before it.
+        // A merge of doppel's own fix is asked only through the app's merge
+        // transport, at exactly the selected pull request and head, and that
+        // only from the one place that checks the developer's setup, the
+        // fix's push record and that same target again right before it.
         let callers = calls("merge_own_fix");
         assert_eq!(callers.len(), 1, "merge_own_fix is called from {callers:?}");
-        assert!(callers[0].ends_with("doppel/service.rs"));
-        let merging = &service[service.find("async fn merge_own_fix").unwrap()..];
+        assert!(callers[0].ends_with("doppel/publish.rs"));
+        let publish = files
+            .iter()
+            .find(|(path, _)| path.ends_with("doppel/publish.rs"))
+            .map(|(_, text)| text.as_str())
+            .unwrap();
+        let transport = &publish[publish.find("impl MergeEnv for AppEnv {").unwrap()..];
+        let transport = &transport[..transport.find("\n}\n").unwrap()];
+        assert!(transport.contains("::merge_own_fix(root, number, url, head, allowed)"));
+        let merge_callers: Vec<&str> = files
+            .iter()
+            .filter(|(path, _)| !path.ends_with("github/merge.rs"))
+            .filter(|(_, text)| text.contains(".merge_fix("))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(
+            merge_callers.len(),
+            1,
+            "merge_fix is called from {merge_callers:?}"
+        );
+        assert!(merge_callers[0].ends_with("doppel/service.rs"));
+        let merging = &service[service.find("async fn merge_own_fix_with(").unwrap()..];
         let merging = &merging[..merging.find("\n    }\n").unwrap()];
-        assert!(merging.contains("self.may_merge_fix(&store, slug, root, &id)"));
-        assert!(merging.contains("::merge_own_fix(root, pr.number"));
+        assert!(merging.contains("self.may_merge_fix(&store, slug, root, &target)"));
+        assert!(merging.contains("github.merge_fix(root, &target, allowed)"));
+        assert_eq!(service.matches(".merge_fix(").count(), 1);
         // A revert is opened only on the developer's Undo, and only its
         // pull request is merged, only from the one place that checks the
         // ledger still waits on it.

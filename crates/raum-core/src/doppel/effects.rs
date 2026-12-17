@@ -27,6 +27,7 @@ use super::ledger::{MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_C
 use super::model::{
     EscalationMode, MessageScope, Refusal, ReplyCertainty, ThreadMessage, WorkKind,
 };
+use super::outcome::DelegationTerms;
 use super::secrets::redact_text;
 use super::trust::Capability;
 use super::understanding::Part;
@@ -214,6 +215,16 @@ pub enum Effect {
         text: String,
         pauses: bool,
     },
+    /// They handed doppel a result to own, read by code from their own
+    /// words (`outcome::read_delegation`), never from the ingestion's
+    /// reading. The service decides it: `Applied` once accepted, with the
+    /// receipt code made from the record as its `note`; `Awaiting` until
+    /// they click on exactly these terms; `Refused` with the one question,
+    /// or why not. `outcome_id`: the outcome this message opened.
+    Outcome {
+        terms: DelegationTerms,
+        outcome_id: Option<String>,
+    },
 }
 
 impl Effect {
@@ -238,6 +249,7 @@ impl Effect {
             Self::Support { .. } => "support",
             Self::Note { .. } => "note",
             Self::Wrong { .. } => "wrong",
+            Self::Outcome { .. } => "outcome",
         }
     }
 
@@ -252,13 +264,19 @@ impl Effect {
     }
 
     /// Is it carried out after the turn is committed (a start, work in
-    /// several projects)? Committed first, so a crash can lose it but never
-    /// do it twice.
+    /// several projects, the first read of an outcome it opened)? Committed
+    /// first, so a crash can lose it but never do it twice.
     #[must_use]
     pub fn after_commit(&self) -> bool {
         matches!(
             self,
-            Self::Start { .. } | Self::Tasks { .. } | Self::Updates { .. }
+            Self::Start { .. }
+                | Self::Tasks { .. }
+                | Self::Updates { .. }
+                | Self::Outcome {
+                    outcome_id: Some(_),
+                    ..
+                }
         )
     }
 }

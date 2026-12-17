@@ -158,15 +158,32 @@ enum Opened {
 
 impl DoppelService {
     /// Whether doppel merges Dependabot updates in `slug` now, read fresh:
-    /// maintenance at Merge it, a merge policy in force, and nothing that
-    /// holds a merge (`publish::update_merge_refusal`). Checked again right
-    /// before each write of a group.
+    /// maintenance at Merge it, a merge policy in force, nothing that holds
+    /// a merge (`publish::update_merge_refusal`), and the shared decision
+    /// on it (`DoppelService::maintains_now`). Checked again right before
+    /// each write of a group.
     fn groups_updates(&self, store: &ConfigStore, slug: &str, root: &Path) -> bool {
         self.fresh(store, slug, root).is_some_and(|(cfg, ledger)| {
             cfg.level(WorkStage::Maintain) == Some(Level::Merge)
                 && dependabot_policy(&cfg, &ledger) != DependabotMerge::Off
                 && update_merge_refusal(&ledger, now_ms()).is_none()
-        })
+        }) && self.maintains_now(store, slug)
+    }
+
+    /// Whether doppel may merge update `pr` alone in `slug` now, read
+    /// fresh: in the merge range in force (`watch::can_auto_merge`) and by
+    /// the shared decision on it (`DoppelService::maintains_now`). What
+    /// holds every merge (`publish::update_merge_refusal`) is read beside.
+    fn merges_alone(
+        &self,
+        store: &ConfigStore,
+        slug: &str,
+        root: &Path,
+        pr: &watch::DependabotPr,
+    ) -> bool {
+        self.current_merge_policy(store, slug, root)
+            .is_some_and(|policy| watch::can_auto_merge(pr, policy))
+            && self.maintains_now(store, slug)
     }
 
     /// Merge the Dependabot updates doppel may this beat: follow the group
@@ -575,9 +592,7 @@ impl DoppelService {
                     state
                         .config_store
                         .lock()
-                        .ok()
-                        .and_then(|store| self.current_merge_policy(&store, slug, root))
-                        .is_some_and(|policy| watch::can_auto_merge(pr, policy))
+                        .is_ok_and(|store| self.merges_alone(&store, slug, root, pr))
                         && held().is_none()
                 },
             )

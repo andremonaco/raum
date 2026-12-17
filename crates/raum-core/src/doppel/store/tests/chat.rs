@@ -704,6 +704,15 @@ fn every_kind() -> Vec<Effect> {
             text: "Runs on Fly as shop-web".into(),
             pauses: true,
         },
+        Effect::Outcome {
+            terms: crate::doppel::outcome::DelegationTerms {
+                project_slug: "p".into(),
+                project_name: "Shop".into(),
+                version: "0.3.0".into(),
+                ..Default::default()
+            },
+            outcome_id: Some("o123".into()),
+        },
         Effect::Stage {
             stage: crate::config::WorkStage::Release,
             level: crate::config::Level::Handle,
@@ -727,6 +736,7 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Support { .. }
             | Effect::Note { .. }
             | Effect::Wrong { .. }
+            | Effect::Outcome { .. }
             | Effect::Stage { .. } => {}
         }
     }
@@ -806,6 +816,7 @@ fn every_effect_kind_round_trips_through_its_row() {
             "support",
             "note",
             "wrong",
+            "outcome",
             "stage"
         ]
     );

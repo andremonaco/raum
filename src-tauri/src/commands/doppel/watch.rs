@@ -50,6 +50,7 @@ use raum_core::doppel::routines::parse_utc_offset;
 use raum_core::doppel::sources::{
     Feed, SourceState, SourceStatus, WATCH_OUTPUT_CHARS, WatchOutcome, builtin_source, watch_status,
 };
+use raum_core::doppel::workflow::{CiObservation, RunRef, SHARED_NAME, Seen, WorkflowRef};
 use raum_core::doppel::{
     Fact, FixPr, WATCH_AUDIT, WATCH_CI, WATCH_DEPENDABOT_PRS, WATCH_DEPLOYMENTS, WATCH_ISSUES,
     WATCH_PULL_REQUESTS, WATCH_SECURITY_ALERTS, redact_text,
@@ -61,6 +62,8 @@ use crate::commands::github::gh;
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod workflow_tests;
 
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Ceiling on one run of a probe or a custom watch.
@@ -147,6 +150,11 @@ pub struct WatchReport {
     /// The open issues, one row each, when the issues watch ran: what
     /// respond's sync reads (`duties::respond`).
     pub issues: Vec<IssueRow>,
+    /// What the CI watch read about each workflow's newest finished run on
+    /// the default branch, by repository, workflow and run id, when it ran
+    /// and GitHub said: what learned responsibilities bind an incident to
+    /// (`workflow::observe`). Ids and names only, never a log.
+    pub ci: Option<CiObservation>,
 }
 
 impl WatchReport {
@@ -176,6 +184,9 @@ impl WatchReport {
         self.dependabot.extend(polled.dependabot);
         self.alerts.extend(polled.alerts);
         self.issues.extend(polled.issues);
+        if polled.ci.is_some() {
+            self.ci = polled.ci;
+        }
     }
 }
 
@@ -195,6 +206,8 @@ struct Polled {
     /// It found more than it reports (past [`MAX_FACTS_PER_WATCH`]): only
     /// the keys it returned are judged.
     capped: bool,
+    /// The CI watch's identities of what it read ([`WatchReport::ci`]).
+    ci: Option<CiObservation>,
 }
 
 impl Polled {
@@ -472,37 +485,54 @@ fn security_alerts_polled(json: &Value) -> Polled {
 }
 
 async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
-    let branch = gh::run(
+    let repo = gh::run(
         root,
         &[
             "repo",
             "view",
             "--json",
-            "defaultBranchRef",
-            "-q",
-            ".defaultBranchRef.name",
+            "defaultBranchRef,id,nameWithOwner",
         ],
     )
     .await;
-    let branch = gh_ok(branch)?.stdout.trim().to_string();
+    let repo = gh_json(repo)?;
+    let branch = str_at(&repo, &["defaultBranchRef", "name"])
+        .trim()
+        .to_string();
     if branch.is_empty() {
         return Err("the repository has no default branch on GitHub".to_string());
     }
-    let out = gh::run(
-        root,
-        &[
-            "run",
-            "list",
-            "--branch",
-            &branch,
-            "--limit",
-            CI_RUNS_LISTED,
-            "--json",
-            "workflowName,status,conclusion,url,headSha",
-        ],
-    )
-    .await;
-    let runs = gh_json(out)?;
+    let list = |fields: &'static str| {
+        let branch = branch.clone();
+        async move {
+            gh::run(
+                root,
+                &[
+                    "run",
+                    "list",
+                    "--branch",
+                    &branch,
+                    "--limit",
+                    CI_RUNS_LISTED,
+                    "--json",
+                    fields,
+                ],
+            )
+            .await
+        }
+    };
+    // With the ids learned responsibilities bind to; a `gh` too old to
+    // know one of them still gets the plain list, without identities.
+    let (runs, ci) = match gh_json(list(CI_RUN_FIELDS).await) {
+        Ok(runs) => {
+            let observed = parse_ci_observation(&repo, &runs, &branch);
+            (runs, Some(observed))
+        }
+        Err(e) if e.to_ascii_lowercase().contains("unknown json field") => {
+            (gh_json(list(CI_RUN_FIELDS_PLAIN).await)?, None)
+        }
+        Err(e) => return Err(e),
+    };
     let mut facts = parse_ci_runs(&runs, &branch);
     // A workflow with no finished run in the window (a nightly one in a
     // busy repository) is unknown: its last failure stands.
@@ -520,7 +550,7 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
                 "--limit",
                 "20",
                 "--json",
-                "workflowName,status,conclusion,url,headSha",
+                CI_RUN_FIELDS_PLAIN,
             ],
         )
         .await;
@@ -534,8 +564,100 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
     Ok(Some(Polled {
         judged: Some(judged),
         facts,
+        ci,
         ..Polled::default()
     }))
+}
+
+/// What `gh run list` is asked for on the default branch: what the facts
+/// read, and the ids of the repository's workflow and run (`databaseId`
+/// stays the same across a rerun), the branch it ran on and what started
+/// it.
+const CI_RUN_FIELDS: &str =
+    "workflowName,status,conclusion,url,headSha,databaseId,workflowDatabaseId,headBranch,event";
+/// What the facts alone read.
+const CI_RUN_FIELDS_PLAIN: &str = "workflowName,status,conclusion,url,headSha";
+
+/// Why a workflow's run cannot be told apart, for the owner.
+const NO_IDS: &str = "GitHub did not say which workflow or run this is";
+const NO_REPO: &str = "GitHub did not say which repository this is";
+const OTHER_BRANCH: &str = "its newest run was not a push to the default branch";
+
+/// Per default-branch workflow key, what its newest finished run is, by
+/// id: the same run `parse_ci_runs` reads. Two workflows sharing one name
+/// (two files, or one renamed onto another's name) are ambiguous, and so is
+/// a run of a pull request whose branch has the default branch's name, or
+/// one GitHub gave no ids for. A workflow with no finished run in the
+/// window is absent: unknown, not passing.
+pub fn parse_ci_observation(repo: &Value, runs: &Value, branch: &str) -> CiObservation {
+    let repo_id = str_at(repo, &["id"]).trim().to_string();
+    let name = str_at(repo, &["nameWithOwner"]).trim().to_string();
+    let rows: Vec<&Value> = runs.as_array().into_iter().flatten().collect();
+    let mut workflows = std::collections::BTreeMap::new();
+    for run in &rows {
+        let workflow = str_at(run, &["workflowName"]);
+        let key = branch_key(workflow);
+        if workflow.is_empty()
+            || workflows.contains_key(&key)
+            || str_at(run, &["status"]) != "completed"
+        {
+            continue;
+        }
+        let ambiguous = |why: &str| Seen::Ambiguous {
+            why: why.to_string(),
+        };
+        let ids: std::collections::BTreeSet<u64> = rows
+            .iter()
+            .filter(|r| str_at(r, &["workflowName"]) == workflow)
+            .filter_map(|r| r.get("workflowDatabaseId").and_then(Value::as_u64))
+            .filter(|id| *id != 0)
+            .collect();
+        let workflow_id = run
+            .get("workflowDatabaseId")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let run_id = run.get("databaseId").and_then(Value::as_u64).unwrap_or(0);
+        let head_branch = str_at(run, &["headBranch"]);
+        let event = str_at(run, &["event"]);
+        let seen = if repo_id.is_empty() {
+            ambiguous(NO_REPO)
+        } else if ids.len() > 1 {
+            ambiguous(SHARED_NAME)
+        } else if workflow_id == 0 || run_id == 0 {
+            ambiguous(NO_IDS)
+        } else if (!head_branch.is_empty() && head_branch != branch)
+            || event.starts_with("pull_request")
+        {
+            ambiguous(OTHER_BRANCH)
+        } else {
+            Seen::Run {
+                workflow: WorkflowRef {
+                    repo_id: repo_id.clone(),
+                    repo: name.clone(),
+                    workflow_id,
+                    workflow: workflow.to_string(),
+                    branch: branch.to_string(),
+                },
+                run: RunRef {
+                    run_id,
+                    head_sha: str_at(run, &["headSha"]).to_string(),
+                    url: str_at(run, &["url"]).to_string(),
+                    event: event.to_string(),
+                },
+                failing: matches!(
+                    str_at(run, &["conclusion"]),
+                    "failure" | "timed_out" | "startup_failure"
+                ),
+            }
+        };
+        workflows.insert(key, seen);
+    }
+    CiObservation {
+        repo_id,
+        repo: name,
+        default_branch: branch.to_string(),
+        workflows,
+    }
 }
 
 /// The newest published release's tag (not a draft or a prerelease).

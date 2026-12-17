@@ -248,6 +248,30 @@ pub(super) fn acted(svc: &DoppelService, slug: &str, subject: &str, text: &str, 
     record(svc, slug, Some(episode));
 }
 
+/// Rows read per kind when looking for the owner's remarks about replies.
+const REPLY_ROWS_READ: usize = 500;
+
+/// The owner's remarks about reply detail in `slug` that are still kept
+/// ([`learning::EPISODE_KEEP_MS`]), oldest first
+/// (`learning::reply_requests`): what they wrote to doppel here, and, while
+/// `sessions_on`, what they typed to their agents themselves. Nothing of
+/// another project is read.
+pub(super) fn reply_requests_in(
+    store: &DoppelStore,
+    slug: &str,
+    sessions_on: bool,
+    now: u64,
+) -> Vec<learning::ReplyRequest> {
+    let since = now.saturating_sub(learning::EPISODE_KEEP_MS);
+    let said = store.read_by_role(slug, ThreadRole::User, since, REPLY_ROWS_READ);
+    let prompts = if sessions_on {
+        store.typed_prompts_since(slug, since, REPLY_ROWS_READ)
+    } else {
+        Vec::new()
+    };
+    learning::reply_requests(&said, &prompts, sessions_on)
+}
+
 /// What a reflection on `slug` is shown, read from the store: the prompts
 /// the developer typed in the last 30 days, what they wrote to doppel since
 /// it last thought things over (each with the message it answers and the

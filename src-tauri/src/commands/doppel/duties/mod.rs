@@ -62,6 +62,13 @@ pub(super) async fn after_beat<R: Runtime>(
 ) {
     let now = now_ms();
     follow(svc, slug, root, cfg, report, probes, now).await;
+    super::outcome::after_beat(svc, app, slug, root, cfg).await;
+    let observed = super::workflow::observe(svc.store(), slug, report, now);
+    let name = super::service::project_name(&app.state::<AppHandleState>().config_store, slug);
+    let offered = super::workflow::evaluate(svc, slug, cfg, &name, now);
+    if observed || offered {
+        super::notify(app, slug);
+    }
     // Explorations wait for a day with plenty of the budget left.
     let pace = svc.pace(
         &app.state::<AppHandleState>(),

@@ -1,14 +1,15 @@
 //! "While you were away": what doppel found, handled, followed and spent
 //! since a moment, counted from the ledgers and the duties — no model
 //! involved. And the last seven days: what doppel cost beside what came of
-//! it ([`doppel_week`], plan 20 §3.2).
+//! it, and how much of those days nothing was observed ([`doppel_week`],
+//! plan 20 §3.2; `tally::results` for the work it was given).
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use raum_core::doppel::duty::covering;
 use raum_core::doppel::runtime::RuntimeGap;
-use raum_core::doppel::tally::{Week, week};
+use raum_core::doppel::tally::{self, Results, Week, week};
 use raum_core::doppel::{
     Actor, DismissReason, DoppelItem, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, ItemKind,
     ItemStatus, Ledger, RunRecord,
@@ -71,7 +72,7 @@ pub struct BriefDuty {
     pub standing: bool,
 }
 
-/// A span in the window in which raum was closed, so nothing was watched.
+/// A span in which raum was closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosedSpan {
@@ -103,8 +104,7 @@ pub struct DoppelBriefing {
     /// What doppel follows, project by project: in each, what waits on the
     /// developer, then failures still reported, then what was settled.
     pub duties: Vec<BriefDuty>,
-    /// When raum was closed in the window, oldest first: nothing was
-    /// watched then. The briefing says this first.
+    /// When raum was closed in the window, oldest first. The briefing says this first.
     pub closed: Vec<ClosedSpan>,
 }
 
@@ -409,7 +409,8 @@ fn visible_slugs(state: &AppHandleState) -> Vec<String> {
 
 /// What doppel cost and what came of it over the last seven days, in one
 /// project or summed over every visible one. Counted from each ledger's
-/// day tally and what the ledger keeps (`tally::week`), no model involved.
+/// day tally and what the ledger keeps (`tally::week`), and from the
+/// attempts' receipts (`tally::results`), no model involved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoppelWeek {
@@ -441,6 +442,12 @@ pub struct DoppelWeek {
     pub wrong: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// What came of the work doppel was given, from its attempts' receipts,
+    /// with the jobs each count rests on.
+    pub results: Results,
+    /// How long raum was closed in those days while doppel was on for one
+    /// of the projects: nothing was observed then.
+    pub unobserved_ms: u64,
 }
 
 impl DoppelWeek {
@@ -490,11 +497,73 @@ fn week_of(
         Some(slug) => vec![slug],
         None => visible_slugs(state),
     };
-    let weeks: Vec<Week> = slugs
-        .iter()
-        .map(|slug| week(&svc.ledger(slug), now_ms))
-        .collect();
-    DoppelWeek::of(&weeks, now_ms)
+    let store = svc.store();
+    let mut weeks: Vec<Week> = Vec::with_capacity(slugs.len());
+    let mut results = Results::default();
+    for slug in &slugs {
+        let ledger = svc.ledger(slug);
+        let w = week(&ledger, now_ms);
+        let records = tally::attempt_records(store, slug, w.since_ms);
+        let duties = if records.is_empty() {
+            Vec::new()
+        } else {
+            briefing_duties(store, slug, w.since_ms)
+        };
+        results.add(tally::results(
+            slug, &records, &ledger, &duties, w.since_ms, now_ms,
+        ));
+        weeks.push(w);
+    }
+    let mut out = DoppelWeek::of(&weeks, now_ms);
+    out.results = results;
+    // When raum was closed counts only where doppel watches, as in the
+    // briefing.
+    let gaps = store.gaps_between(out.since_ms, now_ms);
+    if !gaps.is_empty()
+        && DoppelService::active_projects_in(state)
+            .iter()
+            .any(|(slug, ..)| slugs.contains(slug))
+    {
+        out.unobserved_ms = tally::unobserved_ms(&gaps, out.since_ms, now_ms);
+    }
+    out
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feedback {
+    Incorrect,
+    Unnecessary,
+}
+
+/// Owner feedback only annotates an existing result in this project.
+/// The receipt key makes a repeated click idempotent.
+#[tauri::command(async)]
+pub fn doppel_week_feedback<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    attempt_id: i64,
+    feedback: Feedback,
+) -> Result<(), String> {
+    let store = svc.store();
+    let attempt = store
+        .attempt(&project_slug, attempt_id)
+        .ok_or("That job is gone.")?;
+    let receipt = match feedback {
+        Feedback::Incorrect
+            if attempt.state == raum_core::doppel::store::delegation::AttemptState::Verified =>
+        {
+            tally::correction(attempt_id)
+        }
+        Feedback::Incorrect => return Err("That job has no verified result.".into()),
+        Feedback::Unnecessary => tally::unnecessary(attempt_id),
+    };
+    store
+        .record_receipt(&project_slug, &receipt, now_ms())
+        .map_err(|e| e.to_string())?;
+    super::notify(&app, &project_slug);
+    Ok(())
 }
 
 /// The last seven days of one project, or of every visible one (`None`).
@@ -828,12 +897,112 @@ mod tests {
             "wrong",
             "inputTokens",
             "outputTokens",
+            "results",
+            "unobservedMs",
         ];
         let mut keys = keys;
         keys.sort_unstable();
         expected.sort_unstable();
         assert_eq!(keys, expected);
         assert!(json["costMicros"].is_u64() && json["days"].is_u64());
+        assert_eq!(
+            json["results"],
+            serde_json::json!({
+                "eligible": 0, "unasked": 0, "verified": 0, "steppedIn": 0,
+                "unnecessary": 0, "corrected": 0, "reverted": 0, "links": [],
+            })
+        );
+    }
+
+    #[test]
+    fn the_week_counts_what_came_of_delegated_work_and_what_was_not_watched() {
+        use raum_core::doppel::store::delegation::{
+            AttemptAction, AttemptKey, AttemptState, DecisionMode, Evidence, Provenance,
+            Repository, Reservation, ReserveRequest, Settlement, SourceKind, SourceRef,
+        };
+        use raum_core::doppel::tally::{DAY_MS, LinkKind};
+        let dir = tempfile::tempdir().unwrap();
+        let (state, svc) = three_projects(dir.path());
+        let now = 400 * DAY_MS + 1_000;
+        // An accepted responsibility's investigation, done and verified by
+        // doppel on its own, in a visible project and in the hidden one.
+        let done = |slug: &str| {
+            let store = svc.store();
+            let request = ReserveRequest {
+                repository: Repository {
+                    root: format!("/work/{slug}"),
+                    remote: None,
+                },
+                key: AttemptKey::new("card:ci0001", AttemptAction::Investigate, "abc1234"),
+                source: SourceRef {
+                    kind: SourceKind::Responsibility,
+                    reference: "resp:ci".into(),
+                    provenance: Provenance::Automatic,
+                    ..SourceRef::default()
+                },
+                explicit_retry: false,
+            };
+            let Reservation::New(attempt) =
+                store.reserve_attempt(slug, &request, now - 30).unwrap()
+            else {
+                panic!("not reserved");
+            };
+            store
+                .begin_attempt(slug, attempt.id, &Evidence::default(), now - 20)
+                .unwrap();
+            let verified = Settlement::new(AttemptState::Verified, DecisionMode::Automatic);
+            store
+                .settle_attempt(slug, attempt.id, &verified, now - 10)
+                .unwrap();
+            svc.mutate(slug, |ledger, _| {
+                ledger.items.push(DoppelItem {
+                    id: "ci0001".into(),
+                    title: "CI fails on main".into(),
+                    kind: ItemKind::Risk,
+                    ..DoppelItem::default()
+                });
+                true
+            });
+        };
+        done("p1");
+        done("h");
+        svc.store()
+            .record_gap(&RuntimeGap {
+                id: 0,
+                from_ms: now - 3_000,
+                to_ms: now - 1_000,
+            })
+            .unwrap();
+
+        let p1 = week_of(&state, &svc, Some("p1".into()), now);
+        assert_eq!(
+            (p1.results.eligible, p1.results.unasked, p1.results.verified),
+            (1, 1, 1)
+        );
+        assert_eq!(p1.results.links.len(), 1);
+        let link = &p1.results.links[0];
+        assert_eq!(link.kind, LinkKind::Unasked);
+        assert_eq!(
+            (link.project_slug.as_str(), link.title.as_deref()),
+            ("p1", Some("CI fails on main"))
+        );
+        // doppel is off: raum being closed hid nothing it would have watched.
+        assert_eq!(p1.unobserved_ms, 0);
+        // Every visible project: the hidden one left out.
+        let all = week_of(&state, &svc, None, now);
+        assert_eq!((all.results.eligible, all.results.unasked), (1, 1));
+
+        // With doppel on, the span raum was closed is not observed.
+        {
+            let config = state.config_store.lock().unwrap();
+            let mut settings = config.read_config().unwrap();
+            settings.doppel.enabled = true;
+            config.write_config(&settings).unwrap();
+        }
+        let p1 = week_of(&state, &svc, Some("p1".into()), now);
+        assert_eq!(p1.unobserved_ms, 2_000);
+        // The same counts when asked again: nothing is counted twice.
+        assert_eq!(week_of(&state, &svc, Some("p1".into()), now), p1);
     }
 
     #[test]

@@ -287,10 +287,13 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 Err(_) => refuse(e, CHANGED_SINCE, now_ms),
             }
         }
+        // An outcome is accepted by the service (`outcome::accept_in`),
+        // never on the ledger.
         Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Stage { .. }
-        | Effect::Learned { .. } => {}
+        | Effect::Learned { .. }
+        | Effect::Outcome { .. } => {}
     }
 }
 
@@ -456,7 +459,8 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Stage { .. }
-        | Effect::Verdict { .. } => false,
+        | Effect::Verdict { .. }
+        | Effect::Outcome { .. } => false,
     };
     if !done {
         let nothing = matches!(

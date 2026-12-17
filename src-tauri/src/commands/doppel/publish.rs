@@ -25,6 +25,24 @@
 //! (`runtime::resume_publishing`). Every outcome is posted once, and a retry
 //! of a commit already pushed does nothing.
 //!
+//! Whether a fix goes without asking is read again when the push would
+//! leave raum, not when its turn ended ([`unasked_now`]): [`unasked`] and
+//! the shared decision on the push ([`policy_hold`]) on the files and the
+//! ledger as they are then, and once more right before the push and before
+//! its pull request is opened. What changed in between (a pause, a revoked
+//! fix, a takeover, a stage lowered, a file that no longer reads) leaves
+//! the commit where it is and asks instead.
+//!
+//! Each push is on record before it leaves raum (`PushReceipt` on the card:
+//! under whose authority, which repository, destination and commit), then
+//! confirmed once the remote shows the commit and bound to its pull request.
+//! A publication a quit cut off resumes under the narrower of the authority
+//! it started with and the one it resumes under; a commit found on the
+//! remote that raum had not recorded has no authority raum can show. Only an
+//! automatic push on record lets doppel merge the fix on its own
+//! ([`merge_decision`]), and only for exactly the pull request and head it
+//! selected.
+//!
 //! Git runs with the repository's shared git directory (`--git-dir`), never
 //! inside the fix's worktree, whose per-worktree config the fix could have
 //! written; the push runs without hooks (`--no-verify`, `core.hooksPath`
@@ -37,17 +55,25 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use raum_core::config::DoppelConfig;
+use raum_core::config::{DoppelConfig, DoppelOverlay, resolve_doppel_config};
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
+use raum_core::doppel::model::{PushAuthority, PushReceipt};
+use raum_core::doppel::policy::{Action, Context, Live};
 use raum_core::doppel::publish::{self as rules, Destination, short_sha};
+use raum_core::doppel::store::delegation::{AttemptState, Evidence};
 use raum_core::doppel::tally::DAY_MS;
-use raum_core::doppel::{DutyFilter, ItemStatus, Ledger, ThreadRole, WATCH_CI, WATCH_DEPLOYMENTS};
+use raum_core::doppel::{
+    DoppelItem, DutyFilter, ItemStatus, Ledger, ThreadRole, WATCH_CI, WATCH_DEPLOYMENTS,
+};
+use raum_core::store::ConfigStore;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
 use super::DoppelService;
+use super::delegation::publication::{self, Publication};
 use super::service::now_ms;
+use crate::commands::github::DependabotMergeOutcome;
 use crate::git::git_common_dir;
 
 /// What one publish attempt came to.
@@ -115,6 +141,8 @@ struct Subject {
     taken_over: bool,
     live: bool,
     pushed: Option<String>,
+    /// What raum recorded of its last push of the fix.
+    receipt: Option<PushReceipt>,
     why: String,
     /// The titles of the cards that joined it: the same change settles them.
     also: Vec<String>,
@@ -138,6 +166,7 @@ impl Subject {
                     taken_over: item.fix_taken_over,
                     live: item.status.is_live(),
                     pushed: item.fix_pushed.clone(),
+                    receipt: item.fix_push_receipt.clone(),
                     why: item.why.clone(),
                     also: item.joined.iter().map(|j| j.title.clone()).collect(),
                     evidence: item.evidence.clone(),
@@ -152,21 +181,27 @@ impl Subject {
     }
 
     /// Change the ledger's record of it; `f` says whether it changed.
-    fn update(
-        &self,
-        svc: &DoppelService,
-        slug: &str,
-        f: impl FnOnce(&mut bool, &mut Option<String>) -> bool,
-    ) {
+    fn update(&self, svc: &DoppelService, slug: &str, f: impl FnOnce(&mut DoppelItem) -> bool) {
         svc.mutate(slug, |ledger, now| match &self.kind {
             PublishKind::Fix(id) => ledger.item_mut(id).is_some_and(|i| {
-                let changed = f(&mut i.fix_handed_over, &mut i.fix_pushed);
+                let changed = f(i);
                 if changed {
                     i.updated_at_ms = now;
                 }
                 changed
             }),
         });
+    }
+
+    /// Put `receipt` on the card and read it back from the ledger: only a
+    /// record the ledger holds counts.
+    fn keep_receipt(&self, svc: &DoppelService, slug: &str, receipt: &PushReceipt) -> bool {
+        self.update(svc, slug, |item| {
+            let changed = item.fix_push_receipt.as_ref() != Some(receipt);
+            item.fix_push_receipt = Some(receipt.clone());
+            changed
+        });
+        Self::load(svc, slug, &self.kind).is_some_and(|now| now.receipt.as_ref() == Some(receipt))
     }
 }
 
@@ -209,18 +244,94 @@ pub(super) async fn publish_and_tell<R: Runtime>(
     slug: &str,
     kind: PublishKind,
 ) {
-    let cfg = {
+    let PublishKind::Fix(id) = &kind;
+    // Read when the push would leave raum, not when the turn ended: what
+    // changed in between holds it.
+    let handled = || {
         let state = app.state::<crate::state::AppHandleState>();
         let store = state.config_store.lock();
-        store
-            .ok()
-            .map(|store| super::config_for_project(&store, slug))
+        store.is_ok_and(|store| unasked_now(&store, svc, slug, id))
     };
-    let PublishKind::Fix(id) = &kind;
-    let handled = cfg.is_some_and(|cfg| unasked(&cfg, &svc.ledger(slug), id));
-    let outcome = publish(svc, &AppEnv, slug, &kind, handled).await;
-    info!(project = slug, ?kind, handled, ?outcome, "doppel: publish");
+    let outcome = publish(svc, &AppEnv, slug, &kind, &handled).await;
+    info!(project = slug, ?kind, ?outcome, "doppel: publish");
     super::notify(app, slug);
+}
+
+/// Whether raum pushes the fix of card `item_id` in `slug` without asking,
+/// on everything as read now: [`unasked`] on the settings in force and the
+/// ledger, and the shared decision on the push ([`policy_hold`]).
+pub(crate) fn unasked_now(
+    store: &ConfigStore,
+    svc: &DoppelService,
+    slug: &str,
+    item_id: &str,
+) -> bool {
+    settled_config(store, slug).is_some_and(|cfg| unasked(&cfg, &svc.ledger(slug), item_id))
+        && policy_hold(store, svc, slug, item_id, Action::Push).is_none()
+}
+
+/// Why the shared decision (`raum_core::doppel::policy::decide`) holds
+/// `action`, a push or a merge, on the fix of card `item_id` in `slug`, on
+/// everything as read now (`policy::read_in`): each settings file and every
+/// key in it that decides this, the ledger, the card's stage, where it came
+/// from, what the developer said of it and who pushed it. `None` when doppel
+/// may take it on its own. Asked beside [`unasked`] and [`merge_decision`],
+/// never instead of them.
+pub(crate) fn policy_hold(
+    store: &ConfigStore,
+    svc: &DoppelService,
+    slug: &str,
+    item_id: &str,
+    action: Action,
+) -> Option<String> {
+    let now = super::policy::read_in(store, svc, slug, false);
+    let Some(item) = now.card(item_id) else {
+        return Some("the card is gone".to_string());
+    };
+    // The worker is the one the fix ran on: raum records where a fix goes
+    // only for one that ran where it could not push (`dispatch.rs`).
+    let ctx = now.context();
+    let ctx = Context {
+        live: Live {
+            isolated_worker: item.fix_destination.is_some(),
+            ..ctx.live
+        },
+        ..ctx
+    };
+    let subject = super::policy::subject_for(action, item);
+    raum_core::doppel::policy::decide(action, &subject, &ctx).refusal()
+}
+
+/// The settings in force for `slug` (as `config_for_project` resolves
+/// them, from one read of each file), or `None` while the project is gone
+/// or its committed `.raum.toml` is there but cannot be read: what that
+/// file may have lowered is not known, so the fix asks first.
+fn settled_config(store: &ConfigStore, slug: &str) -> Option<DoppelConfig> {
+    let project = store.read_project(slug).ok().flatten()?;
+    let repo = current_overlay(store, &project.root_path).ok()?;
+    let global = store.read_config().map(|c| c.doppel).unwrap_or_default();
+    Some(resolve_doppel_config(&global, project.doppel.as_ref(), repo.as_ref()).0)
+}
+
+/// A committed `.raum.toml` is there but cannot be read or parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnreadableOverlay;
+
+/// The committed `[doppel]` of `.raum.toml` at `root`, read now: `None`
+/// when the file is absent, [`UnreadableOverlay`] when it is there but
+/// cannot be read or parsed (`ConfigStore::read_raum_toml` reads that as
+/// absent). What such a file may have lowered is unknown, so what doppel
+/// would do on its own past it waits.
+pub(crate) fn current_overlay(
+    store: &ConfigStore,
+    root: &Path,
+) -> Result<Option<DoppelOverlay>, UnreadableOverlay> {
+    let present = std::fs::symlink_metadata(root.join(".raum.toml")).is_ok();
+    match store.read_raum_toml(root) {
+        Ok(Some(toml)) => Ok(toml.doppel),
+        Ok(None) if !present => Ok(None),
+        Ok(None) | Err(_) => Err(UnreadableOverlay),
+    }
 }
 
 /// Whether raum pushes the fix of card `item_id` without asking: the
@@ -249,50 +360,176 @@ pub(crate) const SMALL_FIX_LINES: u64 = 200;
 /// The most of its own fixes doppel merges in one project in a day.
 pub(crate) const OWN_MERGES_PER_DAY: usize = 3;
 
-/// Why doppel does not merge the pull request of fix `item_id` now, or
-/// `None` when it may (README hard rule): it is pushed unasked
-/// ([`unasked`]) in a stage the developer said to merge
-/// (`DoppelConfig::merges_for`); nobody took the fix over; the pull request
-/// is open, green, and its head is still the commit raum pushed; it is
-/// small and changes nothing that always asks ([`rules::asks_first`]); the
-/// day's cap is not reached; and nothing is red on the default branch or
-/// in a deploy.
+/// The pull request of one of doppel's own fixes, as selected for a merge:
+/// what GitHub is asked to merge, and what the final check right before
+/// that call must find unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergeTarget {
+    /// The card whose fix it is.
+    pub item_id: String,
+    pub number: u64,
+    pub url: String,
+    /// The commit it is merged at, exactly.
+    pub head: String,
+}
+
+impl MergeTarget {
+    /// The pull request of `item`'s fix as last polled.
+    fn of(item: &DoppelItem) -> Option<Self> {
+        let pr = item.pr.as_ref()?;
+        Some(Self {
+            item_id: item.id.clone(),
+            number: pr.number,
+            url: pr.url.clone(),
+            head: pr.head_sha.clone().unwrap_or_default(),
+        })
+    }
+}
+
+/// doppel may merge exactly this pull request at exactly this head now.
+/// Only [`merge_decision`] makes one, once every guard held for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergeApproval {
+    target: MergeTarget,
+}
+
+impl MergeApproval {
+    /// What it approves.
+    pub(crate) fn target(&self) -> &MergeTarget {
+        &self.target
+    }
+}
+
+/// Whether doppel may merge `target`, the pull request of one of its own
+/// fixes, now (README hard rule): an approval of exactly that target, or
+/// why not. The card is still there and its pull request is still `target`
+/// (no other took its place); the fix is pushed unasked ([`unasked`]) in a
+/// stage the developer said to merge (`DoppelConfig::merges_for`); nobody
+/// took it over; the pull request is open and green and its head is still
+/// the commit raum pushed; raum's receipt shows it pushed exactly that
+/// commit automatically and opened exactly that pull request
+/// ([`automatic_push_refusal`]); it is small and changes nothing that always
+/// asks ([`rules::asks_first`]); the day's cap is not reached; and nothing
+/// is red on the default branch or in a deploy.
+pub(crate) fn merge_decision(
+    cfg: &DoppelConfig,
+    ledger: &Ledger,
+    target: &MergeTarget,
+    now_ms: u64,
+) -> Result<MergeApproval, &'static str> {
+    let Some(item) = ledger.items.iter().find(|i| i.id == target.item_id) else {
+        return Err("the fix is gone");
+    };
+    if !unasked(cfg, ledger, &item.id) || !cfg.merges_for(item.work_stage()) {
+        return Err("not a stage the developer said to merge");
+    }
+    if item.fix_taken_over || item.fix_handed_over {
+        return Err("the fix is the developer's");
+    }
+    let Some(pr) = &item.pr else {
+        return Err("no pull request");
+    };
+    if pr.number != target.number || pr.url != target.url {
+        return Err("another pull request took its place");
+    }
+    if pr.state != "open" || pr.checks != "green" {
+        return Err("not open and green");
+    }
+    let head = Some(target.head.as_str()).filter(|h| !h.is_empty());
+    if head.is_none() || pr.head_sha.as_deref() != head || item.fix_pushed.as_deref() != head {
+        return Err("its head is not the commit raum pushed");
+    }
+    if let Some(why) = automatic_push_refusal(item, target) {
+        return Err(why);
+    }
+    match (pr.additions, pr.deletions) {
+        (Some(added), Some(removed)) if added + removed <= SMALL_FIX_LINES => {}
+        _ => return Err("not small"),
+    }
+    if pr.files.is_empty() || rules::asks_first(&pr.files).is_some() {
+        return Err("it changes what always asks");
+    }
+    if ledger.fixes_merged_since(now_ms.saturating_sub(DAY_MS)) >= OWN_MERGES_PER_DAY {
+        return Err("the day's merges are used");
+    }
+    if red_on_default(ledger) {
+        return Err("something is red on the default branch or in a deploy");
+    }
+    Ok(MergeApproval {
+        target: target.clone(),
+    })
+}
+
+/// Why raum's receipt does not prove that it pushed `target`'s head of
+/// `item`'s fix on its own and opened exactly `target`: no receipt (pushed
+/// before receipts), one under the developer's Allow or of unknown
+/// authority, one for another commit, card or destination, a push the
+/// remote never showed, another pull request, or a pull request outside the
+/// repository raum pushed to. `None` when it proves it.
+fn automatic_push_refusal(item: &DoppelItem, target: &MergeTarget) -> Option<&'static str> {
+    let Some(receipt) = &item.fix_push_receipt else {
+        return Some("raum has no record of how it pushed it");
+    };
+    if receipt.authority != PushAuthority::Automatic {
+        return Some("raum did not push it on its own");
+    }
+    let Some(dest) = &item.fix_destination else {
+        return Some("where the fix goes is not recorded");
+    };
+    if !receipt.confirmed || !receipt.is_for(&item.id, dest, &target.head) {
+        return Some("raum's record is of another push");
+    }
+    if receipt.pull_request != Some(target.number) {
+        return Some("raum's record names another pull request");
+    }
+    // Never empty when it names one: a remote GitHub does not name matches
+    // no pull request.
+    if pr_repository(&target.url, target.number).as_deref() != Some(receipt.repository.as_str()) {
+        return Some("the pull request is not where raum pushed");
+    }
+    None
+}
+
+/// Why doppel does not merge the pull request of fix `item_id` as it stands
+/// now ([`merge_decision`] on it), or `None` when it would: what selects a
+/// merge. A card that is gone or has no pull request is never merged.
 pub(crate) fn merge_refusal(
     cfg: &DoppelConfig,
     ledger: &Ledger,
     item_id: &str,
     now_ms: u64,
 ) -> Option<&'static str> {
-    let item = ledger.items.iter().find(|i| i.id == item_id)?;
-    if !unasked(cfg, ledger, item_id) || !cfg.merges_for(item.work_stage()) {
-        return Some("not a stage the developer said to merge");
-    }
-    if item.fix_taken_over || item.fix_handed_over {
-        return Some("the fix is the developer's");
-    }
-    let Some(pr) = &item.pr else {
+    let Some(item) = ledger.items.iter().find(|i| i.id == item_id) else {
+        return Some("the fix is gone");
+    };
+    let Some(target) = MergeTarget::of(item) else {
         return Some("no pull request");
     };
-    if pr.state != "open" || pr.checks != "green" {
-        return Some("not open and green");
-    }
-    if pr.head_sha.is_none() || pr.head_sha != item.fix_pushed {
-        return Some("its head is not the commit raum pushed");
-    }
-    match (pr.additions, pr.deletions) {
-        (Some(added), Some(removed)) if added + removed <= SMALL_FIX_LINES => {}
-        _ => return Some("not small"),
-    }
-    if pr.files.is_empty() || rules::asks_first(&pr.files).is_some() {
-        return Some("it changes what always asks");
-    }
-    if ledger.fixes_merged_since(now_ms.saturating_sub(DAY_MS)) >= OWN_MERGES_PER_DAY {
-        return Some("the day's merges are used");
-    }
-    if red_on_default(ledger) {
-        return Some("something is red on the default branch or in a deploy");
-    }
-    None
+    merge_decision(cfg, ledger, &target, now_ms).err()
+}
+
+/// `host/owner/repo` of a remote URL, lowercase, as GitHub names the
+/// repository; empty when it names none (a local path).
+fn repository_of(url: &str) -> String {
+    let Some(remote) = crate::commands::github::gh::parse_remote_url(url) else {
+        return String::new();
+    };
+    let named = format!("{}/{}/{}", remote.host, remote.owner, remote.repo);
+    named.to_ascii_lowercase()
+}
+
+/// `host/owner/repo` of pull request `number` from its URL
+/// (`https://host/owner/repo/pull/<number>`), lowercase; `None` when `url`
+/// is not that pull request's.
+fn pr_repository(url: &str, number: u64) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [host, owner, repo, "pull", n] = parts.as_slice() else {
+        return None;
+    };
+    let named = [host, owner, repo].iter().all(|part| !part.is_empty());
+    (named && n.parse::<u64>().ok() == Some(number))
+        .then(|| format!("{host}/{owner}/{repo}").to_ascii_lowercase())
 }
 
 /// At most this many Dependabot updates doppel merges in a project a day.
@@ -347,14 +584,20 @@ pub(crate) fn reverts(message: &str, number: u64, title: &str) -> bool {
     quoted || named
 }
 
-/// The fixes of `ledger` doppel may merge now ([`merge_refusal`]).
-pub(crate) fn mergeable_fixes(cfg: &DoppelConfig, ledger: &Ledger, now_ms: u64) -> Vec<String> {
+/// The pull requests of `ledger`'s fixes doppel would merge now
+/// ([`merge_refusal`]), as selected: each is decided again, bound to exactly
+/// that target, right before GitHub is asked ([`merge_decision`]).
+pub(crate) fn mergeable_fixes(
+    cfg: &DoppelConfig,
+    ledger: &Ledger,
+    now_ms: u64,
+) -> Vec<MergeTarget> {
     ledger
         .items
         .iter()
         .filter(|i| i.pr.as_ref().is_some_and(|pr| pr.state == "open"))
         .filter(|i| merge_refusal(cfg, ledger, &i.id, now_ms).is_none())
-        .map(|i| i.id.clone())
+        .filter_map(MergeTarget::of)
         .collect()
 }
 
@@ -368,21 +611,34 @@ pub(crate) async fn publish_fix(svc: &DoppelService, slug: &str, item_id: &str) 
         &AppEnv,
         slug,
         &PublishKind::Fix(item_id.to_string()),
-        false,
+        &|| false,
     )
     .await
 }
 
+/// Why an automatic push stopped at the last moment: [`publish`] asks
+/// instead.
+const WITHHELD: &str = "no longer pushed without asking";
+
+/// The notes of a push's attempt: the remote showed its commit after it; it
+/// was not made, as its record could not be kept; an earlier one adopted.
+const SHOWN: &str = "the remote shows the commit";
+const NOT_RECORDED: &str = "not pushed: its record could not be kept";
+const ADOPTED: &str = "the remote shows exactly the commit raum recorded it was pushing";
+
 /// Publish a fix, all code: what there is to push and where, then either
-/// the push, when `handled` ([`unasked`]) and the fix changes nothing that
-/// asks first, or the question, whose Allow pushes ([`answer`]). See
+/// the push, when `handled` says so ([`unasked_now`]) and the fix changes
+/// nothing that asks first, or the question, whose Allow pushes
+/// ([`answer`]). `handled` is read once everything else is known, and
+/// again right before the push leaves raum and before its pull request is
+/// opened; a no then leaves the commit where it is and asks. See
 /// [`PublishOutcome`].
 pub(crate) async fn publish(
     svc: &DoppelService,
     env: &impl PublishEnv,
     slug: &str,
     kind: &PublishKind,
-    handled: bool,
+    handled: &(dyn Fn() -> bool + Sync),
 ) -> PublishOutcome {
     let lock = lock_for(slug, &kind.target());
     let _one = lock.lock().await;
@@ -441,8 +697,25 @@ pub(crate) async fn publish(
     let Some(changed) = changed_files(&common, &merge_base, &head) else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
-    if handled && rules::asks_first(&changed).is_none() {
-        return push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await;
+    if handled() && rules::asks_first(&changed).is_none() {
+        let opened = push_and_open(
+            svc,
+            env,
+            slug,
+            &subject,
+            &dest,
+            &common,
+            &head,
+            &merge_base,
+            PushAuthority::Automatic,
+            handled,
+        )
+        .await;
+        // Held at the last moment: the commit stays, and the developer is
+        // asked about it.
+        if opened != PublishOutcome::Skipped(WITHHELD) {
+            return opened;
+        }
     }
     ask(svc, slug, &subject, &dest, &worktree, &head, &changed)
 }
@@ -539,9 +812,26 @@ fn ask(
     }
 }
 
-/// After the developer's Allow, for exactly `sha`: push it to `dest` unless
-/// it is there, then open the pull request (or find the open one), and say
-/// so once.
+/// After the developer's Allow (`authority` [`PushAuthority::Owner`]) or
+/// where the setup handles the fix's stage ([`PushAuthority::Automatic`]),
+/// for exactly `sha`: push it to `dest` unless it is there, then open the
+/// pull request (or find the open one), and say so once. The push is on
+/// record before it leaves raum and confirmed before the pull request is
+/// asked for; a publication a quit cut off resumes under the narrower of
+/// the authority on record and `authority`, and a commit found on the remote
+/// with no record of raum pushing it has [`PushAuthority::Unknown`].
+/// `still`: whether the setup still lets it go without asking, read right
+/// before the push leaves raum and before the pull request is opened, for
+/// an automatic one only; a no is `Skipped(WITHHELD)`, and nothing more
+/// leaves raum.
+///
+/// The push is one attempt per card, branch and commit, whoever asks
+/// (`delegation::publication`), launched once `still` let it go, right
+/// before the push leaves raum, and settled by what the remote showed. An
+/// earlier attempt of it that may have reached the remote is never pushed
+/// again on doppel's own: adopted when the remote shows exactly the commit
+/// raum recorded it was about to push, else `Skipped(WITHHELD)`, and the
+/// developer decides.
 #[allow(clippy::too_many_arguments)]
 async fn push_and_open(
     svc: &DoppelService,
@@ -552,9 +842,108 @@ async fn push_and_open(
     common: &str,
     sha: &str,
     merge_base: &str,
+    authority: PushAuthority,
+    still: &(dyn Fn() -> bool + Sync),
 ) -> PublishOutcome {
-    if let Err(reason) = push(common, dest, sha) {
-        return hand_over(svc, slug, subject, &reason);
+    let item_id = subject.target();
+    let owner = authority == PushAuthority::Owner;
+    let prior = subject
+        .receipt
+        .as_ref()
+        .filter(|r| r.is_for(&item_id, dest, sha))
+        .map(|r| r.authority);
+    let authority = prior.map_or(authority, |prior| prior.min(authority));
+    let receipt = |authority: PushAuthority, confirmed: bool| PushReceipt {
+        authority,
+        item_id: item_id.clone(),
+        repository: repository_of(&dest.url),
+        destination: dest.clone(),
+        commit: sha.to_string(),
+        confirmed,
+        pull_request: None,
+        at_ms: now_ms(),
+    };
+    let repository = publication::checkout_of(common);
+    let now = now_ms();
+    let claimed = publication::claim_push(
+        svc.store(),
+        slug,
+        repository.clone(),
+        &item_id,
+        dest,
+        sha,
+        owner,
+        now,
+    );
+    let mut claim = match claimed {
+        Publication::Start(claim) => Some(*claim),
+        // Pushed before: the remote shows it, or nothing is pushed again.
+        Publication::Done => None,
+        Publication::Unproven(attempt) => {
+            if prior.is_none() || !remote_shows(common, dest, sha) {
+                info!(project = slug, item = %item_id, "doppel: an earlier push of it shows nothing");
+                return PublishOutcome::Skipped(WITHHELD);
+            }
+            publication::adopt(svc.store(), slug, &attempt, ADOPTED, now);
+            None
+        }
+        Publication::Refused(why) => {
+            info!(project = slug, item = %item_id, ?why, "doppel: push not claimed");
+            return PublishOutcome::Skipped(WITHHELD);
+        }
+    };
+    let evidence = Evidence {
+        branch: Some(dest.branch.clone()),
+        commit: Some(sha.to_string()),
+        ..Evidence::default()
+    };
+    // The developer's Allow, on record or now, is theirs: only what goes on
+    // its own is read again.
+    let mut held = false;
+    let pushed = push(common, dest, sha, || {
+        held = authority == PushAuthority::Automatic && !still();
+        let launched = !held
+            && claim
+                .as_mut()
+                .is_some_and(|claim| publication::launch(claim, &repository, &evidence, now_ms()));
+        // Nothing launched (pushed before, or the developer holds it): not
+        // pushed again.
+        held |= !launched;
+        launched && subject.keep_receipt(svc, slug, &receipt(authority, false))
+    });
+    let found = match pushed {
+        Ok(Pushed::Unrecorded) => {
+            publication::finish(claim.take(), AttemptState::Failed, NOT_RECORDED, now_ms());
+            let why = if held {
+                WITHHELD
+            } else {
+                "the push could not be recorded"
+            };
+            return PublishOutcome::Skipped(why);
+        }
+        Ok(found) => {
+            publication::finish(claim.take(), AttemptState::Verified, SHOWN, now_ms());
+            found
+        }
+        // Once launched, whether it reached the remote is not known: only
+        // the developer pushes it again.
+        Err(reason) => {
+            publication::finish(claim.take(), AttemptState::Uncertain, &reason, now_ms());
+            return hand_over(svc, slug, subject, &reason);
+        }
+    };
+    // On the remote now: on record, under the authority raum can show for it.
+    let authority = match (found, prior) {
+        (Pushed::Found, None) => PushAuthority::Unknown,
+        _ => authority,
+    };
+    if !subject.keep_receipt(svc, slug, &receipt(authority, true)) {
+        return PublishOutcome::Skipped("the push could not be recorded");
+    }
+    // The pull request is asked of GitHub on its own only if that is still
+    // so; the commit on the remote stays on record either way.
+    if authority == PushAuthority::Automatic && !still() {
+        return PublishOutcome::Skipped(WITHHELD);
     }
     let commits = git_at(
         common,
@@ -581,10 +970,22 @@ async fn push_and_open(
         }
     };
     let mut first = false;
-    subject.update(svc, slug, |_, pushed| {
-        first = pushed.as_deref() != Some(sha);
-        *pushed = Some(sha.to_string());
-        first
+    subject.update(svc, slug, |item| {
+        first = item.fix_pushed.as_deref() != Some(sha);
+        item.fix_pushed = Some(sha.to_string());
+        let mut changed = first;
+        // Bound to the pull request it went into, on the record of exactly
+        // this push only.
+        let unbound = item
+            .fix_push_receipt
+            .as_mut()
+            .filter(|r| r.is_for(&item_id, dest, sha) && r.pull_request != Some(number));
+        if let Some(receipt) = unbound {
+            receipt.pull_request = Some(number);
+            receipt.at_ms = now_ms();
+            changed = true;
+        }
+        changed
     });
     if first {
         let text = format!(
@@ -597,21 +998,43 @@ async fn push_and_open(
     PublishOutcome::Opened(number)
 }
 
+/// What [`push`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pushed {
+    /// raum's push put the commit on the remote branch now.
+    Now,
+    /// The commit was there already: a push a quit cut off, or someone
+    /// else's.
+    Found,
+    /// Nothing was pushed: raum could not record that it was about to.
+    Unrecorded,
+}
+
 /// Push exactly `sha` to the recorded destination, never forced, without
 /// hooks. Checks the remote branch before and after: before, it must not
 /// exist (or already be `sha`, a push raum's quit cut off): a fix's branch
 /// exists nowhere else until raum pushes it, so any other commit there was
 /// pushed by someone else, and raum does not push over it. After, it must be
-/// `sha`. `Err`: why nothing (more) is pushed.
-fn push(common: &str, dest: &Destination, sha: &str) -> Result<(), String> {
+/// `sha`. `record` runs right before the push leaves raum and must say the
+/// push is on record, or nothing is pushed. `Err`: why nothing (more) is
+/// pushed.
+fn push(
+    common: &str,
+    dest: &Destination,
+    sha: &str,
+    record: impl FnOnce() -> bool,
+) -> Result<Pushed, String> {
     if dest.branch.trim().is_empty() || dest.branch == dest.base {
         return Err(rules::DEFAULT_BRANCH.to_string());
     }
     let refname = format!("refs/heads/{}", dest.branch);
     match ls_remote(common, &dest.url, &refname)?.as_deref() {
-        Some(remote) if remote == sha => return Ok(()),
+        Some(remote) if remote == sha => return Ok(Pushed::Found),
         Some(_) => return Err(rules::ON_THE_REMOTE.to_string()),
         None => {}
+    }
+    if !record() {
+        return Ok(Pushed::Unrecorded);
     }
     let spec = format!("{sha}:{refname}");
     let out = git_at(
@@ -634,9 +1057,15 @@ fn push(common: &str, dest: &Destination, sha: &str) -> Result<(), String> {
         ));
     }
     match ls_remote(common, &dest.url, &refname)? {
-        Some(after) if after == sha => Ok(()),
+        Some(after) if after == sha => Ok(Pushed::Now),
         _ => Err("raum pushed it, but the remote branch does not show it.".to_string()),
     }
+}
+
+/// The remote shows exactly `sha` on `dest`'s branch now.
+fn remote_shows(common: &str, dest: &Destination, sha: &str) -> bool {
+    let refname = format!("refs/heads/{}", dest.branch);
+    matches!(ls_remote(common, &dest.url, &refname), Ok(Some(remote)) if remote == sha)
 }
 
 /// The commit `refname` points at on `url`; `None` when it does not exist.
@@ -763,7 +1192,21 @@ pub(crate) async fn answer(
     else {
         return not_pushed("raum could not tell what the fix changes.");
     };
-    match push_and_open(svc, env, slug, &subject, &dest, &common, &sha, &merge_base).await {
+    // The developer's Allow is an approval of this push, never of a merge.
+    let opened = push_and_open(
+        svc,
+        env,
+        slug,
+        &subject,
+        &dest,
+        &common,
+        &sha,
+        &merge_base,
+        PushAuthority::Owner,
+        &|| true,
+    )
+    .await;
+    match opened {
         PublishOutcome::Opened(number) => {
             let result = hold::pushed(&sha, number);
             settle(DutyState::Done, &result);
@@ -795,9 +1238,9 @@ fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -
 /// Mark it handed over; whether it was not already.
 fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
-    subject.update(svc, slug, |handed, _| {
-        first = !*handed;
-        *handed = true;
+    subject.update(svc, slug, |item| {
+        first = !item.fix_handed_over;
+        item.fix_handed_over = true;
         first
     });
     first
@@ -897,6 +1340,31 @@ impl PublishEnv for AppEnv {
             body.to_string(),
         );
         async move { gh_pull_request(&common, &dest, &title, &body).await }
+    }
+}
+
+/// What merging one of doppel's own fixes needs of GitHub: merge pull
+/// request `target` at exactly its head, asking `allowed` right before the
+/// call (after any wait for a `gh` slot) and sending nothing when it says
+/// no. The app's is [`AppEnv`]; tests give their own.
+pub(crate) trait MergeEnv: Sync {
+    fn merge_fix(
+        &self,
+        root: &Path,
+        target: &MergeTarget,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<DependabotMergeOutcome, String>> + Send;
+}
+
+impl MergeEnv for AppEnv {
+    fn merge_fix(
+        &self,
+        root: &Path,
+        target: &MergeTarget,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> impl Future<Output = Result<DependabotMergeOutcome, String>> + Send {
+        let (number, url, head) = (target.number, &target.url, &target.head);
+        crate::commands::github::merge_own_fix(root, number, url, head, allowed)
     }
 }
 

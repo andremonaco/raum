@@ -11,8 +11,10 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 use super::duty::Actor;
-use super::effects::{EffectState, SaidVerdict};
+use super::effects::{EffectState, SaidVerdict, looks_pasted};
 use super::ledger::{OpOutcome, clip, title_key};
 use super::model::{
     Cited, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind, JournalEntry, Ledger, Lesson,
@@ -547,5 +549,373 @@ fn about_card(ledger: &Ledger, id: &str) -> Episode {
     }
 }
 
+// ---- Reply detail (enable-proactive-doppel, task 4.7) -------------------
+//
+// How much detail doppel's replies and investigation handoffs carry. It is
+// learned per project from the owner's own remarks ("keep the replies
+// short"), recognised by a fixed grammar in code, never from a lesson's
+// text or a model's reading. The one thing that may travel to other
+// projects is the owner's own choice of [`ReplyDetail`], stored as that
+// enum alone: no remark, id, lesson or project material goes with it. A
+// project's own choice wins over it, and a remark in a project corrects
+// whatever applies there at once. It changes how a reply is written, never
+// what doppel may do or which decision it must ask for.
+
+/// How much detail the owner wants in doppel's replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyDetail {
+    /// The answer or diagnosis first and short; evidence linked apart.
+    Concise,
+    /// The reasoning and evidence behind each step.
+    Detailed,
+}
+
+impl ReplyDetail {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "concise" => Some(Self::Concise),
+            "detailed" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    /// In words, for the owner.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Concise => "concise replies",
+            Self::Detailed => "detailed replies",
+        }
+    }
+
+    /// The line a prompt carries for it: fixed text, the same in every
+    /// project, so nothing of where the choice was made reaches it.
+    #[must_use]
+    pub fn directive(self) -> &'static str {
+        match self {
+            Self::Concise => super::prompts::block!(REPLY_DETAIL, "concise"),
+            Self::Detailed => super::prompts::block!(REPLY_DETAIL, "detailed"),
+        }
+    }
+}
+
+/// Words that make a remark about doppel's replies, not about the work.
+const REPLY_NOUNS: &[&str] = &[
+    "reply",
+    "replies",
+    "answer",
+    "answers",
+    "response",
+    "responses",
+    "message",
+    "messages",
+    "handoff",
+    "handoffs",
+    "summary",
+    "summaries",
+    "diagnosis",
+    "diagnoses",
+    "report",
+    "reports",
+    "explanation",
+    "explanations",
+];
+/// Remarks about replies that need no noun.
+const CONCISE_ALONE: &[&str] = &[
+    "be brief",
+    "be concise",
+    "keep it short",
+    "keep it brief",
+    "keep it shorter",
+    "tl;dr",
+    "tldr",
+];
+const DETAILED_ALONE: &[&str] = &[
+    "go into more detail",
+    "explain in more detail",
+    "be more detailed",
+    "be more thorough",
+];
+/// With a reply noun, these say which way.
+const CONCISE_WORDS: &[&str] = &[
+    "shorter",
+    "short",
+    "brief",
+    "briefer",
+    "concise",
+    "terse",
+    "too long",
+    "less detail",
+    "fewer details",
+];
+const DETAILED_WORDS: &[&str] = &[
+    "more detail",
+    "more details",
+    "detailed",
+    "longer",
+    "in depth",
+    "in more depth",
+    "thorough",
+    "too short",
+    "too brief",
+    "too terse",
+    "explain more",
+    "elaborate",
+];
+/// A remark with one of these is not counted: "don't be brief" is no
+/// remark code can read safely.
+const NEGATIONS: &[&str] = &[
+    "not", "don't", "dont", "never", "no", "doesn't", "isn't", "aren't", "wasn't", "won't", "nor",
+];
+/// A remark about replies is a short message of its own.
+const REPLY_REMARK_CHARS: usize = 160;
+/// Remarks in a row the same way before they are a habit: one remark is
+/// not a lesson.
+pub const HABIT_AFTER: usize = 2;
+
+/// Lowercase words separated by single spaces, padded with a space on
+/// both ends so a phrase is matched as whole words.
+fn normalized(text: &str) -> String {
+    let mapped: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            c if c.is_alphanumeric() || c == '\'' || c == ';' => c,
+            _ => ' ',
+        })
+        .collect();
+    format!(
+        " {} ",
+        mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+}
+
+fn has_phrase(normalized: &str, phrase: &str) -> bool {
+    normalized.contains(&format!(" {phrase} "))
+}
+
+/// Which way one of the owner's own remarks asks doppel's replies to go,
+/// read by a fixed grammar: a short message, no question, nothing pasted,
+/// no negation, and either a remark that needs no noun ("be brief") or a
+/// reply noun with a word that says which way ("your answers are too
+/// long"). Anything ambiguous is `None`.
+#[must_use]
+pub fn reply_detail_in(text: &str) -> Option<ReplyDetail> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.chars().count() > REPLY_REMARK_CHARS
+        || text.contains('?')
+        || looks_pasted(text)
+    {
+        return None;
+    }
+    let words = normalized(text);
+    if NEGATIONS.iter().any(|n| has_phrase(&words, n)) {
+        return None;
+    }
+    let about_replies = REPLY_NOUNS.iter().any(|n| has_phrase(&words, n));
+    let detailed = DETAILED_ALONE.iter().any(|p| has_phrase(&words, p))
+        || (about_replies && DETAILED_WORDS.iter().any(|p| has_phrase(&words, p)));
+    // "too short" asks for more: its words do not also count as concise.
+    let rest = DETAILED_WORDS
+        .iter()
+        .fold(words.clone(), |t, p| t.replace(&format!(" {p} "), " | "));
+    let concise = CONCISE_ALONE.iter().any(|p| has_phrase(&words, p))
+        || (about_replies && CONCISE_WORDS.iter().any(|p| has_phrase(&rest, p)));
+    match (concise, detailed) {
+        (true, false) => Some(ReplyDetail::Concise),
+        (false, true) => Some(ReplyDetail::Detailed),
+        _ => None,
+    }
+}
+
+/// One remark of the owner's about reply detail, by id and date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyRequest {
+    /// Their message to doppel (`S<seq>`) or a prompt they typed (`P<seq>`).
+    pub cited: Cited,
+    pub at_ms: u64,
+    pub detail: ReplyDetail,
+}
+
+/// The owner's remarks about reply detail in one project, oldest first:
+/// what they wrote to doppel there (not to every project), and, only while
+/// doppel may learn from their sessions (`sessions_on`), what they typed to
+/// their agents themselves. Pasted text and anything not theirs never
+/// counts.
+#[must_use]
+pub fn reply_requests(
+    said: &[ThreadMessage],
+    prompts: &[JournalEntry],
+    sessions_on: bool,
+) -> Vec<ReplyRequest> {
+    let mut out: Vec<ReplyRequest> = said
+        .iter()
+        .filter(|m| m.role == ThreadRole::User && m.scope.is_project())
+        .filter_map(|m| {
+            reply_detail_in(&m.text).map(|detail| ReplyRequest {
+                cited: Cited::Said(m.seq),
+                at_ms: m.at_ms,
+                detail,
+            })
+        })
+        .collect();
+    if sessions_on {
+        out.extend(
+            prompts
+                .iter()
+                .filter(|p| p.prompt_author() == Some(PromptAuthor::Typed) && !p.outside)
+                .filter_map(|p| {
+                    reply_detail_in(&p.text).map(|detail| ReplyRequest {
+                        cited: Cited::Prompt(p.seq),
+                        at_ms: p.at_ms,
+                        detail,
+                    })
+                }),
+        );
+    }
+    out.sort_by_key(|r| (r.at_ms, r.cited));
+    out
+}
+
+/// Why a project's own reply detail is what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalKind {
+    /// Remarks in a row the same way ([`HABIT_AFTER`]).
+    Habit,
+    /// One remark against what applied: the owner's words win at once.
+    Correction,
+}
+
+/// What a project's own remarks settle, with the remarks behind it (the
+/// owner can inspect them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReply {
+    pub detail: ReplyDetail,
+    pub kind: LocalKind,
+    pub evidence: Vec<Cited>,
+    pub at_ms: u64,
+}
+
+/// A project's reply detail from its remarks after `forgotten_before_ms`
+/// (what the owner said to forget never counts again): [`HABIT_AFTER`]
+/// remarks in a row the same way make a habit; a single remark against
+/// what applies (the project's habit, else the `shared` choice) corrects
+/// it at once. One remark with nothing to correct is not a habit.
+#[must_use]
+pub fn local_reply(
+    requests: &[ReplyRequest],
+    forgotten_before_ms: u64,
+    shared: Option<ReplyDetail>,
+) -> Option<LocalReply> {
+    let mut sorted: Vec<&ReplyRequest> = requests
+        .iter()
+        .filter(|r| r.at_ms > forgotten_before_ms)
+        .collect();
+    sorted.sort_by_key(|r| (r.at_ms, r.cited));
+    let mut local: Option<LocalReply> = None;
+    let mut run: Vec<&ReplyRequest> = Vec::new();
+    for r in sorted {
+        if run.last().is_some_and(|last| last.detail != r.detail) {
+            run.clear();
+        }
+        run.push(r);
+        let in_force = local.as_ref().map(|l| l.detail).or(shared);
+        if run.len() >= HABIT_AFTER {
+            local = Some(LocalReply {
+                detail: r.detail,
+                kind: LocalKind::Habit,
+                evidence: run.iter().map(|r| r.cited).collect(),
+                at_ms: r.at_ms,
+            });
+        } else if in_force.is_some_and(|d| d != r.detail) {
+            local = Some(LocalReply {
+                detail: r.detail,
+                kind: LocalKind::Correction,
+                evidence: vec![r.cited],
+                at_ms: r.at_ms,
+            });
+        }
+    }
+    local
+}
+
+/// What one project stores about its reply detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReplyChoice {
+    /// The owner's own choice for this project: wins over everything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<ReplyDetail>,
+    /// Remarks at or before this were forgotten.
+    pub forgotten_before_ms: u64,
+}
+
+/// Where the reply detail in force comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    /// The owner chose it for this project.
+    Project,
+    /// The project's habit.
+    Habit,
+    /// The owner's latest remark in this project.
+    Correction,
+    /// The owner's choice for every project.
+    Shared,
+}
+
+/// The reply detail in force in one project: its own choice, else what its
+/// remarks settle, else the owner's choice for every project, else none.
+#[must_use]
+pub fn effective_reply(
+    choice: &ReplyChoice,
+    local: Option<&LocalReply>,
+    shared: Option<ReplyDetail>,
+) -> Option<(ReplyDetail, ReplySource)> {
+    choice
+        .project
+        .map(|d| (d, ReplySource::Project))
+        .or_else(|| {
+            local.map(|l| {
+                let source = match l.kind {
+                    LocalKind::Habit => ReplySource::Habit,
+                    LocalKind::Correction => ReplySource::Correction,
+                };
+                (l.detail, source)
+            })
+        })
+        .or_else(|| shared.map(|d| (d, ReplySource::Shared)))
+}
+
+/// The choice a project's habit suggests carrying to every project, when
+/// every project does not have it already. Only a habit (remarks in a row),
+/// never one remark; only the choice, never what it rests on.
+#[must_use]
+pub fn share_suggestion(
+    local: Option<&LocalReply>,
+    shared: Option<ReplyDetail>,
+) -> Option<ReplyDetail> {
+    local
+        .filter(|l| l.kind == LocalKind::Habit)
+        .map(|l| l.detail)
+        .filter(|d| shared != Some(*d))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reply_tests;

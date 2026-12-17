@@ -5,9 +5,10 @@ switched on for and keeps a short list of what nobody is handling: red CI,
 pull requests waiting on the user, alerts, issues, dependency updates, log
 errors. It runs one of the user's own agent harnesses headless on a cheap
 model, read-only, within a budget the user sets. It talks to the user in one
-chat for all projects and starts work on its own only where the user's clicks
-allowed it. It is off until the user switches it on, and runs only while raum
-runs.
+chat for all projects and starts work on its own only where the user's
+confirmed setup and clicks allowed it. It is off until the user confirms its
+setup. Outside the app only a separately enabled, read-only status check
+can run. Its entry point is in the same executable.
 
 What it does, as the user sees it: [`docs/doppel.md`](../../../../docs/doppel.md).
 Read both before changing doppel.
@@ -17,16 +18,24 @@ Read both before changing doppel.
 Each names the code that enforces it. Never loosen one without a test.
 
 - No model output grants a permission, raises the permission question or
-  spends. Code offers a permission (`trust::permission_offers`), only the
+  spends. Code offers a permission (`trust::permission_offers_reserving`,
+  which skips evidence a workflow question holds), only the
   user's click sets it (`doppel_permission_set`), and a chat turn can only
   take one back (`service.rs::ask_changes`, `service/chat.rs::take_back`).
   The one exception (owner's decision, 2026-12-16): the user's own typed
   words set a stage of the setup (`Effect::Stage`, "handle releases"),
   only once the setup ran, only when the message's own words name the
-  stage (`WorkStage::named_in`), never to handle requests, reviews or
+  stage (`WorkStage::named_in`) and code reads them as a direct order of
+  that level in the scope the message went to
+  (`effects::ingest::StageWords::Ordered`; a question, negation, one-off,
+  hedge, quote or reply about one card never raises), never to handle
+  requests, reviews or
   deploys (`WorkStage::can_be_handled`), with pasted text or a reply to
-  outside text waiting for a click, and always with a receipt and Undo
-  (`service/chat.rs::set_stage`, `effects/tests/stage.rs`).
+  outside text waiting for a click, never bringing a grant with it (a raise
+  that needs one is refused: `service/chat.rs::missing_grant`), and always
+  with a receipt and Undo
+  (`service/chat.rs::set_stage`, `DoppelConfig::set_stage`,
+  `effects/tests/stage.rs`).
   Work starts from the user's click or from their own typed words: the
   chat's tool-less ingest only sorts a message, and a start it read starts
   at once only when the message is the user's own
@@ -34,6 +43,24 @@ Each names the code that enforces it. Never loosen one without a test.
   wait for a click. It starts after the turn is committed, as their click
   would (`service/chat.rs::start_committed`, `service/asked.rs`), never
   twice.
+- The setup saves only what the user reviewed: `doppel_setup_preview`
+  returns a typed diff of one scope with a revision over everything it
+  read, and `doppel_setup_apply` writes exactly that diff under the config
+  lock, or nothing when the revision is stale or nothing changes
+  (`policy::preview`, `policy::apply_global`, `policy::apply_project_toml`,
+  `commands/doppel/policy.rs`). A first enable is part of that diff. A
+  stage edit never rewrites a grant (`research`, `research_web`, `fix`,
+  `observe`, `auto_merge_dependabot`); a preset raises `research` and
+  `fix` only on a first global setup and only from `ask`
+  (`policy::targets`). The setup reads `doppel_setup_context` and includes
+  global budget changes in the same preview and apply transaction.
+- Every automatic step asks `policy::decide` right before it acts, with
+  what it reads then (`commands/doppel/policy.rs`: `auto_fix_hold`,
+  `read_logs_now`, `observed`, `subject_for`; publish and merge), beside
+  its own guards: the decision only adds reasons to wait. A settings file
+  or ledger that is there but does not read holds every automatic step it
+  covers (`policy::unreadable_keys`). "What do you handle?" is answered
+  from the same `EffectiveView` (`view().lines()`).
 - Everything doppel starts on its own passes `DoppelService::budget_spent`
   and `DoppelService::pace`.
 - The harness enforces read-only, never the prompt alone
@@ -70,7 +97,9 @@ Each names the code that enforces it. Never loosen one without a test.
   outside text or a web-informed report, and was not declined before.
   Requests, reviews and deploys are never handled
   (`WorkStage::can_be_handled`). No offer (`trust` has no push capability)
-  or model output pushes one, and a chat turn never sets a stage higher.
+  or model output pushes one, and a chat turn sets a stage higher only as
+  the first rule allows. Before each push raum records how it was allowed
+  (`PushReceipt`: authority, repository, destination, commit, pull request).
   The question is written by code from stored state
   (`publish::push_question`) and names what the fix changes beyond its own
   code (`publish::asks_first`: "it changes CI"). raum pushes exactly the commit the
@@ -96,12 +125,17 @@ Each names the code that enforces it. Never loosen one without a test.
   in; the group's pull request is merged only green at the commit GitHub
   made, each write checked against the setup right before
   (`service::updates::groups_updates`). It merges the pull request of its
-  own fix only when `publish::merge_refusal` finds nothing: pushed unasked,
-  nobody took it over, open and green at the commit raum pushed, at most
+  own fix only when `publish::merge_refusal` finds nothing: pushed unasked
+  by raum's own receipt for that card, commit, repository and pull request
+  (`model::PushReceipt` with `PushAuthority::Automatic`,
+  `publish::automatic_push_refusal`; an Allow or an unknown push never
+  merges), nobody took it over, open and green at the commit raum pushed, at most
   `SMALL_FIX_LINES` lines, nothing `publish::asks_first` names, at most
   `OWN_MERGES_PER_DAY` a day, and no failing CI on the default branch or
   failed deploy. Each merge reads the configuration again right before the
-  call (`service::may_merge_fix`, `current_merge_policy`). Where maintenance
+  call (`service::may_merge_fix`, `current_merge_policy`), and a missing
+  card or another project, repository, pull request or head than the one
+  selected sends nothing. Where maintenance
   is merged it also asks two things of a Dependabot pull request: the
   comment `@dependabot rebase` (`github::DEPENDABOT_REBASE`, never other
   text) and one re-run of its failed Actions jobs
@@ -129,6 +163,41 @@ Each names the code that enforces it. Never loosen one without a test.
   host may already do; it never widens what a push or merge asks.
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
+- A run that leaves raum is reserved first as one attempt per project,
+  canonical subject, action and target revision; at most one is active per
+  key (`attempts_active` in `store.rs` migration 4, `store/delegation.rs`,
+  `commands/doppel/delegation.rs::claim`). Other sources link to it and
+  share its result and one cost receipt; each is checked again on its own
+  terms right before launch (`Claim::launch`). After a restart active
+  attempts are reconciled from what can be seen, never restarted blindly
+  (`runtime::recover_attempts`). See `claim_research`, `delegation/picked.rs`,
+  `dispatch::reserve_fix` and `delegation/publication.rs`.
+- A learned responsibility is offered only by code (`workflow::offer_due`:
+  three examples linked by ids, investigations already automatic in Test,
+  none of them started by doppel) in words code writes
+  (`workflow::offer_question`), activated only by the owner's click
+  (`doppel_workflow_answer`), covers only failures that open after it
+  (`workflow::matches`), runs at most one investigation per failure
+  (`workflow_runs`), decides again right before it starts
+  (`workflow::decide`) and starts no fix from its result
+  (`commands/doppel/workflow.rs::holds_fix`). It grants nothing, sets no
+  goal and no date.
+- Reply detail is read by a fixed grammar from the owner's own words
+  (`learning::reply_detail_in`), never from a lesson or a model. Only the
+  owner's chosen `ReplyDetail` enum is stored for every project
+  (`reply_shared`); no project text, id or lesson crosses projects. It
+  changes how a reply is written, never authority.
+- The week's results are counted by code from attempts' receipts and the
+  ledger's merges (`tally::results`): credit only for attempts doppel
+  launched itself that code settled `verified`, once per occurrence; no
+  time saved, no export, no message.
+- The foreground scheduler holds an exclusive file lock for its profile
+  until process exit (`commands/doppel/mod.rs::SchedulerLock`).
+- An outcome (`outcome.rs`) is opened only by the owner's own words or
+  their confirmation (`outcome::read_delegation`), grants nothing, proves
+  readiness only from code-read evidence at the candidate's current head,
+  and never merges the release pull request, tags, publishes or deploys.
+  The app reconciles it in `commands/doppel/outcome.rs` and ranks preparation in `pick.rs`.
 - doppel never writes to a project's agent instruction files
   (`AGENTS.md`, `CLAUDE.md` and the like) or to the user's own: there is
   no code that does, and none may be added. What it learns stays in its
@@ -182,9 +251,14 @@ Each names the code that enforces it. Never loosen one without a test.
   the user asked for the study (`understanding::take_overview`), no count
   of issues it does not follow, and no check it could not confirm
   (`duty::verify::set_aside`). Those show in the project's settings.
-- Settings → doppel holds the switch, urgent desktop notifications, the
-  harness, the budget with a read-only line of last week's cost, and the
-  projects with a switch each.
+- Settings → doppel holds the switch, **Review setup**, urgent desktop
+  notifications, the harness, the budget with a read-only line of last
+  week's cost and results, and the projects with a switch each.
+- The setup (`doppel-lifecycle.tsx`) is one screen in onboarding, in the
+  chat while it never ran, and behind Review setup: three starting points
+  (none merges, none runs while raum is closed), each stage's level, the
+  grants as their own choices, then the backend's review; only Confirm
+  saves. A first enable stays a draft until then.
   What doppel knows of a project is in that project's settings. Never add a
   behaviour toggle or a list of what it was told.
 - Where it is switched on, show `DOPPEL_USAGE_DISCLAIMER`.
@@ -214,6 +288,9 @@ Each names the code that enforces it. Never loosen one without a test.
 - `look`: a look's inputs, its schema, and what its ops did about each input.
 - `model`: stored types.
 - `origin`: who stands behind what doppel keeps.
+- `outcome`: release readiness as checks with evidence.
+- `policy`: the one decision on what runs on its own, the effective view,
+  and the setup's reviewed edits and Undo.
 - `prompt`: look prompts; `prompt/outside` for outside text.
 - `prompts`: what doppel is told, as text files in `prompts/`; its README
   says which run reads which file.
@@ -224,11 +301,15 @@ Each names the code that enforces it. Never loosen one without a test.
 - `select`: what to work on, ranked by code.
 - `situation`: commitments, focus, activity.
 - `sources`: the watch registry.
-- `store`: the SQLite database and migrations.
-- `tally`: cost and results per day.
+- `store`: the SQLite database and migrations; `store/delegation` attempts,
+  sources and receipts, `store/workflow` responsibilities and reply
+  detail, `store/outcome` outcomes.
+- `tally`: cost and results per day; `tally/results` what came of work
+  handed over.
 - `tempo`: check cadence and budget pace.
 - `trust`: permissions learned from clicks.
 - `understanding`: the project model, checks, survey.
+- `workflow`: recurring CI investigations the owner hands over.
 
 ## Modules in `src-tauri/src/commands/doppel/`
 
@@ -236,16 +317,23 @@ Each names the code that enforces it. Never loosen one without a test.
 - `service`: scheduling: journal, heartbeat, looks, chat, studies;
   `service/asked.rs` starts the work a message asks for in several
   projects or on dependency updates.
-- `briefing`: "while you were away" and the week's cost.
+- `briefing`: "while you were away" and the week's cost and results.
+- `delegation`: reserving, launching and settling attempts.
 - `dispatch`: starts a fix in a fresh worktree.
 - `duties`: steps duties after each heartbeat.
 - `learning`: captures clicks; runs the reflection.
+- `outcome`: release evidence, owner controls and isolated preparation.
+- `setup`: scope, worker and budget information for the wizard.
 - `pick`: the one picker for the whole app.
 - `picture`: a project's owed and settled work.
+- `policy`: the shared decision on what the files, ledger and machine say
+  now; the setup's review and save.
 - `process`: process groups, killed when raum quits.
 - `publish`: asks about a fix's commit, and pushes it after Allow.
 - `reach`: banners, and when the user left.
-- `runtime`: the alive mark and gaps; restarts a cut-off investigation; hands back owed work.
+- `runtime`: the alive mark and gaps; reconciles attempts; restarts a cut-off investigation once; hands back owed work.
 - `situation`: code-only inventory of where a project stands.
 - `understanding`: overview, check question.
 - `watch`: model-free watch collectors.
+- `workflow`: recurring CI investigations and reply detail in the
+  heartbeat, the picker and the chat.

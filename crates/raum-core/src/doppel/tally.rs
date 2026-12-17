@@ -5,13 +5,20 @@
 //! [`KEEP_DAYS`] in the ledger's JSON body (no migration: an old ledger
 //! loads with none). What the runs produced (cards, how they were taken,
 //! fixes, merged pull requests) is still on record in the ledger and is
-//! counted from it when asked ([`week`]).
+//! counted from it when asked ([`week`]). What came of the work doppel was
+//! given is counted from its attempts' receipts ([`results()`]).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::model::{ActivityKind, Ledger, Response, RunOutcome, RunRecord};
+
+mod results;
+pub use results::{
+    AttemptRecord, LinkKind, ResultLink, Results, attempt_records, correction, results,
+    unnecessary, unobserved_ms,
+};
 
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Days of run tallies kept: a week, with room for "the week before".

@@ -2870,6 +2870,68 @@ async fn a_chat_answer_follows_the_playbook_only_as_approved() {
     );
 }
 
+/// "What do you handle?" is answered from the decisions doppel's automatic
+/// steps read (`policy::now`), project by project: two projects set up
+/// differently are told apart, each in the words of its own decisions, and
+/// no summary of the switches or levels claims more than they allow.
+#[tokio::test]
+async fn what_doppel_handles_is_read_from_the_shared_decision_in_each_project() {
+    const DOCS: &str = "q";
+    let f = Fixture::with(&[(SLUG, "Shop"), (DOCS, "Docs")]);
+    {
+        let store = f.config().lock().unwrap();
+        let mut settings = store.read_config().unwrap();
+        settings
+            .doppel
+            .set_lifecycle(raum_core::config::Lifecycle::default());
+        store.write_config(&settings).unwrap();
+        // Docs switched fixes off for itself.
+        let mut docs = store.read_project(DOCS).unwrap().unwrap();
+        docs.doppel = Some(raum_core::config::DoppelOverlay {
+            fix: Some(Autonomy::Off),
+            ..raum_core::config::DoppelOverlay::default()
+        });
+        store.write_project(&docs).unwrap();
+    }
+    let mut told = Vec::new();
+    for slug in [SLUG, DOCS] {
+        let out = Outgoing {
+            scope: MessageScope::Project,
+            text: "what do you handle?".to_string(),
+            reply_to: None,
+        };
+        let m = f.svc.store_outgoing(&f.env, slug, &out, now_ms()).unwrap();
+        f.answer(RunKind::Ingest, vec![op("question")], None);
+        f.answer(RunKind::Reply, Vec::new(), Some("This much."));
+        f.svc.chat_turn(&f.env, slug, m.seq).await;
+        let reply = f
+            .ran()
+            .into_iter()
+            .rfind(|r| r.kind == RunKind::Reply)
+            .expect("the answering run");
+        let lines = crate::commands::doppel::policy::now(&f.env.state, &f.svc, slug)
+            .view()
+            .lines();
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(reply.text.contains(line.as_str()), "{slug}: {line}");
+        }
+        // The old summary of switches and levels is gone.
+        assert!(!reply.text.contains("by stage of the developer's work"));
+        told.push(lines);
+    }
+    assert_ne!(told[0], told[1]);
+    let fixes = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|l| l.contains("fixes in a sandbox not at all"))
+            .count()
+    };
+    // Every stage of Docs says fixes are not doppel's there; Shop's do not.
+    assert_eq!(fixes(&told[1]), raum_core::config::WorkStage::ALL.len());
+    assert_eq!(fixes(&told[0]), 0);
+}
+
 mod stages {
     use raum_core::config::{DependabotMerge, Level, Lifecycle, WorkStage};
 
@@ -2946,48 +3008,131 @@ mod stages {
         assert_eq!(own_stage(&store, SLUG, WorkStage::Release), None);
     }
 
+    const TOLD: Lifecycle = Lifecycle {
+        plan: Level::Tell,
+        build: Level::Tell,
+        review: Level::Tell,
+        test: Level::Tell,
+        release: Level::Tell,
+        deploy: Level::Tell,
+        operate: Level::Tell,
+        maintain: Level::Tell,
+    };
+
+    fn global(f: &Fixture) -> DoppelConfig {
+        f.config().lock().unwrap().read_config().unwrap().doppel
+    }
+
+    fn edit_global(f: &Fixture, edit: impl FnOnce(&mut DoppelConfig)) {
+        let store = f.config().lock().unwrap();
+        let mut cfg = store.read_config().unwrap();
+        edit(&mut cfg.doppel);
+        store.write_config(&cfg).unwrap();
+    }
+
+    /// The switches a stage only caps.
+    fn grants(cfg: &DoppelConfig) -> (Autonomy, Autonomy, Autonomy, bool, DependabotMerge) {
+        (
+            cfg.research,
+            cfg.fix,
+            cfg.observe,
+            cfg.research_web,
+            cfg.auto_merge_dependabot,
+        )
+    }
+
+    /// A stage for every project changes that stage of the setup and no
+    /// grant: a higher level that would need one the developer has not
+    /// given is refused, the stage and the grants left as they are.
     #[tokio::test]
-    async fn a_stage_for_every_project_changes_the_setup_and_the_switches_with_it() {
+    async fn a_stage_for_every_project_never_brings_a_grant_with_it() {
         let f = Fixture::with(&[(SLUG, "Shop")]);
-        let told = Lifecycle {
-            plan: Level::Tell,
-            build: Level::Tell,
-            review: Level::Tell,
-            test: Level::Tell,
-            release: Level::Tell,
-            deploy: Level::Tell,
-            operate: Level::Tell,
-            maintain: Level::Tell,
+        set_up(&f, TOLD);
+        let told = global(&f);
+        let refused = |text: &str, stage_of: WorkStage, level: Level, note: &str| {
+            let (_, effects) = stage(&f, text, stage_of, level, MessageScope::All);
+            assert_eq!(effects[0].state, EffectState::Refused, "{text}");
+            assert_eq!(effects[0].note.as_deref(), Some(note), "{text}");
+            assert!(!effects[0].pending_write);
+            assert_eq!(global(&f), told, "{text}: nothing written");
         };
-        set_up(&f, told);
+        refused(
+            "@all merge dependency updates",
+            WorkStage::Maintain,
+            Level::Merge,
+            "Not changed: in all projects I ask before every fix, so I could not take \
+             dependencies and security alerts further. Starting fixes on my own is a \
+             permission of its own, and a message does not give it.",
+        );
+        refused(
+            "@all get releases ready",
+            WorkStage::Release,
+            Level::Prepare,
+            "Not changed: in all projects I ask before every investigation, so I could not \
+             take releases further. Investigating on my own is a permission of its own, and \
+             a message does not give it.",
+        );
+        // The developer's own grants, given apart from the chat.
+        edit_global(&f, |cfg| {
+            cfg.research = Autonomy::Auto;
+            cfg.fix = Autonomy::Auto;
+        });
+        let fixing = global(&f);
+        let (_, effects) = stage(
+            &f,
+            "@all merge dependency updates",
+            WorkStage::Maintain,
+            Level::Merge,
+            MessageScope::All,
+        );
+        assert_eq!(effects[0].state, EffectState::Refused);
+        assert_eq!(
+            effects[0].note.as_deref(),
+            Some(
+                "Not changed: in all projects no Dependabot update is in a range I may merge, \
+                 so I could not merge dependencies and security alerts. That range is a \
+                 permission of its own, and a message does not give it."
+            )
+        );
+        assert_eq!(global(&f), fixing);
+        edit_global(&f, |cfg| cfg.auto_merge_dependabot = DependabotMerge::Patch);
+        let granted = grants(&global(&f));
+
         let (m, effects) = stage(
             &f,
-            "merge dependency updates everywhere",
+            "@all merge dependency updates",
             WorkStage::Maintain,
             Level::Merge,
             MessageScope::All,
         );
         assert_eq!(effects[0].before, Some(serde_json::json!({"*": "tell"})));
+        assert_eq!(effects[0].after, Some(serde_json::json!({"*": "merge"})));
         let effects = committed(&f, &m, effects);
         assert_eq!(
-            f.svc.thread(SLUG, 10)[1].text,
+            f.svc.thread(SLUG, 10).last().unwrap().text,
             "From now on I handle dependencies and security alerts in all projects and merge \
              my fix once its checks pass."
         );
         f.svc.write_owed(f.config(), SLUG, &effects);
-        {
-            let store = f.config().lock().unwrap();
-            let cfg = store.read_config().unwrap().doppel;
-            assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Merge));
-            assert!(cfg.merges_for(WorkStage::Maintain));
-            assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
-        }
+        let cfg = global(&f);
+        assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Merge));
+        assert!(cfg.merges_for(WorkStage::Maintain));
+        assert_eq!(grants(&cfg), granted, "only the stage moved");
+        let mut levels = TOLD;
+        levels.maintain = Level::Merge;
+        assert_eq!(cfg.lifecycle, Some(levels));
+
         f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
-        let store = f.config().lock().unwrap();
-        let cfg = store.read_config().unwrap().doppel;
-        assert_eq!(cfg.lifecycle, Some(told));
-        assert_eq!(cfg.fix, Autonomy::Ask);
-        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+        let cfg = global(&f);
+        assert_eq!(cfg.lifecycle, Some(TOLD));
+        assert_eq!(grants(&cfg), granted, "Undo moves no grant either");
+        let live = crate::commands::doppel::config_for_project(&f.config().lock().unwrap(), SLUG);
+        assert_eq!(
+            live.auto_merge_dependabot,
+            DependabotMerge::Off,
+            "capped by Tell"
+        );
+        assert!(!live.merges_for(WorkStage::Maintain));
     }
 
     /// A project's stage never turns on merging Dependabot updates while
@@ -3117,5 +3262,883 @@ mod stages {
             f.svc.thread(SLUG, 10)[1].text,
             "That is already how I treat checks and CI in Shop."
         );
+    }
+
+    fn pushes_build(store: &ConfigStore, slug: &str) -> bool {
+        crate::commands::doppel::config_for_project(store, slug).pushes_for(WorkStage::Build)
+    }
+
+    /// The failure the stage-only write fixes. From the suggested setup the
+    /// developer takes back fixing on its own for every project, tells
+    /// doppel to only tell them about reviews everywhere, and undoes that.
+    /// Writing the stage through the setup's `set_lifecycle` recomputed the
+    /// switches from the levels: fixing came back as `auto`, and Build
+    /// pushed. Build never pushes here, at any step, nor after a restart.
+    #[tokio::test]
+    async fn revoked_fixes_stay_revoked_through_a_global_review_edit_and_its_undo() {
+        let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+        set_up(&f, Lifecycle::default());
+        let never_pushes = |when: &str| {
+            let store = f.config().lock().unwrap();
+            assert_eq!(
+                store.read_config().unwrap().doppel.fix,
+                Autonomy::Ask,
+                "{when}"
+            );
+            for slug in [SLUG, "q"] {
+                assert!(
+                    !pushes_build(&store, slug),
+                    "{when}: Build pushes in {slug}"
+                );
+            }
+        };
+        assert!(
+            pushes_build(&f.config().lock().unwrap(), SLUG),
+            "the setup's own"
+        );
+
+        let m = f.send(
+            "@all ask me before you fix anything",
+            MessageScope::All,
+            None,
+        );
+        let mut effects = vec![MessageEffect::new(
+            m.seq,
+            Effect::Ask {
+                capability: Capability::Fix,
+                scope: MessageScope::All,
+            },
+            EffectState::Applied,
+            1,
+        )];
+        owe_config(f.config(), SLUG, "Shop", &mut effects);
+        let effects = committed(&f, &m, effects);
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        never_pushes("fixes taken back");
+
+        let (m, effects) = stage(
+            &f,
+            "@all only tell me about reviews",
+            WorkStage::Review,
+            Level::Tell,
+            MessageScope::All,
+        );
+        assert_eq!(effects[0].before, Some(serde_json::json!({"*": "prepare"})));
+        assert_eq!(effects[0].after, Some(serde_json::json!({"*": "tell"})));
+        let effects = committed(&f, &m, effects);
+        never_pushes("committed, not yet written");
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        assert_eq!(global(&f).level(WorkStage::Review), Some(Level::Tell));
+        never_pushes("review told");
+
+        let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        assert_eq!(view.state, EffectState::Undone);
+        assert_eq!(global(&f).level(WorkStage::Review), Some(Level::Prepare));
+        never_pushes("undone");
+
+        // A new process reads the files again and settles what is owed.
+        let svc = f.restarted();
+        assert!(svc.reconcile_pending_writes(f.config()).is_empty());
+        let reread = ConfigStore::new(f.dir.path().join("config"));
+        assert_eq!(reread.read_config().unwrap().doppel.fix, Autonomy::Ask);
+        for slug in [SLUG, "q"] {
+            assert!(!pushes_build(&reread, slug), "after a restart in {slug}");
+        }
+    }
+
+    /// Everything independent taken back (investigating, fixing and
+    /// probing on its own, the web, merging updates) and a project's own
+    /// level: a global Test edit, its replay after a crash and its Undo
+    /// keep all of it.
+    #[tokio::test]
+    async fn a_replayed_global_stage_edit_and_its_undo_keep_every_grant_and_project_level() {
+        let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+        set_up(&f, Lifecycle::default());
+        edit_global(&f, |cfg| {
+            cfg.research = Autonomy::Off;
+            cfg.fix = Autonomy::Ask;
+            cfg.observe = Autonomy::Off;
+            cfg.research_web = false;
+            cfg.auto_merge_dependabot = DependabotMerge::Off;
+        });
+        {
+            let store = f.config().lock().unwrap();
+            super::super::super::set_project_stage_in(
+                &store,
+                "q",
+                WorkStage::Test,
+                Some(Level::Prepare),
+            )
+            .unwrap();
+            set_project_autonomy_in(&store, "q", Capability::Fix, Autonomy::Off).unwrap();
+        }
+        let revoked = grants(&global(&f));
+        let project_files = || {
+            let config = f.dir.path().join("config/projects");
+            [SLUG, "q"].map(|slug| {
+                std::fs::read_to_string(config.join(slug).join("project.toml")).unwrap()
+            })
+        };
+        let projects = project_files();
+        let holds = |when: &str| {
+            assert_eq!(grants(&global(&f)), revoked, "{when}");
+            assert_eq!(project_files(), projects, "{when}: project files untouched");
+            let store = f.config().lock().unwrap();
+            assert_eq!(
+                own_stage(&store, "q", WorkStage::Test),
+                Some(Level::Prepare)
+            );
+            for slug in [SLUG, "q"] {
+                let cfg = crate::commands::doppel::config_for_project(&store, slug);
+                assert!(!cfg.research_web, "{when}");
+                assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off, "{when}");
+                for s in WorkStage::ALL {
+                    assert_eq!(cfg.research_for(s), Autonomy::Off, "{when}: {s:?}");
+                    assert!(cfg.fix_for(s) <= Autonomy::Ask, "{when}: {s:?}");
+                    assert!(!cfg.pushes_for(s), "{when}: {s:?} pushes in {slug}");
+                }
+            }
+        };
+        holds("before");
+
+        // Lowering needs no grant: the edit is owed, and the process
+        // stops before writing it.
+        let (m, effects) = stage(
+            &f,
+            "@all only tell me about the tests",
+            WorkStage::Test,
+            Level::Tell,
+            MessageScope::All,
+        );
+        assert!(effects[0].pending_write, "{effects:?}");
+        let effects = committed(&f, &m, effects);
+        assert_eq!(global(&f).level(WorkStage::Test), Some(Level::Handle));
+
+        let svc = f.restarted();
+        assert!(svc.reconcile_pending_writes(f.config()).is_empty());
+        assert_eq!(global(&f).level(WorkStage::Test), Some(Level::Tell));
+        assert!(svc.store().pending_writes_all().is_empty());
+        holds("replayed");
+        // Replaying again changes nothing.
+        let config = std::fs::read_to_string(f.dir.path().join("config/config.toml")).unwrap();
+        svc.reconcile_pending_writes(f.config());
+        assert_eq!(
+            std::fs::read_to_string(f.dir.path().join("config/config.toml")).unwrap(),
+            config
+        );
+
+        let view = svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        assert_eq!(view.state, EffectState::Undone);
+        assert_eq!(global(&f).level(WorkStage::Test), Some(Level::Handle));
+        assert!(svc.store().pending_writes_all().is_empty());
+        holds("undone");
+    }
+
+    /// Undo puts back only what still holds what the edit wrote: a level
+    /// the developer changed since stays theirs, for every project and in
+    /// one, and the receipt says the Undo did not happen.
+    #[tokio::test]
+    async fn undo_keeps_a_stage_changed_since() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(&f, Lifecycle::default());
+        let before = grants(&global(&f));
+        let (m, effects) = stage(
+            &f,
+            "@all only tell me about releases",
+            WorkStage::Release,
+            Level::Tell,
+            MessageScope::All,
+        );
+        let effects = committed(&f, &m, effects);
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        edit_global(&f, |cfg| {
+            assert_eq!(cfg.set_stage(WorkStage::Release, Level::Handle), Some(true));
+        });
+        let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        assert_eq!(view.state, EffectState::Applied, "the change stands");
+        assert_eq!(
+            f.svc
+                .store()
+                .effect_by_id(SLUG, effects[0].id)
+                .unwrap()
+                .note
+                .as_deref(),
+            Some(fx::UNDO_CHANGED)
+        );
+        assert_eq!(global(&f).level(WorkStage::Release), Some(Level::Handle));
+        assert_eq!(grants(&global(&f)), before);
+
+        // In one project: its own level changed since stays, and it does
+        // not go back to following every project's.
+        let (m, effects) = stage(
+            &f,
+            "handle releases",
+            WorkStage::Release,
+            Level::Handle,
+            MessageScope::Project,
+        );
+        assert_eq!(effects[0].state, EffectState::Applied);
+        assert!(!effects[0].pending_write, "already in force: {effects:?}");
+        committed(&f, &m, effects);
+        let (m, effects) = stage(
+            &f,
+            "get releases ready",
+            WorkStage::Release,
+            Level::Prepare,
+            MessageScope::Project,
+        );
+        assert_eq!(
+            effects[0].before,
+            Some(serde_json::json!({SLUG: "inherit"}))
+        );
+        let effects = committed(&f, &m, effects);
+        f.svc.write_owed(f.config(), SLUG, &effects);
+        {
+            let store = f.config().lock().unwrap();
+            super::super::super::set_project_stage_in(
+                &store,
+                SLUG,
+                WorkStage::Release,
+                Some(Level::Tell),
+            )
+            .unwrap();
+        }
+        let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+        assert_eq!(view.state, EffectState::Applied);
+        let store = f.config().lock().unwrap();
+        assert_eq!(
+            own_stage(&store, SLUG, WorkStage::Release),
+            Some(Level::Tell)
+        );
+    }
+
+    fn stage_op(stage: &str, level: &str) -> DoppelOp {
+        DoppelOp {
+            mode: Some(stage.into()),
+            kind: Some(level.into()),
+            ..op("stage")
+        }
+    }
+
+    /// Typed words through a whole turn: the ingestion may read a stage
+    /// into a question, a negation or a one-off request, and code still
+    /// raises nothing; pasted words wait for a click; an order applies with
+    /// its receipt.
+    #[tokio::test]
+    async fn a_turn_raises_a_stage_only_on_the_developers_own_order() {
+        let f = Fixture::with(&[(SLUG, "Shop")]);
+        set_up(&f, Lifecycle::default());
+        let setup = global(&f);
+        let level = |s: WorkStage| level_of(&f, SLUG, s);
+        let last = || f.svc.thread(SLUG, 20).last().unwrap().text.clone();
+        let untouched = |when: &str| {
+            assert_eq!(global(&f), setup, "{when}");
+            let store = f.config().lock().unwrap();
+            for s in WorkStage::ALL {
+                assert_eq!(own_stage(&store, SLUG, s), None, "{when}: {s:?}");
+            }
+        };
+
+        let m = f.send("Do you handle releases?", MessageScope::Project, None);
+        f.answer(RunKind::Ingest, vec![stage_op("release", "handle")], None);
+        f.answer(
+            RunKind::Reply,
+            Vec::new(),
+            Some("I get releases ready; you make the call."),
+        );
+        f.turn(m.seq).await;
+        assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty());
+        assert_eq!(last(), "I get releases ready; you make the call.");
+        untouched("a question");
+
+        for (text, stage, lvl, receipt) in [
+            (
+                "don't merge updates",
+                "maintain",
+                "merge",
+                "Not changed: you said not to, so I left how I treat dependencies and security \
+                 alerts as it was.",
+            ),
+            (
+                "fix this failing test once",
+                "test",
+                "merge",
+                "Not changed: that reads as work for this once, so how I treat checks and CI \
+                 from now on stays as it was.",
+            ),
+            (
+                "handle releases everywhere",
+                "release",
+                "handle",
+                "Not changed: to change how I treat releases in every project, start the \
+                 message with @all.",
+            ),
+        ] {
+            let m = f.send(text, MessageScope::Project, None);
+            f.answer(RunKind::Ingest, vec![stage_op(stage, lvl)], None);
+            f.turn(m.seq).await;
+            let effects = f.svc.store().effects_for(SLUG, m.seq);
+            assert_eq!(effects.len(), 1, "{text}");
+            assert_eq!(effects[0].state, EffectState::Refused, "{text}");
+            assert!(!effects[0].pending_write);
+            assert_eq!(last(), receipt, "{text}");
+            untouched(text);
+        }
+
+        // Pasted: the exact change waits for a click, then applies.
+        let pasted = format!("handle releases\n{}", "log line\n".repeat(9));
+        let m = f.send(&pasted, MessageScope::Project, None);
+        f.answer(RunKind::Ingest, vec![stage_op("release", "handle")], None);
+        f.turn(m.seq).await;
+        let waiting = f.svc.store().effects_for(SLUG, m.seq)[0].clone();
+        assert_eq!(waiting.state, EffectState::Awaiting);
+        assert_eq!(
+            last(),
+            "Handle releases in Shop up to the pull request, and leave the merge to you?"
+        );
+        untouched("pasted, before the click");
+        let view = f
+            .svc
+            .confirm(&f.env, SLUG, waiting.id, Choice::Accept)
+            .await
+            .unwrap();
+        assert_eq!(view.state, EffectState::Applied);
+        assert_eq!(level(WorkStage::Release), Some(Level::Handle));
+        assert_eq!(grants(&global(&f)), grants(&setup));
+
+        // The developer's own order: applied in the turn, with a receipt.
+        let m = f.send("only tell me about the tests", MessageScope::Project, None);
+        f.answer(RunKind::Ingest, vec![stage_op("test", "tell")], None);
+        f.turn(m.seq).await;
+        let effect = &f.svc.store().effects_for(SLUG, m.seq)[0];
+        assert_eq!(effect.state, EffectState::Applied);
+        assert!(!effect.pending_write, "written in the turn");
+        assert_eq!(
+            last(),
+            "From now on I only tell you about checks and CI in Shop."
+        );
+        assert_eq!(level(WorkStage::Test), Some(Level::Tell));
+        let m = f.send("handle the tests from now on", MessageScope::Project, None);
+        f.answer(RunKind::Ingest, vec![stage_op("test", "handle")], None);
+        f.turn(m.seq).await;
+        assert_eq!(
+            f.svc.store().effects_for(SLUG, m.seq)[0].state,
+            EffectState::Applied
+        );
+        assert_eq!(
+            last(),
+            "From now on I handle checks and CI in Shop up to the pull request, and you merge it."
+        );
+        assert_eq!(level(WorkStage::Test), Some(Level::Handle));
+        assert_eq!(grants(&global(&f)), grants(&setup), "no grant moved");
+    }
+}
+
+/// A result the owner hands doppel in the chat (enable-proactive-doppel,
+/// task 5.1): read by code alone, taken on once, and only on their own
+/// typed order or their click on exactly the proposed terms.
+mod outcomes {
+    use raum_core::doppel::outcome::{Deadline, Outcome};
+
+    use super::*;
+
+    const ORDER: &str = "Get Shop 0.3.0 ready for release by Friday";
+
+    fn terms(version: &str) -> DelegationTerms {
+        DelegationTerms {
+            project_slug: SLUG.into(),
+            project_name: "Shop".into(),
+            version: version.into(),
+            due: None,
+            said: format!("Get Shop {version} ready for release"),
+        }
+    }
+
+    /// Every outcome of project `slug`.
+    fn opened(f: &Fixture, slug: &str) -> Vec<Outcome> {
+        f.svc.store().outcomes(slug, OutcomeFilter::All)
+    }
+
+    /// Message `seq`'s outcome effect.
+    fn outcome_of(f: &Fixture, seq: u64) -> MessageEffect {
+        f.svc
+            .store()
+            .effects_for(SLUG, seq)
+            .into_iter()
+            .find(|e| matches!(e.effect, Effect::Outcome { .. }))
+            .expect("an outcome effect")
+    }
+
+    /// The rows that answer message `seq`.
+    fn answers(f: &Fixture, seq: u64) -> Vec<ThreadMessage> {
+        f.svc
+            .thread(SLUG, 50)
+            .into_iter()
+            .filter(|r| r.reply_to == Some(seq))
+            .collect()
+    }
+
+    fn on(seq: u64) -> Option<ReplyTarget> {
+        Some(ReplyTarget {
+            seq: Some(seq),
+            item_id: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_typed_order_is_taken_on_once_with_the_receipt_code_made() {
+        let f = Fixture::new();
+        let m = f.send(ORDER, MessageScope::Project, None);
+        // The ingestion reads the same order as a fix, and wants to answer.
+        f.answer(
+            RunKind::Ingest,
+            vec![
+                work("Get Shop 0.3.0 ready for release", "fix", None),
+                op("question"),
+            ],
+            None,
+        );
+        f.turn(m.seq).await;
+
+        // One effect: the result, not a card or a fix of its own.
+        let effects = f.svc.store().effects_for(SLUG, m.seq);
+        assert_eq!(effects.len(), 1, "{effects:#?}");
+        let e = &effects[0];
+        assert_eq!((e.state, e.ord, e.asked), (EffectState::Applied, 0, false));
+        let Effect::Outcome {
+            terms,
+            outcome_id: Some(id),
+        } = &e.effect
+        else {
+            panic!("not taken on: {e:?}");
+        };
+        assert_eq!(
+            (terms.version.as_str(), terms.project_slug.as_str()),
+            ("0.3.0", SLUG)
+        );
+        assert_eq!(
+            card_titled(&f.svc.ledger(SLUG), "Get Shop 0.3.0 ready for release"),
+            0
+        );
+
+        // Written once, from their typed words, with the day they said.
+        let all = opened(&f, SLUG);
+        assert_eq!(all.len(), 1);
+        let o = &all[0];
+        assert_eq!(o.id, *id);
+        assert_eq!(o.source.message_seq, Some(m.seq));
+        assert_eq!(
+            (o.source.author, o.source.origin),
+            (MessageAuthor::Typed, Origin::DeveloperTyped)
+        );
+        assert_eq!(o.due.as_ref().map(|d| d.said.as_str()), Some("friday"));
+
+        // The receipt is the record's, the one row under the message; no
+        // answering run.
+        let note = e.note.clone().unwrap();
+        assert!(
+            note.starts_with("I'll get Shop 0.3.0 ready for release by "),
+            "{note}"
+        );
+        assert!(note.contains("(end of day)"), "{note}");
+        assert!(note.ends_with(outcome_rules::STOP_LINE), "{note}");
+        let rows = answers(&f, m.seq);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, note);
+        assert_eq!(f.kinds(), vec![RunKind::Ingest]);
+        assert_eq!(f.state_of(m.seq), Some(IngestState::Done));
+        // Read at once, after the commit.
+        let started = started(&f);
+        assert_eq!(started.len(), 1);
+        assert!(started[0].id > 0, "committed before it was read");
+        assert!(matches!(
+            &started[0].effect,
+            Effect::Outcome { outcome_id: Some(o), .. } if o == id
+        ));
+
+        // A restart after the commit repeats nothing.
+        f.restarted().chat_turn(&f.env, SLUG, m.seq).await;
+        assert_eq!(answers(&f, m.seq).len(), 1);
+        assert_eq!(opened(&f, SLUG).len(), 1);
+
+        // The same result asked for again: the open one keeps it.
+        let again = f.send(ORDER, MessageScope::Project, None);
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(again.seq).await;
+        let e = outcome_of(&f, again.seq);
+        assert_eq!(e.state, EffectState::Applied);
+        assert!(matches!(
+            e.effect,
+            Effect::Outcome {
+                outcome_id: None,
+                ..
+            }
+        ));
+        assert!(
+            e.note
+                .as_deref()
+                .unwrap()
+                .starts_with("I'm on this already: Shop 0.3.0 ready for release."),
+            "{e:?}"
+        );
+        assert_eq!(opened(&f, SLUG).len(), 1);
+        assert_eq!(super::started(&f).len(), 1, "nothing new to read");
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_taking_it_on_gives_its_receipt_again_and_no_second_result() {
+        let f = Fixture::new();
+        let m = f.send(ORDER, MessageScope::Project, None);
+        // The first turn took it on, then raum stopped before its commit.
+        let source = OutcomeSource {
+            message_seq: Some(m.seq),
+            origin: Origin::DeveloperTyped,
+            author: MessageAuthor::Typed,
+            said: ORDER.into(),
+            at_ms: m.at_ms,
+        };
+        let first = accept_in(f.svc.store(), SLUG, None, terms("0.3.0"), source, now_ms());
+        let id = first.unwrap().opened.unwrap();
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!(e.state, EffectState::Applied);
+        assert!(matches!(
+            &e.effect,
+            Effect::Outcome { outcome_id: Some(o), .. } if *o == id
+        ));
+        assert!(
+            e.note
+                .as_deref()
+                .unwrap()
+                .starts_with("I'll get Shop 0.3.0 ready for release"),
+            "{e:?}"
+        );
+        assert_eq!(opened(&f, SLUG).len(), 1);
+        assert_eq!(answers(&f, m.seq).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pasted_or_quoted_orders_wait_for_a_click_on_exactly_their_terms() {
+        let f = Fixture::new();
+        let quoted = format!("> {ORDER}\nfrom the standup notes");
+        let m = f.send(&quoted, MessageScope::Project, None);
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!((e.state, e.asked), (EffectState::Awaiting, true));
+        assert!(opened(&f, SLUG).is_empty());
+        assert!(started(&f).is_empty());
+        assert_eq!(f.kinds(), vec![RunKind::Ingest], "no answering run");
+        let view = f.svc.effect_view(&f.env, SLUG, e.id).unwrap();
+        assert!(
+            view.line
+                .starts_with("Should I get Shop 0.3.0 ready for release by "),
+            "{}",
+            view.line
+        );
+        assert!(
+            view.line.ends_with("publishing stay with you."),
+            "{}",
+            view.line
+        );
+        let labels: Vec<String> = view.choices.into_iter().map(|c| c.label).collect();
+        assert_eq!(labels, ["Take it on", "Don't"]);
+        assert_eq!(answers(&f, m.seq)[0].text, view.line);
+
+        // Their click takes it on: confirmed, once.
+        let view = f
+            .svc
+            .confirm(&f.env, SLUG, e.id, Choice::Accept)
+            .await
+            .unwrap();
+        assert_eq!(view.state, EffectState::Applied);
+        assert!(
+            view.outcome
+                .as_deref()
+                .unwrap()
+                .starts_with("I'll get Shop 0.3.0 ready for release by "),
+            "{view:?}"
+        );
+        let all = opened(&f, SLUG);
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            (all[0].source.author, all[0].source.origin),
+            (MessageAuthor::Confirmed, Origin::DeveloperClick)
+        );
+        assert_eq!(all[0].source.message_seq, Some(m.seq));
+        assert!(matches!(
+            &started(&f)[0].effect,
+            Effect::Outcome { outcome_id: Some(o), .. } if *o == all[0].id
+        ));
+        assert_eq!(
+            f.svc.confirm(&f.env, SLUG, e.id, Choice::Accept).await,
+            Err(ALREADY_ANSWERED.to_string())
+        );
+
+        // Pasted text proposes; "Don't" takes nothing on.
+        let pasted = format!(
+            "Get Shop 0.4.0 ready for release\n{}",
+            "log line\n".repeat(9)
+        );
+        let m = f.send(&pasted, MessageScope::Project, None);
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!(e.state, EffectState::Awaiting);
+        let view = f
+            .svc
+            .confirm(&f.env, SLUG, e.id, Choice::Decline)
+            .await
+            .unwrap();
+        assert_eq!(
+            (view.state, view.outcome.as_deref()),
+            (EffectState::Declined, Some("Not taken on."))
+        );
+        assert_eq!(opened(&f, SLUG).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_asks_more_or_asks_politely_waits_for_a_click() {
+        let f = Fixture::new();
+        let m = f.send(
+            "Get Shop 0.3.0 ready for release by Friday, and add a card for the flaky parser test",
+            MessageScope::Project,
+            None,
+        );
+        f.answer(
+            RunKind::Ingest,
+            vec![
+                task("Get Shop 0.3.0 ready for release"),
+                task("Fix the flaky parser test"),
+            ],
+            None,
+        );
+        f.turn(m.seq).await;
+        let ledger = f.svc.ledger(SLUG);
+        assert_eq!(card_titled(&ledger, "Get Shop 0.3.0 ready for release"), 0);
+        assert_eq!(card_titled(&ledger, "Fix the flaky parser test"), 1);
+        assert_eq!(outcome_of(&f, m.seq).state, EffectState::Awaiting);
+        assert!(opened(&f, SLUG).is_empty());
+
+        let m = f.send(
+            "Can you get Shop 0.4.0 ready for release?",
+            MessageScope::Project,
+            None,
+        );
+        f.answer(RunKind::Ingest, vec![op("question")], None);
+        f.turn(m.seq).await;
+        assert_eq!(outcome_of(&f, m.seq).state, EffectState::Awaiting);
+        assert_eq!(f.kinds(), vec![RunKind::Ingest, RunKind::Ingest]);
+        assert!(opened(&f, SLUG).is_empty());
+
+        // A promise (its day stays with it), a question, a "don't": no result.
+        for text in [
+            "I told the client Shop 0.5.0 will be ready for release by Friday",
+            "Is Shop 0.5.0 ready for release?",
+            "Don't get Shop 0.5.0 ready for release yet",
+        ] {
+            let m = f.send(text, MessageScope::Project, None);
+            f.answer(RunKind::Ingest, Vec::new(), None);
+            f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+            f.turn(m.seq).await;
+            assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty(), "{text}");
+        }
+        assert!(opened(&f, SLUG).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_never_takes_a_result_on_by_itself() {
+        use raum_core::doppel::DutyKind;
+        let f = Fixture::new();
+        // On a duty's row: a reply decides the duty, never a result.
+        let (_, row) = duty_row(&f, DutyKind::Maintain);
+        let m = f.send(ORDER, MessageScope::Project, on(row));
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+        f.turn(m.seq).await;
+        assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty());
+
+        // On another of doppel's rows: proposed, not taken on.
+        let said = f
+            .svc
+            .append(
+                SLUG,
+                ThreadMessage {
+                    at_ms: now_ms(),
+                    role: ThreadRole::Doppel,
+                    text: "The build is green.".into(),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap();
+        let m = f.send(ORDER, MessageScope::Project, on(said.seq));
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        assert_eq!(outcome_of(&f, m.seq).state, EffectState::Awaiting);
+
+        // Answering a card raised from text written outside the team: the same.
+        let mut card = String::new();
+        f.svc.mutate(SLUG, |ledger, now| {
+            card = ledger
+                .add_requested(
+                    RequestedTask {
+                        title: "Ship what the issue asks",
+                        why: "An issue asked for it.",
+                        prompt: "",
+                        message_seq: 0,
+                    },
+                    now,
+                )
+                .unwrap();
+            ledger.item_mut(&card).unwrap().outside_input = true;
+            true
+        });
+        f.svc
+            .append(
+                SLUG,
+                ThreadMessage {
+                    at_ms: now_ms(),
+                    role: ThreadRole::Event,
+                    text: "New: Ship what the issue asks".into(),
+                    item_id: Some(card.clone()),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap();
+        let m = f.send(
+            "Get Shop 0.4.0 ready for release",
+            MessageScope::Project,
+            None,
+        );
+        assert_eq!(m.reply_certainty, Some(ReplyCertainty::Probable));
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        assert_eq!(outcome_of(&f, m.seq).state, EffectState::Awaiting);
+
+        assert!(opened(&f, SLUG).is_empty());
+        assert!(started(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unclear_terms_get_one_question_and_a_reply_saying_all_of_it_is_their_order() {
+        let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+        let m = f.send(
+            "Get Shop ready for release by Friday",
+            MessageScope::Project,
+            None,
+        );
+        f.answer(
+            RunKind::Ingest,
+            vec![task("Get Shop ready for release"), op("question")],
+            None,
+        );
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!(e.state, EffectState::Refused);
+        assert_eq!(
+            e.note.as_deref(),
+            Some(
+                "Which version should the release be? Say it as 0.3.0. \
+                 I take it on once one message says all of it."
+            )
+        );
+        assert_eq!(
+            card_titled(&f.svc.ledger(SLUG), "Get Shop ready for release"),
+            0
+        );
+        assert_eq!(f.kinds(), vec![RunKind::Ingest], "the question is code's");
+        let question = e.receipt_seq.unwrap();
+
+        // Only the missing part: nothing is pieced together.
+        let m = f.send("0.3.0", MessageScope::Project, on(question));
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.answer(RunKind::Reply, Vec::new(), Some("Say the whole order."));
+        f.turn(m.seq).await;
+        assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty());
+        assert!(opened(&f, SLUG).is_empty());
+
+        // Said again in full, as their reply to the question: their order.
+        let m = f.send(ORDER, MessageScope::Project, on(question));
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        assert_eq!(outcome_of(&f, m.seq).state, EffectState::Applied);
+        let all = opened(&f, SLUG);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].source.message_seq, Some(m.seq));
+
+        // Another project's result belongs in that project's chat.
+        let m = f.send(
+            "Get Blog 0.2.0 ready for release",
+            MessageScope::Project,
+            None,
+        );
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!(
+            (e.state, e.note.as_deref()),
+            (
+                EffectState::Refused,
+                Some("Say this in Blog's own chat: I keep a result with its project.")
+            )
+        );
+        assert!(opened(&f, "q").is_empty());
+
+        // Under every project, with none named: which one.
+        let m = f.send("Get 0.4.0 ready for release", MessageScope::All, None);
+        f.answer(RunKind::Ingest, Vec::new(), None);
+        f.turn(m.seq).await;
+        let e = outcome_of(&f, m.seq);
+        assert_eq!(e.state, EffectState::Refused);
+        assert!(
+            e.note
+                .as_deref()
+                .unwrap()
+                .starts_with("Which project should I get ready: "),
+            "{e:?}"
+        );
+        assert_eq!(opened(&f, SLUG).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn proposed_terms_whose_day_has_passed_are_asked_again_not_taken_on() {
+        let f = Fixture::new();
+        let m = f.send("ok", MessageScope::Project, None);
+        let mut stale = terms("0.3.0");
+        stale.due = Some(Deadline {
+            date: "2020-01-03".into(),
+            said: "friday".into(),
+            due_ms: 1,
+            utc_offset_minutes: 0,
+        });
+        let effects = asked(
+            &f,
+            &m,
+            vec![waiting(
+                m.seq,
+                Effect::Outcome {
+                    terms: stale,
+                    outcome_id: None,
+                },
+            )],
+        );
+        let view = f
+            .svc
+            .confirm(&f.env, SLUG, effects[0].id, Choice::Accept)
+            .await
+            .unwrap();
+        assert_eq!(view.state, EffectState::Refused);
+        assert!(
+            view.outcome
+                .as_deref()
+                .unwrap()
+                .starts_with("I could not tell which day “friday” is"),
+            "{view:?}"
+        );
+        assert!(opened(&f, SLUG).is_empty());
+        assert!(started(&f).is_empty());
+        // An outcome is cancelled in its job, never by Undo.
+        assert_eq!(view.undo_label, None);
     }
 }

@@ -67,10 +67,13 @@ use super::model::{
 };
 use crate::store::StoreError;
 
+pub mod delegation;
 mod duties;
 mod learning;
 mod logs;
+pub mod outcome;
 mod runtime;
+mod workflow;
 pub use duties::DutyFilter;
 pub use logs::{LOG_SIGNATURE_KEEP_MS, LOG_WINDOW_KEEP_MS};
 
@@ -112,7 +115,17 @@ const PROJECT_TABLES: &[&str] = &[
     "episodes",
     "log_windows",
     "log_signatures",
+    "attempts",
+    "attempt_sources",
+    "action_receipts",
 ];
+
+fn project_tables() -> impl Iterator<Item = &'static &'static str> {
+    PROJECT_TABLES
+        .iter()
+        .chain(workflow::TABLES)
+        .chain(outcome::TABLES)
+}
 
 /// Tables holding a project's doppel data. The `legacy_import` marker is not
 /// data: any use of a slug writes it.
@@ -128,7 +141,17 @@ const DATA_TABLES: &[&str] = &[
     "episodes",
     "log_windows",
     "log_signatures",
+    "attempts",
+    "attempt_sources",
+    "action_receipts",
 ];
+
+fn data_tables() -> impl Iterator<Item = &'static &'static str> {
+    DATA_TABLES
+        .iter()
+        .chain(workflow::TABLES)
+        .chain(outcome::TABLES)
+}
 
 /// Schema migrations, in order; `PRAGMA user_version` counts those applied.
 /// Append only — never edit one that has shipped.
@@ -341,6 +364,65 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL
      );
      CREATE INDEX IF NOT EXISTS runtime_gaps_by_end ON runtime_gaps (to_ms);",
+    // 4: one effort shared by every source that asks for the same action
+    // (`store/delegation.rs`): attempts keyed by project, subject, action
+    // and target revision, with at most one active per key; the sources
+    // linked to each; and what each did, once per deduplication key. Every
+    // `body` holds the whole record as JSON; the other columns index it.
+    // Attempt ids are never reused (`AUTOINCREMENT`): receipts' keys name
+    // their attempt by it.
+    "CREATE TABLE IF NOT EXISTS attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project TEXT NOT NULL,
+        repository TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_rev TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        held INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        body TEXT NOT NULL
+     );
+     CREATE UNIQUE INDEX IF NOT EXISTS attempts_active
+        ON attempts (project, subject, action, target_rev)
+        WHERE state IN ('reserved', 'running', 'uncertain');
+     CREATE UNIQUE INDEX IF NOT EXISTS attempts_generation
+        ON attempts (project, subject, action, target_rev, generation);
+     CREATE INDEX IF NOT EXISTS attempts_by_state ON attempts (project, state, updated_at_ms);
+     CREATE INDEX IF NOT EXISTS attempts_held ON attempts (project, subject, action)
+        WHERE held = 1;
+     CREATE TABLE IF NOT EXISTS attempt_sources (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        attempt_id INTEGER NOT NULL,
+        reference TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        UNIQUE (attempt_id, reference)
+     );
+     CREATE INDEX IF NOT EXISTS attempt_sources_by_reference
+        ON attempt_sources (project, reference);
+     CREATE TABLE IF NOT EXISTS action_receipts (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        attempt_id INTEGER NOT NULL,
+        dedup_key TEXT NOT NULL,
+        effect TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        cost_micros INTEGER,
+        body TEXT NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS action_receipts_by_attempt
+        ON action_receipts (project, attempt_id);
+     CREATE INDEX IF NOT EXISTS action_receipts_by_time ON action_receipts (project, at_ms);
+     CREATE UNIQUE INDEX IF NOT EXISTS action_receipts_dedup
+        ON action_receipts (project, dedup_key);",
+    workflow::MIGRATION,
+    outcome::MIGRATION,
 ];
 
 /// The schema raum shipped: migrations 1 and 2. A database above it without
@@ -1330,7 +1412,7 @@ impl DoppelStore {
             };
             // A read of the new slug may have left its import marker.
             tx.execute("DELETE FROM legacy_import WHERE project = ?1", [new_slug])?;
-            for table in PROJECT_TABLES {
+            for table in project_tables() {
                 tx.execute(
                     &format!("UPDATE {table} SET project = ?1 WHERE project = ?2"),
                     [new_slug, old.as_str()],
@@ -1385,7 +1467,7 @@ impl DoppelStore {
     pub fn forget(&self, slug: &str) {
         let cleared = self.with_db(None, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for table in PROJECT_TABLES {
+            for table in project_tables() {
                 tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [slug])?;
             }
             tx.commit()?;
@@ -1610,7 +1692,7 @@ fn root_key(root: &Path) -> String {
 
 /// Does `slug` have doppel data (more than an import marker)?
 fn has_data(conn: &Connection, slug: &str) -> Result<bool, DbError> {
-    for table in DATA_TABLES {
+    for table in data_tables() {
         let found: bool = conn.query_row(
             &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE project = ?1)"),
             [slug],
@@ -1706,7 +1788,9 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
         tx.execute_batch(sql).map_err(|e| {
             // A plain SQL error here means the tables are not what this
             // schema version expects (`table ... already exists`).
-            if e.sqlite_error_code() == Some(ErrorCode::Unknown) {
+            // Failures of the additive migrations after the row upgrade
+            // must leave the previous database in place for a retry.
+            if i < UPGRADE_AT && e.sqlite_error_code() == Some(ErrorCode::Unknown) {
                 DbError::Unusable(format!("migration {} failed: {e}", i + 1))
             } else {
                 e.into()
@@ -4295,7 +4379,7 @@ mod tests {
 
         store.forget("p");
         let conn = raw(dir.path());
-        for table in PROJECT_TABLES {
+        for table in project_tables() {
             assert_eq!(count(&conn, table, "p"), 0, "{table} still has rows for p");
         }
         assert!(!store.project_dir("p").exists());
@@ -4371,7 +4455,7 @@ mod tests {
         assert!(!store.project_dir("new").join("runs").exists());
         // Nothing is left under the old slug, and nothing more is adopted.
         let conn = raw(dir.path());
-        for table in PROJECT_TABLES {
+        for table in project_tables() {
             assert_eq!(count(&conn, table, "old"), 0, "{table}");
         }
         assert_eq!(
@@ -4398,7 +4482,7 @@ mod tests {
         assert_eq!(store.load_ledger("old"), Ledger::default());
         assert!(store.read_journal("old").is_empty());
         let conn = raw(dir.path());
-        for table in PROJECT_TABLES {
+        for table in project_tables() {
             assert_eq!(count(&conn, table, "old"), 0, "{table}");
         }
         // Removing it again does not bring it back.

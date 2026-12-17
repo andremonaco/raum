@@ -14,6 +14,8 @@
 //! stage of the work (`commands/doppel/publish.rs`), and nothing here
 //! offers otherwise.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::knowledge::ProbeStatus;
@@ -60,13 +62,18 @@ impl Capability {
     }
 
     /// How often the user did this themselves in this project, or `0` when
-    /// they also said no to it: one refusal means "ask me".
-    fn times(self, ledger: &Ledger) -> usize {
+    /// they also said no to it: one refusal means "ask me". Cards in
+    /// `reserved` do not count.
+    fn times(self, ledger: &Ledger, reserved: &BTreeSet<String>) -> usize {
         match self {
             // An investigation asked for on a card, or an exploration
             // started from its ⋯ Explore.
             Self::Research => {
-                ledger.items.iter().filter(|i| i.research_requested).count()
+                ledger
+                    .items
+                    .iter()
+                    .filter(|i| i.research_requested && !reserved.contains(&i.id))
+                    .count()
                     + usize::try_from(ledger.work.explore_clicks).unwrap_or(usize::MAX)
             }
             Self::Fix => ledger
@@ -84,7 +91,7 @@ impl Capability {
                         .iter()
                         .filter(|p| p.status == ProbeStatus::Allowed)
                         .map(|p| p.set.as_deref().unwrap_or(&p.id))
-                        .collect::<std::collections::BTreeSet<&str>>()
+                        .collect::<BTreeSet<&str>>()
                         .len()
                 }
             }
@@ -107,13 +114,26 @@ pub struct PermissionOffer {
 /// offered.
 #[must_use]
 pub fn permission_offers(ledger: &Ledger, cfg: &DoppelConfig) -> Vec<PermissionOffer> {
+    permission_offers_reserving(ledger, cfg, &BTreeSet::new())
+}
+
+/// [`permission_offers`], with the cards in `reserved` left out of what
+/// counts: investigations a narrower question already rests on (a learned
+/// responsibility's examples, `workflow::reserved_items`) never also count
+/// toward the broader permission.
+#[must_use]
+pub fn permission_offers_reserving(
+    ledger: &Ledger,
+    cfg: &DoppelConfig,
+    reserved: &BTreeSet<String>,
+) -> Vec<PermissionOffer> {
     Capability::ALL
         .into_iter()
         .filter(|c| c.of(cfg) == Autonomy::Ask)
         .filter(|c| !ledger.keep_asking.iter().any(|k| k == c.key()))
         .map(|capability| PermissionOffer {
             capability,
-            times: capability.times(ledger),
+            times: capability.times(ledger, reserved),
         })
         .filter(|offer| offer.times >= OFFER_AFTER)
         .collect()
@@ -158,6 +178,29 @@ mod tests {
                 capability: Capability::Research,
                 times: OFFER_AFTER,
             }]
+        );
+    }
+
+    /// Cards a learned responsibility's question rests on never also count
+    /// toward the broader permission.
+    #[test]
+    fn evidence_reserved_for_a_narrower_question_does_not_count_again() {
+        let cfg = DoppelConfig::default();
+        let ledger = asked(OFFER_AFTER + 1);
+        let reserved: BTreeSet<String> = ["i0".to_string(), "i1".to_string()].into();
+        assert!(permission_offers_reserving(&ledger, &cfg, &reserved).is_empty());
+        let one: BTreeSet<String> = ["i0".to_string()].into();
+        assert_eq!(
+            permission_offers_reserving(&ledger, &cfg, &one),
+            vec![PermissionOffer {
+                capability: Capability::Research,
+                times: OFFER_AFTER,
+            }]
+        );
+        // Without reservations, as before.
+        assert_eq!(
+            permission_offers(&ledger, &cfg),
+            permission_offers_reserving(&ledger, &cfg, &BTreeSet::new())
         );
     }
 

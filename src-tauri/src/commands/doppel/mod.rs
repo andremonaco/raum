@@ -7,20 +7,56 @@
 //! The frontend reads one [`DoppelView`] per project (`doppel_get`) and
 //! re-reads it on every `doppel-changed` event.
 
+/// Keep the profile lock for the scheduler's lifetime. A process exit,
+/// including a crash, releases the lock without relying on a timestamp.
+pub(crate) struct SchedulerLock {
+    _file: std::fs::File,
+}
+
+impl SchedulerLock {
+    pub(crate) fn acquire(dir: &std::path::Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("scheduler.lock"))?;
+        file.try_lock()?;
+        Ok(Self { _file: file })
+    }
+}
+
+#[test]
+fn only_one_scheduler_per_profile_until_the_holder_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = SchedulerLock::acquire(dir.path()).unwrap();
+    assert!(SchedulerLock::acquire(dir.path()).is_err());
+    let other = tempfile::tempdir().unwrap();
+    assert!(SchedulerLock::acquire(other.path()).is_ok());
+    drop(first);
+    assert!(SchedulerLock::acquire(dir.path()).is_ok());
+}
+
 pub mod briefing;
+mod delegation;
 pub mod dispatch;
 mod duties;
 mod learning;
+pub mod outcome;
 mod pick;
 pub mod picture;
+pub mod policy;
 mod process;
 pub mod publish;
 pub mod reach;
 mod runtime;
 pub mod service;
+pub mod setup;
 mod situation;
 mod understanding;
 pub mod watch;
+pub mod workflow;
 
 use raum_core::ConfigStore;
 use raum_core::agent::AgentKind;
@@ -32,7 +68,7 @@ use raum_core::doppel::effects::{Choice, EffectView};
 use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::situation::{AnswerError, SituationQuestion};
 use raum_core::doppel::sources::{SourceState, SourceView};
-use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
+use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo};
 use raum_core::doppel::{
     DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, MessageScope, Origin,
     ProbeStatus, Rule, RunRecord, ThreadMessage, ThreadRole, default_observer_model,
@@ -458,7 +494,11 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             .map(|window| plan_share(window, |since| svc.spent_since_micros(state, since))),
         pace: svc.pace(state, &cfg, harness),
         permission_offers: if global.enabled && !ledger.paused {
-            permission_offers(&ledger, &cfg)
+            raum_core::doppel::trust::permission_offers_reserving(
+                &ledger,
+                &cfg,
+                &workflow::reserved_items(svc.store(), slug),
+            )
         } else {
             Vec::new()
         },
@@ -1449,21 +1489,6 @@ pub fn doppel_configure<R: Runtime>(
         cfg.daily_budget_cents = patch.daily_budget_cents.unwrap_or(cfg.daily_budget_cents);
         cfg.banners = patch.banners.unwrap_or(cfg.banners);
     })?;
-    notify(&app, "");
-    Ok(())
-}
-
-/// The one-time setup's answer, or the developer changing it later: how
-/// much doppel does in each stage of their work, for every project. Raises
-/// the switches to what the levels allow; each stage's level then caps its
-/// own (`DoppelConfig::set_lifecycle`).
-#[tauri::command(async)]
-pub fn doppel_lifecycle_set<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppHandleState>,
-    levels: Lifecycle,
-) -> Result<(), String> {
-    update_config(&state, |cfg| cfg.set_lifecycle(levels))?;
     notify(&app, "");
     Ok(())
 }

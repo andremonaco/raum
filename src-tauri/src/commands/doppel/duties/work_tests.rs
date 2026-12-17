@@ -1353,3 +1353,349 @@ fn a_tidy_pass_reads_the_project_and_keeps_only_cleanups_whose_files_exist() {
     assert!(fx.env.auto_fixes.lock().unwrap().is_empty());
     assert!(fx.svc.ledger("a").items.is_empty());
 }
+
+/// The picker's step as one attempt of its turn (`delegation::picked`):
+/// one paid start however often it is asked for, checked again right
+/// before it runs, found by its run after a restart, and never started
+/// again blindly after a quit cut it off.
+mod claims {
+    use raum_core::doppel::duty::Budget;
+    use raum_core::doppel::store::delegation::{
+        Attempt, AttemptAction, AttemptState, DecisionMode, MAX_AUTO_FAILURES,
+        RETRY_AFTER_FAILURE_MS, ReceiptEffect,
+    };
+    use raum_core::doppel::{Pace, Selection};
+
+    use super::super::super::delegation::picked::{self, StepTerms, Turn};
+    use super::super::super::delegation::{
+        CUT_OFF, Claim, SessionSeen, duty_subject, repository_of,
+    };
+    use super::super::super::runtime::recover_in;
+    use super::super::super::service::RunSkip;
+    use super::super::work::{CUT_OFF_TOO_OFTEN, ProjectBudget, StepCheck, check_step};
+    use super::*;
+
+    fn attempts(fx: &Fixture, duty: &Duty) -> Vec<Attempt> {
+        fx.svc
+            .store()
+            .attempts_of("a", &duty_subject(&duty.id), AttemptAction::Step)
+    }
+
+    fn effects(fx: &Fixture, id: i64) -> Vec<ReceiptEffect> {
+        fx.svc
+            .store()
+            .attempt_receipts("a", id)
+            .iter()
+            .map(|r| r.effect)
+            .collect()
+    }
+
+    /// The picker's step gate for `duty` at `now`, everything else open.
+    fn gate(fx: &Fixture, duty: &Duty, now: u64) -> StepCheck {
+        let cfg = {
+            let store = fx.env.state.config_store.lock().unwrap();
+            super::super::super::config_for_project(&store, "a")
+        };
+        let project = ProjectBudget {
+            budget: Budget {
+                spent: false,
+                pace: Pace::Full,
+            },
+            session_working: false,
+            look_running: false,
+            look_runs_today: 0,
+            look_cap: 10,
+        };
+        check_step(
+            &fx.svc,
+            "a",
+            &fx.svc.ledger("a"),
+            &cfg,
+            &duty.id,
+            &project,
+            now,
+        )
+    }
+
+    /// The picker's step of `duty` claimed as `run_step` claims it, at `now`.
+    fn claim_at(
+        fx: &Fixture,
+        selection: &Selection,
+        duty: &Duty,
+        now: u64,
+    ) -> Result<Claim, RunSkip> {
+        let terms = StepTerms {
+            duty,
+            source: work::spec(duty.kind).unwrap().source,
+            strong: false,
+        };
+        let run = format!("run-{now}");
+        picked::claim_step(&fx.svc, &fx.env.state, "a", selection, terms, &run, now)
+    }
+
+    /// A dollar a day, and two of them spent two hours ago; `false`: no
+    /// budget.
+    fn budget_spent(fx: &Fixture, spent: bool) {
+        {
+            let store = fx.env.state.config_store.lock().unwrap();
+            let mut cfg = store.read_config().unwrap();
+            cfg.doppel.daily_budget_cents = if spent { 100 } else { 0 };
+            store.write_config(&cfg).unwrap();
+        }
+        if spent {
+            fx.svc.mutate("a", |ledger, now| {
+                ledger.record_run(RunRecord {
+                    id: "spent".into(),
+                    at_ms: now - 2 * HOUR_MS,
+                    cost_usd: Some(2.0),
+                    ..RunRecord::default()
+                });
+                true
+            });
+        }
+    }
+
+    /// What `runtime::recover_attempts` does at a start at `started_ms`.
+    fn restart(fx: &Fixture, started_ms: u64) -> Vec<Attempt> {
+        let root = {
+            let store = fx.env.state.config_store.lock().unwrap();
+            store.effective_project("a").unwrap().unwrap().root_path
+        };
+        let here = repository_of(&root);
+        recover_in(
+            fx.svc.store(),
+            started_ms,
+            |_| Some(here.clone()),
+            |slug| fx.svc.ledger(slug),
+            |_| SessionSeen::Gone,
+        )
+        .into_iter()
+        .map(|r| r.after)
+        .collect()
+    }
+
+    #[test]
+    fn a_picked_step_is_one_attempt_found_by_its_run_with_its_cost() {
+        let fx = Fixture::with(&["a"]);
+        let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 “Crash on resize”");
+        let (slug, selection) = fx.pick().chosen.expect("a step is picked");
+        // The gate reads the same work the step claims.
+        assert_eq!(selection.evidence_at_ms, picked::step_evidence(&respond));
+        let handle = start_step(&fx.svc, &fx.env, slug, selection).expect("it starts");
+        tauri::async_runtime::block_on(handle).unwrap();
+
+        let rows = attempts(&fx, &respond);
+        assert_eq!(rows.len(), 1);
+        let attempt = &rows[0];
+        assert_eq!(attempt.state, AttemptState::Verified);
+        assert_eq!(attempt.launched_by, Some(DecisionMode::Automatic));
+        // Found by its run after a restart.
+        let run = fx.svc.ledger("a").runs.last().cloned().unwrap();
+        assert_eq!(attempt.evidence.run.as_deref(), Some(run.id.as_str()));
+        // One paid start, and its cost on the receipt that settled it.
+        assert_eq!(
+            effects(&fx, attempt.id),
+            [ReceiptEffect::Launched, ReceiptEffect::Verified]
+        );
+        let costs: Vec<Option<u64>> = fx
+            .svc
+            .store()
+            .attempt_receipts("a", attempt.id)
+            .iter()
+            .map(|r| r.cost_micros)
+            .collect();
+        assert_eq!(costs, [None, Some(2_000)]);
+
+        // A step the developer clicked is theirs: not claimed.
+        let clicked = fx.open("a", DutyKind::Respond, "issue:13", "#13 “Slow start”");
+        tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &clicked.id, None)).unwrap();
+        assert_eq!(fx.env.ran.lock().unwrap().len(), 2);
+        assert!(attempts(&fx, &clicked).is_empty());
+    }
+
+    #[test]
+    fn two_requests_for_one_picked_step_make_one_paid_start() {
+        let fx = Fixture::with(&["a"]);
+        let respond = fx.open("a", DutyKind::Respond, "issue:7", "#7 “Docs typo”");
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *fx.env.hold.lock().unwrap() = Some(hold.clone());
+        let (slug, selection) = fx.pick().chosen.unwrap();
+        let handle = start_step(&fx.svc, &fx.env, slug, selection.clone()).unwrap();
+        let started = std::time::Instant::now();
+        while fx.env.ran.lock().unwrap().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the run never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The same pick asked for again while it runs: it shares the
+        // attempt, and the gate passes over it.
+        let duty = fx.duty("a", &respond.id);
+        assert_eq!(
+            claim_at(&fx, &selection, &duty, now_ms()).unwrap_err(),
+            RunSkip::AlreadyRunning
+        );
+        assert_eq!(
+            picked::step_turn(fx.svc.store(), "a", &duty, now_ms()),
+            Turn::Waits
+        );
+        hold.notify_one();
+        tauri::async_runtime::block_on(handle).unwrap();
+
+        assert_eq!(fx.env.ran.lock().unwrap().len(), 1);
+        let attempts = attempts(&fx, &respond);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            effects(&fx, attempts[0].id)
+                .iter()
+                .filter(|e| **e == ReceiptEffect::Launched)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_step_stops_right_before_its_run_when_the_budget_was_spent_meanwhile() {
+        let fx = Fixture::with(&["a"]);
+        let respond = fx.open("a", DutyKind::Respond, "issue:7", "#7 “Docs typo”");
+        let (slug, selection) = fx.pick().chosen.unwrap();
+        // After the pick, before the run.
+        budget_spent(&fx, true);
+        let handle = start_step(&fx.svc, &fx.env, slug, selection).unwrap();
+        tauri::async_runtime::block_on(handle).unwrap();
+
+        // Nothing ran, nothing was paid, and it is no failed try.
+        assert!(fx.env.ran.lock().unwrap().is_empty());
+        let after = fx.duty("a", &respond.id);
+        assert_eq!((after.runs, after.attempts), (0, 0));
+        let stopped = attempts(&fx, &respond);
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].state, AttemptState::Cancelled);
+        assert_eq!(effects(&fx, stopped[0].id), [ReceiptEffect::Cancelled]);
+        assert!(!fx.svc.ledger("a").runs.iter().any(|r| r.duty.is_some()));
+
+        // Once it may again, the same turn starts.
+        budget_spent(&fx, false);
+        assert_eq!(
+            picked::step_turn(fx.svc.store(), "a", &after, now_ms()),
+            Turn::Free
+        );
+    }
+
+    #[test]
+    fn a_step_cut_off_by_a_restart_is_recovered_by_its_run_and_not_started_again_blindly() {
+        let fx = Fixture::with(&["a"]);
+        let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 “Crash on resize”");
+        let (_, selection) = fx.pick().chosen.unwrap();
+        let now = now_ms();
+
+        // raum stops while the step runs: its task never ends.
+        let cut = claim_at(&fx, &selection, &respond, now).unwrap();
+        std::mem::forget(cut);
+        // The next start finds no run of it: failed, cut off.
+        let recovered = restart(&fx, now + 1);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            (recovered[0].state, recovered[0].note.as_deref()),
+            (AttemptState::Failed, Some(CUT_OFF))
+        );
+        // Not started again blindly: the gate passes over it, writing
+        // nothing, until the wait is over; then the same turn may start.
+        let duty = fx.duty("a", &respond.id);
+        assert_eq!(gate(&fx, &duty, now + 2), StepCheck::Skip);
+        assert_eq!(fx.duty("a", &respond.id), duty);
+        let later = now + 1 + RETRY_AFTER_FAILURE_MS;
+        assert_eq!(gate(&fx, &duty, later), StepCheck::Go);
+
+        // Cut off again after its run was recorded: the run is adopted
+        // with its cost, once, and its turn is over.
+        let second = claim_at(&fx, &selection, &duty, later).unwrap();
+        assert_eq!(second.attempt().generation, 2);
+        let run_id = second.attempt().evidence.run.clone().unwrap();
+        std::mem::forget(second);
+        fx.svc.mutate("a", |ledger, _| {
+            ledger.record_run(RunRecord {
+                id: run_id.clone(),
+                at_ms: later,
+                cost_usd: Some(0.004),
+                outcome: RunOutcome::Changed,
+                duty: Some(respond.id.clone()),
+                ..RunRecord::default()
+            });
+            true
+        });
+        let adopted = restart(&fx, later + 1);
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(
+            (adopted[0].state, adopted[0].cost_micros),
+            (AttemptState::Verified, Some(4_000))
+        );
+        let settled = fx
+            .svc
+            .store()
+            .attempt_receipts("a", adopted[0].id)
+            .pop()
+            .unwrap();
+        assert!(settled.adopted);
+        assert!(restart(&fx, later + 2).is_empty(), "adopted once");
+        // The next pick is the next turn: new work.
+        assert_eq!(
+            picked::step_turn(fx.svc.store(), "a", &duty, later + 2),
+            Turn::Free
+        );
+        let next = claim_at(&fx, &selection, &duty, later + 2).unwrap();
+        assert_ne!(next.attempt().target, adopted[0].target);
+        assert_eq!(next.attempt().generation, 1);
+        assert!(fx.env.ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_step_cut_off_too_often_waits_for_the_developer_until_it_is_theirs_no_more() {
+        let fx = Fixture::with(&["a"]);
+        let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 “Crash on resize”");
+        let (_, selection) = fx.pick().chosen.unwrap();
+        let mut at = now_ms();
+        for _ in 0..MAX_AUTO_FAILURES {
+            let cut = claim_at(&fx, &selection, &respond, at).unwrap();
+            // Settled as a quit settles it.
+            cut.settle(AttemptState::Failed, CUT_OFF, None, at + 1);
+            at += 2 * RETRY_AFTER_FAILURE_MS;
+        }
+        let duty = fx.duty("a", &respond.id);
+        assert_eq!(
+            picked::step_turn(fx.svc.store(), "a", &duty, at),
+            Turn::Exhausted
+        );
+        assert_eq!(
+            claim_at(&fx, &selection, &duty, at).unwrap_err(),
+            RunSkip::Disabled
+        );
+        // The gate hands it to the developer and says why.
+        assert_eq!(gate(&fx, &duty, at), StepCheck::Written);
+        let blocked = fx.duty("a", &respond.id);
+        assert_eq!(
+            (blocked.state, blocked.next_actor),
+            (DutyState::Blocked, Actor::Developer)
+        );
+        assert_eq!(blocked.result.as_deref(), Some(CUT_OFF_TOO_OFTEN));
+        assert!(fx.env.ran.lock().unwrap().is_empty());
+
+        // Once it is doppel's again, it is a new turn.
+        fx.svc
+            .store()
+            .update_duty("a", &respond.id, at + 1, |d| {
+                d.state = DutyState::Open;
+                d.next_actor = Actor::Doppel;
+                d.result = None;
+                true
+            })
+            .unwrap();
+        let back = fx.duty("a", &respond.id);
+        assert_eq!(
+            picked::step_turn(fx.svc.store(), "a", &back, at + 2),
+            Turn::Free
+        );
+        assert_eq!(gate(&fx, &back, at + 2), StepCheck::Go);
+    }
+}
