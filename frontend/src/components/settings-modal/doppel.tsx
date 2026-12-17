@@ -29,7 +29,9 @@ import {
   allDoppelViews,
   configureDoppel,
   getDoppelPreferences,
+  resetDoppel,
   setDoppelEnabled,
+  takeFreshDoppelSetup,
 } from "../../lib/doppel";
 import type { DoppelSetupReceipt } from "../../lib/doppelPolicy";
 import { doppelBilling } from "../../lib/doppelSetup";
@@ -60,7 +62,22 @@ export const DoppelSection: Component = () => {
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   // The setup, open: to switch doppel on the first time, or to review it.
-  const [setup, setSetup] = createSignal<"enable" | "review" | null>(null);
+  const [setup, setSetup] = createSignal<"enable" | "review" | null>(
+    takeFreshDoppelSetup() ? "enable" : null,
+  );
+  const [confirmReset, setConfirmReset] = createSignal(false);
+  const [resetError, setResetError] = createSignal("");
+  const reset = async () => {
+    if (saving()) return;
+    setSaving(true);
+    setResetError("");
+    try {
+      await resetDoppel();
+    } catch (e) {
+      setResetError(`Could not reset doppel. ${String(e)}`);
+      setSaving(false);
+    }
+  };
   // What the last confirmed setup saved, until the setup opens again.
   const [saved, setSaved] = createSignal<DoppelSetupReceipt | null>(null);
 
@@ -285,6 +302,62 @@ export const DoppelSection: Component = () => {
                 </div>
               </SettingsPanel>
               <DoppelProjectsPanel />
+              <SettingsPanel title="Start over">
+                <div class="settings-list">
+                  <div class="settings-row">
+                    <p class="settings-description">
+                      Reset doppel for every project in this profile and run setup again.
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={saving() || confirmReset()}
+                      onClick={() => {
+                        setResetError("");
+                        setConfirmReset(true);
+                      }}
+                    >
+                      Reset doppel…
+                    </Button>
+                  </div>
+                  <Show when={confirmReset()}>
+                    <div class="flex flex-col gap-3 p-3" role="group" aria-label="Confirm reset">
+                      <p class="text-xs">
+                        This permanently deletes doppel’s chats, memory, jobs, permissions, budgets
+                        and project settings. You’ll lose its history and undo actions. Your files,
+                        worktrees, terminal sessions and changes already made on GitHub stay as they
+                        are.
+                      </p>
+                      <p class="text-xs">
+                        raum will restart and open setup. doppel stays off until you confirm setup.
+                      </p>
+                      <Show when={resetError()}>
+                        <p role="alert" class="text-xs text-destructive">
+                          {resetError()}
+                        </p>
+                      </Show>
+                      <div class="flex justify-end gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={saving()}
+                          onClick={() => setConfirmReset(false)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={saving()}
+                          onClick={() => void reset()}
+                        >
+                          Reset and restart raum
+                        </Button>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              </SettingsPanel>
             </>
           );
         }}

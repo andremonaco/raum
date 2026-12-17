@@ -2509,15 +2509,21 @@ every project, keyed by project slug:
   readiness, the checks and the evidence read for them.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
-is enough to read it. Deleting the file while raum is closed resets doppel for
-every project. Schema changes only add: a raum older than the database
+is enough to read it. Schema changes only add: a raum older than the database
 opens it as it is and keeps its data.
 
-**Removing doppel.** Switching doppel off in Settings stops it in every
-project; switching one project off pauses it there. What it kept stays
-until you delete it: quit raum, then delete `~/.config/raum/state/doppel/`.
-Its settings are the `[doppel]` tables of `config.toml` and each
-project's `project.toml`. doppel keeps nothing outside raum's own state.
+**Starting over.** Switching doppel off keeps your setup and history. To
+start from scratch, go to **Settings → doppel → Start over**, choose
+**Reset doppel…** and confirm **Reset and restart raum**. This permanently
+clears chats, lessons, jobs, approvals, undo history, budgets, custom watches
+and other local doppel settings across this profile, including hidden projects
+and the history of removed projects. raum reopens the first setup. Cancelling
+setup leaves doppel off. It cannot bring the deleted data back.
+
+Reset leaves your repositories, worktrees, terminal sessions and remote
+changes alone. A session already running in a terminal can continue working.
+When you enable doppel again, it can learn from existing project files and
+session history again. Project rules in a committed `.raum.toml` still apply.
 
 Removing a project keeps its doppel data. Adding the same checkout again (the
 same folder) takes it over: a re-added project gets a new slug, and what

@@ -36,6 +36,7 @@ import {
   untrack,
 } from "solid-js";
 import { toast } from "solid-sonner";
+import { openSettingsSection } from "../lib/settingsNav";
 
 import {
   DOPPEL_KIND_LABEL,
@@ -65,6 +66,7 @@ import {
   doppelView,
   ensureDoppelListener,
   fetchDoppelBriefing,
+  finishDoppelReset,
   listenDoppelFixStarted,
   markDoppelFirstLookStarted,
   openDoppelInbox,
@@ -391,6 +393,15 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
 /** Renders nothing; mount once inside `KeymapProvider`, next to `<Toaster />`. */
 export const DoppelRoot: Component = () => {
   onMount(() => void ensureDoppelListener());
+  onMount(() => {
+    void finishDoppelReset()
+      .then((reset) => {
+        if (reset) openSettingsSection("doppel");
+      })
+      .catch((e) =>
+        toast(`Could not finish resetting doppel. ${String(e)}`, { duration: Infinity }),
+      );
+  });
 
   // Every fix the backend starts sends an agent off: the face points it on
   // its way. One doppel started on its own runs in the background, unasked:

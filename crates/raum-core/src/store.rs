@@ -150,6 +150,42 @@ impl ConfigStore {
         self.root.join("config.toml")
     }
 
+    /// Remove only raum's local doppel tables. Parse every file before the
+    /// first write, then turn off the global switch before dropping overrides.
+    pub fn reset_doppel_settings(&self) -> Result<(), StoreError> {
+        let mut files = vec![self.config_path()];
+        for slug in self.list_project_slugs()? {
+            files.push(self.root.join("projects").join(slug).join("project.toml"));
+        }
+        let mut edits = Vec::new();
+        for path in files {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let mut doc = raw
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| std::io::Error::other(format!("Cannot parse {}", path.display())))?;
+            if doc.remove("doppel").is_some() {
+                if path.is_symlink() {
+                    return Err(std::io::Error::other(format!(
+                        "Cannot reset a linked settings file at {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                edits.push((path, doc.to_string()));
+            }
+        }
+        *self.config_cache.lock() = None;
+        self.project_cache.lock().clear();
+        for (path, text) in edits {
+            atomic_write(&path, text.as_bytes())?;
+        }
+        Ok(())
+    }
+
     // ---- projects/<slug>/project.toml --------------------------------------
 
     pub fn read_project(&self, slug: &str) -> Result<Option<ProjectConfig>, StoreError> {

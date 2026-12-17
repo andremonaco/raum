@@ -300,6 +300,8 @@ pub fn run() {
             // doppel — background observer + per-project gap ledger.
             commands::doppel::doppel_get,
             commands::doppel::doppel_get_preferences,
+            commands::doppel::reset::doppel_reset,
+            commands::doppel::reset::doppel_reset_result,
             commands::doppel::doppel_set_enabled,
             commands::doppel::doppel_set_paused,
             commands::doppel::doppel_item_dismiss,
@@ -635,15 +637,19 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
         // first `agent_spawn` call would be lost on the broadcast bus.
         commands::agent::ensure_bridge_running(app.handle(), &state.agent_events);
         // doppel listens on the same buses to journal prompts / finished turns.
+        let lock = commands::doppel::SchedulerLock::acquire(&paths::doppel_dir());
+        let ready = commands::doppel::reset::at_startup(app.handle(), lock.as_ref().ok());
         let doppel = commands::doppel::DoppelService::new();
-        match commands::doppel::SchedulerLock::acquire(&paths::doppel_dir()) {
+        match lock {
             Ok(lock) => {
                 app.manage(lock);
-                doppel.start(
-                    app.handle(),
-                    state.agent_events.tx.subscribe(),
-                    state.agent_events.prompt_tx.subscribe(),
-                );
+                if ready {
+                    doppel.start(
+                        app.handle(),
+                        state.agent_events.tx.subscribe(),
+                        state.agent_events.prompt_tx.subscribe(),
+                    );
+                }
             }
             Err(error) => tracing::warn!(%error, "doppel: scheduler could not lock this profile"),
         }

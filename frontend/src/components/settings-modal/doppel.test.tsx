@@ -13,6 +13,7 @@ import {
   type DoppelLifecycle,
   type DoppelPreferences,
   __resetDoppelForTests,
+  finishDoppelReset,
   __setDoppelViewForTests,
 } from "../../lib/doppel";
 import { doppelViewFixture as view } from "../../lib/doppel.testkit";
@@ -511,4 +512,45 @@ it("opens the keyboard shortcuts from the Settings header, where the chat's gear
   open();
   await screen.findByRole("switch", { name: /Enable doppel/ });
   expect(screen.queryByRole("button", { name: "Keyboard shortcuts" })).toBeNull();
+});
+
+it("requires confirmation even when doppel is off and lets the owner cancel", async () => {
+  open();
+  const button = await screen.findByRole("button", { name: /Reset doppel/ });
+  fireEvent.click(button);
+  const warning = screen.getByRole("group", { name: "Confirm reset" });
+  expect(warning).toHaveTextContent("permanently deletes");
+  fireEvent.click(within(warning).getByRole("button", { name: "Cancel" }));
+  expect(called("doppel_reset")).toHaveLength(0);
+  expect(screen.queryByRole("group", { name: "Confirm reset" })).toBeNull();
+
+  fireEvent.click(button);
+  const confirm = screen.getByRole("button", { name: "Reset and restart raum" });
+  invoke.mockRejectedValueOnce("Profile busy");
+  fireEvent.click(confirm);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Profile busy");
+  expect(confirm).not.toBeDisabled();
+  fireEvent.click(confirm);
+  expect(called("doppel_reset")).toHaveLength(2);
+  expect(confirm).toBeDisabled();
+  expect(called("doppel_set_enabled")).toHaveLength(0);
+});
+
+it("opens a fresh first setup once after reset and stays off on cancel", async () => {
+  invoke.mockResolvedValueOnce(true);
+  expect(await finishDoppelReset()).toBe(true);
+  open();
+  const panel = await screen.findByTestId("doppel-settings-setup");
+  expect(within(panel).queryByRole("button", { name: /^Applies to/ })).toBeNull();
+  fireEvent.click(within(panel).getByTestId("doppel-setup-cancel"));
+  expect(screen.getByRole("switch", { name: /Enable doppel/ })).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+  expect(called("doppel_setup_apply")).toHaveLength(0);
+  expect(called("doppel_set_enabled")).toHaveLength(0);
+  cleanup();
+  open();
+  await screen.findByTestId("doppel-review-setup");
+  expect(screen.queryByTestId("doppel-settings-setup")).toBeNull();
 });

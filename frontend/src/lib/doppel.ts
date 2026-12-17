@@ -1518,6 +1518,30 @@ export function markDoppelIntroRead(): void {
 
 const firstLookKey = (slug: string) => `raum:doppel-first-look:${slug}`;
 
+export const resetDoppel = () => invoke<void>("doppel_reset");
+
+let freshSetup = false;
+export async function finishDoppelReset(): Promise<boolean> {
+  if (!(await invoke<boolean>("doppel_reset_result"))) return false;
+  memoryFlags.clear();
+  setIntroRead(false);
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key === INTRO_KEY || key.startsWith(firstLookKey(""))) localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage can be unavailable, as in readFlag.
+  }
+  freshSetup = true;
+  return true;
+}
+
+export function takeFreshDoppelSetup(): boolean {
+  const pending = freshSetup;
+  freshSetup = false;
+  return pending;
+}
+
 /** Whether this project already had its first look started from here. */
 export const doppelFirstLookStarted = (slug: string): boolean => readFlag(firstLookKey(slug));
 
@@ -3819,6 +3843,7 @@ export function doppelDay(atMs: number, now: number): string {
 }
 
 export function __resetDoppelForTests(): void {
+  freshSetup = false;
   setViews(reconcile({}));
   closeDoppelInbox();
   showDoppelProject(null);
