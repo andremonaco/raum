@@ -2,16 +2,25 @@
 //! heartbeat marks doppel alive every tick, and so does quitting raum, which
 //! also stops every process doppel started
 //! ([`super::process::kill_all_groups`]); the next start turns the span
-//! since the mark into one stored gap, starts again an investigation the
-//! developer asked for that the quit cut off ([`catch_up`]), and the first
-//! beat after it publishes what the quit left owed on fixes ([`owed`]).
+//! since the mark into one stored gap, reconciles the attempts that were
+//! active when raum stopped ([`recover_attempts`]), starts again — once —
+//! an investigation the developer asked for that the quit cut off
+//! ([`catch_up`]), and the first beat after it publishes what the quit left
+//! owed on fixes ([`owed`]).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use raum_core::doppel::duty::evolve::{self, STEP_EXPLORING};
 use raum_core::doppel::runtime::{KEY_ALIVE, RuntimeGap, closed_gap};
+use raum_core::doppel::store::delegation::{
+    Attempt, AttemptAction, AttemptState, RecoveryStep, Repository, recovery_step,
+};
 use raum_core::doppel::{DoppelStore, DutyFilter, DutyKind, Ledger, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
+use super::delegation::{SessionSeen, may_rerun_cut_off, observe, repository_of, session_seen};
 use super::publish::PublishKind;
 use super::service::{DoppelService, Research, emit_changed, skip_text};
 
@@ -87,26 +96,176 @@ pub(super) fn release_explorations(svc: &DoppelService, slug: &str, started_ms: 
     released
 }
 
-/// After a start, before the first tick, in every active project: an
-/// investigation the developer asked for that the quit cut off is started
-/// again, once, and an exploration cut off goes back for a click. What
-/// came due meanwhile needs nothing here: duties, routines and the focus
-/// are kept by date, and the first beat takes them up.
+/// One attempt [`recover_in`] settled at a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Recovered {
+    /// Where it stood when raum stopped.
+    pub(super) before: AttemptState,
+    /// As it stands now.
+    pub(super) after: Attempt,
+}
+
+/// Reconcile every attempt still active from before this start
+/// (`started_ms`) by what can be seen now ([`observe`], by exact identity
+/// only): one never launched is cancelled; a result that is there is
+/// adopted, with its cost, once; a run inside raum that left none failed
+/// (raum stopped it); work someone else has now is left to them and held
+/// for the owner; work outside raum that shows nothing stays uncertain until
+/// something shows it or the owner decides. Nothing is started again here.
+///
+/// `repository`: a project's repository now, `None` for one raum does not
+/// know (its attempts stay as they are, for the next start that knows it);
+/// a project that points at another repository now inherits nothing.
+/// Attempts this start made itself are left alone.
+pub(super) fn recover_in(
+    store: &DoppelStore,
+    started_ms: u64,
+    repository: impl Fn(&str) -> Option<Repository>,
+    ledger: impl Fn(&str) -> Ledger,
+    session: impl Fn(&str) -> SessionSeen,
+) -> Vec<Recovered> {
+    let mut projects: HashMap<String, Option<(Repository, Ledger)>> = HashMap::new();
+    let mut recovered = Vec::new();
+    for attempt in store.active_attempts_all() {
+        if attempt.created_at_ms >= started_ms || attempt.action == AttemptAction::Other {
+            continue;
+        }
+        let known = projects.entry(attempt.project.clone()).or_insert_with(|| {
+            repository(&attempt.project).map(|here| (here, ledger(&attempt.project)))
+        });
+        let Some((here, book)) = known.as_ref() else {
+            continue;
+        };
+        let observation = observe(book, &attempt, &session);
+        let step = recovery_step(&attempt, Some(here), &observation);
+        if step == RecoveryStep::Keep {
+            continue;
+        }
+        match store.recover_attempt(&attempt.project, &attempt, &step, started_ms) {
+            Ok(Some(after)) => {
+                info!(
+                    project = %attempt.project,
+                    subject = %attempt.subject,
+                    action = attempt.action.as_str(),
+                    state = after.state.as_str(),
+                    "doppel: an attempt reconciled after the start"
+                );
+                recovered.push(Recovered {
+                    before: attempt.state,
+                    after,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(project = %attempt.project, error = %e, "doppel: reconciling an attempt failed");
+            }
+        }
+    }
+    recovered
+}
+
+/// [`recover_in`] for the active `projects`, with what the app knows: each
+/// one's repository (read only where an attempt is left), its ledger, and
+/// its agent sessions.
+pub(super) fn recover_attempts<R: Runtime>(
+    svc: &DoppelService,
+    app: &AppHandle<R>,
+    projects: &[String],
+    started_ms: u64,
+) -> Vec<Recovered> {
+    let Some(state) = app.try_state::<crate::state::AppHandleState>() else {
+        return Vec::new();
+    };
+    let roots: HashMap<String, PathBuf> = match state.config_store.lock() {
+        Ok(store) => projects
+            .iter()
+            .filter_map(|slug| {
+                let project = store.effective_project(slug).ok().flatten()?;
+                Some((slug.clone(), project.root_path))
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    recover_in(
+        svc.store(),
+        started_ms,
+        |slug| roots.get(slug).map(|root| repository_of(root)),
+        |slug| svc.ledger(slug),
+        |id| session_seen(&state, id),
+    )
+}
+
+/// Tell the owner what the restart left unknown: work outside raum that
+/// launched and shows no result yet. Nothing starts it again meanwhile.
+/// Returns the projects told.
+fn tell_uncertain(svc: &DoppelService, recovered: &[Recovered]) -> Vec<String> {
+    let mut told: Vec<String> = Vec::new();
+    for attempt in recovered
+        .iter()
+        .map(|r| &r.after)
+        .filter(|a| a.state == AttemptState::Uncertain)
+    {
+        let what = match attempt.action {
+            AttemptAction::Fix => "the fix session I started",
+            AttemptAction::Push => "the push of my fix",
+            AttemptAction::Merge => "the merge of my fix",
+            _ => continue,
+        };
+        svc.post(
+            &attempt.project,
+            ThreadRole::Event,
+            &format!(
+                "After the restart I cannot tell whether {what} went through. \
+                 I start nothing again until something shows it, or you decide."
+            ),
+            attempt.subject.strip_prefix("card:"),
+        );
+        if !told.contains(&attempt.project) {
+            told.push(attempt.project.clone());
+        }
+    }
+    told
+}
+
+/// After a start, before the first tick: the attempts active when raum
+/// stopped are reconciled ([`recover_attempts`]); then in every active
+/// project an investigation the developer asked for that the quit cut off
+/// is started again, once — cut off again, it waits for their click
+/// ([`may_rerun_cut_off`]) — and an exploration cut off goes back for a
+/// click. What came due meanwhile needs nothing here: duties, routines and
+/// the focus are kept by date, and the first beat takes them up.
 pub(super) fn catch_up<R: Runtime>(
     svc: &DoppelService,
     app: &AppHandle<R>,
     projects: &[String],
     now: u64,
 ) {
+    let recovered = recover_attempts(svc, app, projects, now);
+    let told = tell_uncertain(svc, &recovered);
     for slug in projects {
+        super::workflow::recover_runs(svc, slug, now);
         let mut rerun = Vec::new();
         svc.mutate(slug, |ledger, _| {
             let marked = ledger.items.iter().any(|i| i.research_running);
             rerun = cut_off_research(ledger);
             marked
         });
-        if release_explorations(svc, slug, now) > 0 || !rerun.is_empty() {
+        if release_explorations(svc, slug, now) > 0 || !rerun.is_empty() || told.contains(slug) {
             emit_changed(app, slug);
+        }
+        let (rerun, again): (Vec<_>, Vec<_>) = rerun
+            .into_iter()
+            .partition(|(item_id, _)| may_rerun_cut_off(svc.store(), slug, item_id));
+        for (item_id, title) in again {
+            svc.post(
+                slug,
+                ThreadRole::Event,
+                &format!(
+                    "The investigation of \"{title}\" was cut off again when raum quit; \
+                     it waits for your click."
+                ),
+                Some(&item_id),
+            );
         }
         for (item_id, title) in rerun {
             // Said at once: a run the developer asked for is not held back
@@ -207,5 +366,7 @@ pub(super) async fn resume_publishing<R: Runtime>(svc: &DoppelService, app: &App
     }
 }
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests;

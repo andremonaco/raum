@@ -138,21 +138,13 @@ pub(super) async fn sync(
     }
     let rows = &report.issues;
     if work.respond_since_ms == 0 {
-        // Following begins now: what is open already is the backlog.
+        // Following begins now: what is open already is not followed, and
+        // nothing is said about it.
         work.respond_since_ms = now;
-        let backlog = respond::backlog(rows, now, &login);
         svc.mutate(slug, |ledger, _| {
             ledger.work.respond_since_ms = now;
             true
         });
-        if backlog > 0 {
-            svc.post(
-                slug,
-                ThreadRole::Event,
-                &respond::backlog_line(backlog),
-                None,
-            );
-        }
         return tells;
     }
     let mut seen: BTreeMap<u64, u64> = work

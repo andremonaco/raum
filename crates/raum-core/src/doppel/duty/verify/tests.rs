@@ -190,15 +190,14 @@ fn release_skipped_check_three_ways() {
                 assert!(first.tells.is_empty(), "no tell");
             }
             _ => {
-                assert_eq!(duty.state, DutyState::Blocked);
-                assert_eq!(duty.next_actor, Actor::Developer);
-                assert_eq!(first.tells.len(), 1);
-                assert!(!first.tells[0].urgent);
+                // The developer heard the session say it: recorded, not told.
+                assert_eq!(duty.state, DutyState::Dropped);
+                assert_eq!(duty.next_actor, Actor::Doppel);
                 assert_eq!(
-                    first.tells[0].text,
-                    "cargo test not confirmed on main at a1b2c3d. The session could not run \
-                     it: “I could not run cargo test”."
+                    duty.result.as_deref(),
+                    Some("The session could not run it: “I could not run cargo test”.")
                 );
+                assert!(first.tells.is_empty(), "no tell");
             }
         }
 
@@ -527,23 +526,23 @@ fn a_freely_worded_check_waits_for_a_look_then_a_day() {
     // The look says no run covers it: nothing changes.
     assert!(look_says(&store, &[covers(&duty, None)], NOW + 2 * POLL).is_empty());
     assert_eq!(get(&store, &duty.id), open);
-    // A day without a run that covers it: told once, in the session's words.
-    let tells = advance(&store, &beat(NOW + DAY, runs.clone()));
-    assert_eq!(tells.len(), 1);
+    // A day without a run that covers it: set aside with why, in the
+    // session's words, and never said or green.
+    assert!(advance(&store, &beat(NOW + DAY, runs.clone())).is_empty());
+    let aside = get(&store, &duty.id);
     assert_eq!(
-        tells[0].text,
-        "test the UI by hand not confirmed on main at a1b2c3d. No CI run was confirmed for \
-         it in a day. The session said: “I did not test the UI by hand”."
+        (aside.state, aside.next_actor),
+        (DutyState::Dropped, Actor::Doppel)
     );
-    let blocked = get(&store, &duty.id);
     assert_eq!(
-        (blocked.state, blocked.next_actor),
-        (DutyState::Blocked, Actor::Developer)
+        aside.result.as_deref(),
+        Some(
+            "No CI run was confirmed for it in a day. The session said: “I did not test the \
+             UI by hand”."
+        )
     );
-    assert!(
-        advance(&store, &beat(NOW + DAY + POLL, runs)).is_empty(),
-        "once"
-    );
+    assert!(advance(&store, &beat(NOW + DAY + POLL, runs)).is_empty());
+    assert_eq!(get(&store, &duty.id).state, DutyState::Dropped);
 }
 
 #[test]
@@ -633,7 +632,7 @@ fn dirty_turn_waits_for_commit_then_follows_new_head() {
         Some("CI ran cargo test on f0e1d2c: CI passed.")
     );
 
-    // Never committed: on the developer after three days.
+    // Never committed: set aside after three days, without a word.
     let (_dir, store) = fresh();
     let _ = apply(
         &store,
@@ -647,10 +646,13 @@ fn dirty_turn_waits_for_commit_then_follows_new_head() {
         NOW,
     );
     let tells = advance(&store, &at_worktree(NOW + 3 * DAY, rev(HEAD, true)));
-    assert_eq!(tells.len(), 1);
+    assert!(tells.is_empty());
+    assert!(live(&store).is_empty());
+    let aside = all(&store).remove(0);
+    assert_eq!(aside.state, DutyState::Dropped);
     assert_eq!(
-        live(&store)[0].result.as_deref(),
-        Some("The change is still not committed.")
+        aside.result.as_deref(),
+        Some("The change was not committed.")
     );
 }
 
@@ -678,7 +680,7 @@ fn untracked_work_counts_as_dirty() {
 }
 
 #[test]
-fn removed_worktree_blocks() {
+fn a_removed_worktree_is_set_aside() {
     let (_dir, store) = fresh();
     let shown = [turn(41, SKIPPED, Some(rev(HEAD, true)))];
     let _ = apply(
@@ -697,10 +699,9 @@ fn removed_worktree_blocks() {
         ..Seen::default()
     };
     beat.worktrees.insert(ROOT.into(), Look::Gone);
-    let tells = advance(&store, &beat);
-    assert_eq!(tells.len(), 1);
-    let duty = live(&store).remove(0);
-    assert_eq!(duty.state, DutyState::Blocked);
+    assert!(advance(&store, &beat).is_empty());
+    let duty = all(&store).remove(0);
+    assert_eq!(duty.state, DutyState::Dropped);
     assert_eq!(
         duty.result.as_deref(),
         Some("The worktree was removed before the change was committed.")
@@ -856,7 +857,7 @@ fn an_older_check_row_loads_as_it_is() {
 }
 
 #[test]
-fn not_a_git_repository_is_on_the_developer_at_once() {
+fn not_a_git_repository_is_set_aside_at_once() {
     let (_dir, store) = fresh();
     let shown = [turn(41, SKIPPED, None)];
     let applied = apply(
@@ -870,8 +871,9 @@ fn not_a_git_repository_is_on_the_developer_at_once() {
         )],
         NOW,
     );
-    assert_eq!(applied.tells.len(), 1);
-    let duty = live(&store).remove(0);
+    assert!(applied.tells.is_empty());
+    let duty = all(&store).remove(0);
+    assert_eq!(duty.state, DutyState::Dropped);
     assert_eq!(duty.subject, format!("verify:{ROOT}@unknown#cargo test"));
     assert_eq!(duty.title, "cargo test not confirmed");
     assert_eq!(

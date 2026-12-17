@@ -11,9 +11,11 @@
 //!
 //! A message's ingest ([`effects_from_ingest`]) turns what the developer
 //! asked for into effects; the confirmation rule ([`needs_confirmation`])
-//! makes starting work, deleting a note and anything pasted or answering
-//! outside text wait for a click; everything else the developer typed
-//! applies at once with a receipt and Undo;
+//! makes deleting a note and anything pasted or answering outside text
+//! wait for a click; everything else the developer typed applies at once,
+//! with a receipt and Undo where there is something to undo. Work they
+//! asked for (a start, work in several projects) is committed first and
+//! started by the caller right after ([`Effect::after_commit`]);
 //! [`apply`] and [`undo`] change the in-memory ledger the caller commits;
 //! the wording ([`receipt_lines`], [`question_text`], [`view`]) is made
 //! from the stored effect only.
@@ -25,9 +27,11 @@ use super::ledger::{MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_C
 use super::model::{
     EscalationMode, MessageScope, Refusal, ReplyCertainty, ThreadMessage, WorkKind,
 };
+use super::outcome::DelegationTerms;
 use super::secrets::redact_text;
 use super::trust::Capability;
 use super::understanding::Part;
+use crate::config::{Level, WorkStage};
 
 mod apply;
 mod ingest;
@@ -38,9 +42,10 @@ pub use apply::{
     TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, slot_missing, undo, writes_config,
 };
 pub use ingest::{
-    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
-    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, WEB_MODE, effects_from_ingest,
-    looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
+    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, EVERYWHERE, IngestFacts, IngestResult,
+    MAX_DUE_DAYS, NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, WEB_MODE, at_most_prepared,
+    effects_from_ingest, looks_pasted, needs_confirmation, never_merged, not_in_message, parse_due,
+    said_in, stage_not_named,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 
@@ -119,8 +124,38 @@ pub enum Effect {
         item_id: String,
         mode: EscalationMode,
     },
+    /// A piece of work for several projects at once (one message under
+    /// `@all`, or one that says it is meant for every project): a card in
+    /// each and, with `mode`, the start they asked for. Code makes them
+    /// after the turn is committed ([`Self::after_commit`]); `projects` are
+    /// picked by code from where doppel is on, the message's own first.
+    Tasks {
+        title: String,
+        why: String,
+        prompt: String,
+        mode: Option<EscalationMode>,
+        projects: Vec<ProjectRef>,
+    },
+    /// The developer asked doppel to work on dependency updates now: in each
+    /// of `projects`, code starts a fix (or an investigation) of every update
+    /// doppel follows that one settles, after the turn is committed.
+    Updates {
+        mode: EscalationMode,
+        projects: Vec<ProjectRef>,
+    },
     Ask {
         capability: Capability,
+        scope: MessageScope,
+    },
+    /// They said how much doppel should do in one stage of their work
+    /// ("handle releases", "only tell me about deploys"): the setup's level
+    /// for it, here or in every project. Only their own typed words that
+    /// name the stage change it ([`WorkStage::named_in`]); pasted text, or a
+    /// reply to text written outside the team, waits for a click. The
+    /// receipt says the change, and Undo restores what was there.
+    Stage {
+        stage: WorkStage,
+        level: Level,
         scope: MessageScope,
     },
     /// They want research doppel starts on its own to leave the web alone
@@ -180,6 +215,16 @@ pub enum Effect {
         text: String,
         pauses: bool,
     },
+    /// They handed doppel a result to own, read by code from their own
+    /// words (`outcome::read_delegation`), never from the ingestion's
+    /// reading. The service decides it: `Applied` once accepted, with the
+    /// receipt code made from the record as its `note`; `Awaiting` until
+    /// they click on exactly these terms; `Refused` with the one question,
+    /// or why not. `outcome_id`: the outcome this message opened.
+    Outcome {
+        terms: DelegationTerms,
+        outcome_id: Option<String>,
+    },
 }
 
 impl Effect {
@@ -192,8 +237,11 @@ impl Effect {
             Self::Unrule { .. } => "unrule",
             Self::Task { .. } => "task",
             Self::Start { .. } => "start",
+            Self::Tasks { .. } => "tasks",
+            Self::Updates { .. } => "updates",
             Self::Ask { .. } => "ask",
             Self::WebOff { .. } => "web_off",
+            Self::Stage { .. } => "stage",
             Self::Verdict { .. } => "verdict",
             Self::Learned { .. } => "learned",
             Self::Focus { .. } => "focus",
@@ -201,6 +249,7 @@ impl Effect {
             Self::Support { .. } => "support",
             Self::Note { .. } => "note",
             Self::Wrong { .. } => "wrong",
+            Self::Outcome { .. } => "outcome",
         }
     }
 
@@ -213,6 +262,30 @@ impl Effect {
             _ => None,
         }
     }
+
+    /// Is it carried out after the turn is committed (a start, work in
+    /// several projects, the first read of an outcome it opened)? Committed
+    /// first, so a crash can lose it but never do it twice.
+    #[must_use]
+    pub fn after_commit(&self) -> bool {
+        matches!(
+            self,
+            Self::Start { .. }
+                | Self::Tasks { .. }
+                | Self::Updates { .. }
+                | Self::Outcome {
+                    outcome_id: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
+/// A project an effect names: its slug, and its name as the chat says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub slug: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +370,11 @@ fn is_false(b: &bool) -> bool {
 pub const EVERY_PROJECT: &str = "*";
 /// An instruction in `config.toml`, by its location value.
 pub const PRESENT: &str = "present";
+/// A project's stage that follows every project's, by its location value.
+pub const INHERIT: &str = "inherit";
+/// A stage changed before the setup ran.
+pub const NO_SETUP: &str =
+    "Not changed: first set how much I do in each stage of your work, in doppel's space.";
 pub const ABSENT: &str = "absent";
 /// A config write found the setting changed since the turn was committed.
 pub const CHANGED_SINCE: &str = "It changed since; nothing was saved.";

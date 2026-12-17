@@ -3,6 +3,8 @@ use super::*;
 mod chat;
 mod evolve;
 mod model;
+mod outcome;
+mod stage;
 mod web;
 use crate::doppel::model::{Ledger, ThreadRole};
 

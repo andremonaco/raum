@@ -22,7 +22,8 @@
           "session",
           "note",
           "mode",
-          "inputs"
+          "inputs",
+          "with"
         ],
         "properties": {
           "op": {
@@ -114,6 +115,15 @@
                 "j153",
                 "j154"
               ]
+            }
+          },
+          "with": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
             }
           }
         }

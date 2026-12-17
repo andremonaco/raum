@@ -266,7 +266,7 @@ fn draft_focus(project: &mut Project) -> Option<String> {
 /// understanding gate.
 fn ranked(project: &Project) -> Vec<Selection> {
     let ledger = &project.ledger;
-    let all = rank(ledger, &DoppelConfig::default(), &[], NOW, 0);
+    let all = rank(ledger, &DoppelConfig::default(), &[], NOW, 0, Vec::new());
     understood_only(all, ledger.understanding.ready())
 }
 

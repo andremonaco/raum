@@ -1380,6 +1380,13 @@ pub fn build_research_prompt(project_name: &str, project_root: &str, item: &Dopp
         "Project: {project_name} — {project_root}\n\n# Question\n{}\n\n# Why it came up\n{}\n",
         item.title, item.why
     );
+    // Cards that joined it: the same problem, seen from elsewhere.
+    if !item.joined.is_empty() {
+        p.push_str("\n# The same problem, as it also showed\n");
+        for card in &item.joined {
+            let _ = writeln!(p, "- {}: {}", card.title.trim(), card.why.trim());
+        }
+    }
     if !item.evidence.is_empty() {
         p.push_str("\n# Pointers\n");
         for e in &item.evidence {
@@ -1470,8 +1477,29 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
     if !item.why.trim().is_empty() {
         let _ = write!(p, "\n\nContext: {}", item.why.trim());
     }
+    // Cards that joined this one: the same change settles them, in the
+    // same commit.
+    if !item.joined.is_empty() {
+        p.push_str("\n\nIn the same change, also:\n");
+        for card in &item.joined {
+            let task = if card.prompt.trim().is_empty() {
+                card.title.trim()
+            } else {
+                card.prompt.trim()
+            };
+            let _ = write!(p, "- {task}");
+            if !card.why.trim().is_empty() {
+                let _ = write!(p, " ({})", card.why.trim());
+            }
+            p.push('\n');
+        }
+    }
     if !item.evidence.is_empty() {
-        p.push_str("\n\nPointers:\n");
+        p.push_str(if item.joined.is_empty() {
+            "\n\nPointers:\n"
+        } else {
+            "\nPointers:\n"
+        });
         for e in &item.evidence {
             let _ = writeln!(p, "- {e}");
         }
@@ -1493,8 +1521,9 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
 
 /// How every fix brief ends. The session never pushes: a fix in a sandbox
 /// that cannot push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags))
-/// is pushed by raum after the developer's Allow on its question, one the
-/// developer started on another harness by the developer. Either way the commit message is
+/// is pushed by raum (after the developer's Allow on its question, or
+/// where they said to handle its stage), one started on another harness by
+/// the developer. Either way the commit message is
 /// where the session says what it did and checked.
 pub const FIX_CLOSING: &str = block!(FIX, "closing");
 
@@ -2857,6 +2886,31 @@ Only the standing instructions above still hold; each line here was said at the 
     }
 
     #[test]
+    fn a_fix_brief_asks_for_the_joined_cards_in_the_same_change() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Fix the refund rounding".into(),
+            why: "Refunds are off by a cent.".into(),
+            prompt: "Round refunds half-even.".into(),
+            evidence: vec!["src/refund.rs:40".into()],
+            joined: vec![crate::doppel::JoinedCard {
+                id: "ef34ab".into(),
+                title: "Add the refund rounding test".into(),
+                why: "Nothing covers it.".into(),
+                prompt: "Test refunds of odd cents.".into(),
+            }],
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.contains(
+            "In the same change, also:\n- Test refunds of odd cents. (Nothing covers it.)\n\
+             \nPointers:\n- src/refund.rs:40"
+        ));
+        // The session binds to the card that carries the fix alone.
+        assert!(!p.contains("doppel:ef34ab"));
+    }
+
+    #[test]
     fn fix_prompt_checks_the_premise_and_reports_its_checks() {
         let item = DoppelItem {
             id: "ab12cd".into(),
@@ -2870,8 +2924,8 @@ Only the standing instructions above still hold; each line here was said at the 
 that the problem described above is real in this code; if it is not, stop and say so. Then make \
 the change, run the project's checks and commit it, with a message that says what you changed, \
 why, and which checks you ran with their results. Do not push and do not open a pull request: \
-your commit is pushed after you are done, once the developer allows it. If the change turns out \
-to be wrong or unnecessary, stop and say so instead of forcing it."
+raum pushes your commit after you are done. If the change turns out to be wrong or unnecessary, \
+stop and say so instead of forcing it."
         ));
         // The claim marker stays the first line (a long brief is cut at its end).
         assert!(p.starts_with("(doppel:ab12cd)\n\n"));
@@ -2887,9 +2941,7 @@ to be wrong or unnecessary, stop and say so instead of forcing it."
         let p = build_fix_prompt(&item, &Ledger::default());
         assert!(p.ends_with(FIX_CLOSING));
         assert!(p.contains("Do not push and do not open a pull request"));
-        assert!(
-            p.contains("your commit is pushed after you are done, once the developer allows it")
-        );
+        assert!(p.contains("raum pushes your commit after you are done"));
         for gone in ["push the branch", "Do not merge it"] {
             assert!(!p.contains(gone), "{gone}");
         }

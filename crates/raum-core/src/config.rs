@@ -163,6 +163,363 @@ pub enum DependabotMerge {
     Minor,
 }
 
+/// How much doppel takes off the developer's hands in one stage of their
+/// work, as its one-time setup asks it. Ordered from least to most
+/// (`Tell < Prepare < Handle < Merge`), which is what "may only lower"
+/// compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Watch, check what it finds, and tell the developer when something
+    /// needs them. Nothing that uses the stronger model or changes code
+    /// starts without their click.
+    #[default]
+    Tell,
+    /// Investigate and prepare the fix, the answer or the release; the
+    /// developer makes the call.
+    Prepare,
+    /// Do it up to a pull request, inside what doppel never does: push
+    /// doppel's own fix and open the pull request. The developer merges it.
+    Handle,
+    /// Handle it, and merge what doppel made once its checks pass: a small
+    /// fix that changes nothing that always asks, and Dependabot updates in
+    /// the merge range. Only where a stage can be merged
+    /// ([`WorkStage::can_be_merged`]).
+    Merge,
+}
+
+impl Level {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tell => "tell",
+            Self::Prepare => "prepare",
+            Self::Handle => "handle",
+            Self::Merge => "merge",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Tell, Self::Prepare, Self::Handle, Self::Merge]
+            .into_iter()
+            .find(|l| l.as_str() == word)
+    }
+}
+
+/// A stage of the developer's work, from a request to production: what the
+/// setup asks about, one level each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkStage {
+    /// Issues and requests from people.
+    Plan,
+    /// What agents finish in their sessions.
+    Build,
+    /// Pull requests waiting on someone.
+    Review,
+    /// Checks and CI.
+    Test,
+    /// Versions, changelogs, tags.
+    Release,
+    /// Getting it to where it runs.
+    Deploy,
+    /// Production: errors, health, logs.
+    Operate,
+    /// Dependencies and security alerts.
+    Maintain,
+}
+
+impl WorkStage {
+    pub const ALL: [Self; 8] = [
+        Self::Plan,
+        Self::Build,
+        Self::Review,
+        Self::Test,
+        Self::Release,
+        Self::Deploy,
+        Self::Operate,
+        Self::Maintain,
+    ];
+
+    /// Whether doppel may do work in this stage end to end. Requests and
+    /// reviews are other people's words, and deploying is production: at
+    /// most it prepares them, whatever their level says.
+    #[must_use]
+    pub fn can_be_handled(self) -> bool {
+        !matches!(self, Self::Plan | Self::Review | Self::Deploy)
+    }
+
+    /// Whether doppel may merge its own work in this stage: what sessions
+    /// leave, checks and dependency updates, where a merge only lands code.
+    /// A merge for releases or production can cut a release or deploy: at
+    /// most it opens the pull request there.
+    #[must_use]
+    pub fn can_be_merged(self) -> bool {
+        matches!(self, Self::Build | Self::Test | Self::Maintain)
+    }
+
+    /// The highest level this stage takes: a higher one set for it counts
+    /// as this one.
+    #[must_use]
+    pub fn most(self) -> Level {
+        if !self.can_be_handled() {
+            Level::Prepare
+        } else if !self.can_be_merged() {
+            Level::Handle
+        } else {
+            Level::Merge
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Build => "build",
+            Self::Review => "review",
+            Self::Test => "test",
+            Self::Release => "release",
+            Self::Deploy => "deploy",
+            Self::Operate => "operate",
+            Self::Maintain => "maintain",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == word)
+    }
+
+    /// The work in it, as a sentence names it ("I handle releases").
+    #[must_use]
+    pub fn work(self) -> &'static str {
+        match self {
+            Self::Plan => "requests and issues",
+            Self::Build => "what your sessions leave",
+            Self::Review => "reviews",
+            Self::Test => "checks and CI",
+            Self::Release => "releases",
+            Self::Deploy => "deploys",
+            Self::Operate => "production",
+            Self::Maintain => "dependencies and security alerts",
+        }
+    }
+
+    /// Words that name it in a message, lowercase: a whole word (a plural
+    /// "s" allowed), or with a trailing `*` any word starting so. A chat
+    /// message changes a stage only when its own words name it: the model
+    /// reading it classifies, it does not decide what was said.
+    #[must_use]
+    pub fn named_by(self) -> &'static [&'static str] {
+        match self {
+            Self::Plan => &["plan*", "issue", "request", "triag*", "ticket"],
+            Self::Build => &["build*", "session", "agent", "loose end"],
+            Self::Review => &["review*", "pull request", "pr"],
+            Self::Test => &["test*", "check", "ci", "pipeline", "lint*"],
+            Self::Release => &["release", "releasing", "version*", "changelog", "tag"],
+            Self::Deploy => &["deploy*", "rollout", "roll out"],
+            Self::Operate => &[
+                "operat*",
+                "production",
+                "prod",
+                "log",
+                "logging",
+                "error",
+                "incident",
+                "monitor*",
+                "outage",
+            ],
+            Self::Maintain => &[
+                "maint*",
+                "dependenc*",
+                "dependabot",
+                "update",
+                "upgrade",
+                "security",
+                "alert",
+                "vulnerab*",
+                "package",
+                "cve",
+            ],
+        }
+    }
+
+    /// Whether `message` names this stage ([`Self::named_by`]).
+    #[must_use]
+    pub fn named_in(self, message: &str) -> bool {
+        let text = message.to_lowercase();
+        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        self.named_by().iter().any(|entry| {
+            let (word, prefix) = entry
+                .strip_suffix('*')
+                .map_or((*entry, false), |w| (w, true));
+            text.match_indices(word).any(|(at, _)| {
+                let rest = &text[at + word.len()..];
+                let mut after = rest.chars();
+                let ends = prefix
+                    || boundary(after.clone().next())
+                    || (after.next() == Some('s') && boundary(after.next()));
+                boundary(text[..at].chars().next_back()) && ends
+            })
+        })
+    }
+}
+
+/// `[doppel.lifecycle]`: how much doppel does in each stage of the
+/// developer's work, from the one-time setup or what they said in the chat
+/// since. Without it, the older switches (`research`, `fix`, `observe`,
+/// `auto_merge_dependabot`) decide alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lifecycle {
+    pub plan: Level,
+    pub build: Level,
+    pub review: Level,
+    pub test: Level,
+    pub release: Level,
+    pub deploy: Level,
+    pub operate: Level,
+    pub maintain: Level,
+}
+
+impl Default for Lifecycle {
+    /// What the setup suggests: work that ends in a pull request whose checks
+    /// say whether it holds (what sessions leave, CI) is handled up to the
+    /// pull request, and dependency updates are merged; what needs the
+    /// developer's judgment (requests, reviews, releases, production) is
+    /// prepared; deploying is only watched.
+    fn default() -> Self {
+        Self {
+            plan: Level::Prepare,
+            build: Level::Handle,
+            review: Level::Prepare,
+            test: Level::Handle,
+            release: Level::Prepare,
+            deploy: Level::Tell,
+            operate: Level::Prepare,
+            maintain: Level::Merge,
+        }
+    }
+}
+
+impl Lifecycle {
+    #[must_use]
+    pub fn level(&self, stage: WorkStage) -> Level {
+        match stage {
+            WorkStage::Plan => self.plan,
+            WorkStage::Build => self.build,
+            WorkStage::Review => self.review,
+            WorkStage::Test => self.test,
+            WorkStage::Release => self.release,
+            WorkStage::Deploy => self.deploy,
+            WorkStage::Operate => self.operate,
+            WorkStage::Maintain => self.maintain,
+        }
+    }
+
+    pub fn set(&mut self, stage: WorkStage, level: Level) {
+        *match stage {
+            WorkStage::Plan => &mut self.plan,
+            WorkStage::Build => &mut self.build,
+            WorkStage::Review => &mut self.review,
+            WorkStage::Test => &mut self.test,
+            WorkStage::Release => &mut self.release,
+            WorkStage::Deploy => &mut self.deploy,
+            WorkStage::Operate => &mut self.operate,
+            WorkStage::Maintain => &mut self.maintain,
+        } = level;
+    }
+
+    /// The levels the older switches amount to, for a project whose own file
+    /// sets a stage before the setup ran: nothing pushes or merges on its own
+    /// unless a switch already let it.
+    #[must_use]
+    pub fn of_switches(cfg: &DoppelConfig) -> Self {
+        let work = if cfg.fix == Autonomy::Auto || cfg.research == Autonomy::Auto {
+            Level::Prepare
+        } else {
+            Level::Tell
+        };
+        let reads = if cfg.research == Autonomy::Auto {
+            Level::Prepare
+        } else {
+            Level::Tell
+        };
+        Self {
+            plan: reads,
+            build: work,
+            review: reads,
+            test: work,
+            release: work,
+            deploy: Level::Tell,
+            operate: if cfg.observe == Autonomy::Auto {
+                Level::Prepare
+            } else {
+                Level::Tell
+            },
+            maintain: if cfg.auto_merge_dependabot == DependabotMerge::Off {
+                work
+            } else {
+                Level::Merge
+            },
+        }
+    }
+}
+
+/// `[doppel.lifecycle]` in a project's own file or its `.raum.toml`: the
+/// stages it sets, the rest inherit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LifecycleOverlay {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub plan: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub build: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub review: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub test: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub release: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub deploy: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub operate: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub maintain: Option<Level>,
+}
+
+impl LifecycleOverlay {
+    #[must_use]
+    pub fn level(&self, stage: WorkStage) -> Option<Level> {
+        match stage {
+            WorkStage::Plan => self.plan,
+            WorkStage::Build => self.build,
+            WorkStage::Review => self.review,
+            WorkStage::Test => self.test,
+            WorkStage::Release => self.release,
+            WorkStage::Deploy => self.deploy,
+            WorkStage::Operate => self.operate,
+            WorkStage::Maintain => self.maintain,
+        }
+    }
+
+    /// Set `stage` here, or with `None` let it inherit.
+    pub fn set(&mut self, stage: WorkStage, level: Option<Level>) {
+        *match stage {
+            WorkStage::Plan => &mut self.plan,
+            WorkStage::Build => &mut self.build,
+            WorkStage::Review => &mut self.review,
+            WorkStage::Test => &mut self.test,
+            WorkStage::Release => &mut self.release,
+            WorkStage::Deploy => &mut self.deploy,
+            WorkStage::Operate => &mut self.operate,
+            WorkStage::Maintain => &mut self.maintain,
+        } = level;
+    }
+}
+
 /// The stronger agent doppel dispatches for research and fixes. Unset
 /// `harness` = the triage harness; unset `model` = that harness's own
 /// default model (whatever the user normally works with).
@@ -261,6 +618,10 @@ pub struct DoppelConfig {
     pub observe: Autonomy,
     /// May doppel merge green Dependabot pull requests?
     pub auto_merge_dependabot: DependabotMerge,
+    /// How much doppel does in each stage of the work, once the setup ran.
+    /// Each stage's level caps what the switches above allow there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<Lifecycle>,
     /// Standing instructions that apply to every project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instructions: Vec<String>,
@@ -322,6 +683,7 @@ impl Default for DoppelConfig {
             fix: Autonomy::Ask,
             observe: Autonomy::Ask,
             auto_merge_dependabot: DependabotMerge::Off,
+            lifecycle: None,
             instructions: Vec::new(),
             repo_instructions: Vec::new(),
             muted: Vec::new(),
@@ -534,6 +896,10 @@ pub struct DoppelOverlay {
     pub observe: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub auto_merge_dependabot: Option<DependabotMerge>,
+    /// Stages this project sets for itself (from the chat: "handle releases
+    /// in raum"). A committed file may only lower one.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lifecycle: Option<LifecycleOverlay>,
     /// Added to the global instructions.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
@@ -641,7 +1007,121 @@ pub fn resolve_doppel_config(
     if let Some(repo) = repo {
         apply_repo_overlay(&mut cfg, repo, &mut report);
     }
+    cfg.cap_by_lifecycle();
     (cfg, report)
+}
+
+impl DoppelConfig {
+    /// The level in force for `stage`, once the setup ran: the developer's,
+    /// at most what the stage takes ([`WorkStage::most`]).
+    #[must_use]
+    pub fn level(&self, stage: WorkStage) -> Option<Level> {
+        self.lifecycle.map(|l| l.level(stage).min(stage.most()))
+    }
+
+    /// May doppel start an investigation on its own for work in `stage`?
+    /// Where the developer only wants to be told, it waits for their click.
+    #[must_use]
+    pub fn research_for(&self, stage: WorkStage) -> Autonomy {
+        match self.level(stage) {
+            Some(Level::Tell) => self.research.min(Autonomy::Ask),
+            _ => self.research,
+        }
+    }
+
+    /// May doppel start a fix on its own for work in `stage`? Preparing a
+    /// fix is committing it in a sandbox. Requests and reviews are other
+    /// people's words and deploying is production: there, prepared is an
+    /// investigation, and code work waits for a click.
+    #[must_use]
+    pub fn fix_for(&self, stage: WorkStage) -> Autonomy {
+        let cap = match self.level(stage) {
+            None => return self.fix,
+            Some(_) if !stage.can_be_handled() => Autonomy::Ask,
+            Some(Level::Tell) => Autonomy::Ask,
+            Some(_) => Autonomy::Auto,
+        };
+        self.fix.min(cap)
+    }
+
+    /// May raum push doppel's own fix for work in `stage` and open its pull
+    /// request without asking? Only where the developer said to handle it,
+    /// for work that ends in a pull request whose checks say whether it
+    /// holds, and only where the fix itself may start on its own.
+    #[must_use]
+    pub fn pushes_for(&self, stage: WorkStage) -> bool {
+        self.level(stage) >= Some(Level::Handle) && self.fix_for(stage) == Autonomy::Auto
+    }
+
+    /// May doppel merge the pull request of its own fix for work in
+    /// `stage` once its checks pass? Only where the developer said to merge
+    /// it, in a stage that can be merged, and where it is pushed unasked.
+    #[must_use]
+    pub fn merges_for(&self, stage: WorkStage) -> bool {
+        self.level(stage) == Some(Level::Merge) && self.pushes_for(stage)
+    }
+
+    /// What the stages cap of the switches that are one stage's alone:
+    /// probes are production (`operate`), merging Dependabot updates is
+    /// maintenance (`maintain`, only when merged).
+    fn cap_by_lifecycle(&mut self) {
+        let Some(levels) = self.lifecycle else {
+            return;
+        };
+        if levels.operate == Level::Tell {
+            self.observe = self.observe.min(Autonomy::Ask);
+        }
+        if levels.maintain != Level::Merge {
+            self.auto_merge_dependabot = DependabotMerge::Off;
+        }
+    }
+
+    /// Set every stage at once, as the setup does: the levels, and the
+    /// switches raised to what they allow (each stage's level then caps
+    /// its own). Merging Dependabot updates starts at patch updates;
+    /// minor ones only when the developer said so before.
+    pub fn set_lifecycle(&mut self, levels: Lifecycle) {
+        let any = |pred: &dyn Fn(WorkStage, Level) -> bool| {
+            WorkStage::ALL.into_iter().any(|s| pred(s, levels.level(s)))
+        };
+        self.research = if any(&|_, l| l >= Level::Prepare) {
+            Autonomy::Auto
+        } else {
+            self.research.min(Autonomy::Ask)
+        };
+        self.fix = if any(&|s, l| l >= Level::Prepare && s.can_be_handled()) {
+            Autonomy::Auto
+        } else {
+            self.fix.min(Autonomy::Ask)
+        };
+        self.observe = if levels.operate >= Level::Prepare {
+            Autonomy::Auto
+        } else {
+            self.observe.min(Autonomy::Ask)
+        };
+        self.auto_merge_dependabot = if levels.maintain == Level::Merge {
+            self.auto_merge_dependabot.max(DependabotMerge::Patch)
+        } else {
+            DependabotMerge::Off
+        };
+        self.lifecycle = Some(levels);
+    }
+
+    /// Set the level of one stage, and nothing else, as a chat edit, its
+    /// replay and its Undo do. Unlike [`Self::set_lifecycle`] no switch
+    /// moves: `research`, `fix`, `observe`, `research_web` and
+    /// `auto_merge_dependabot` are grants of their own, which a stage only
+    /// caps, so raising a stage never gives one back and lowering one never
+    /// takes one away. `None` before the setup ran (there are no levels to
+    /// change); otherwise whether the level changed.
+    pub fn set_stage(&mut self, stage: WorkStage, level: Level) -> Option<bool> {
+        let levels = self.lifecycle.as_mut()?;
+        if levels.level(stage) == level {
+            return Some(false);
+        }
+        levels.set(stage, level);
+        Some(true)
+    }
 }
 
 /// The user's own file: every key it sets wins, except that it cannot turn
@@ -671,6 +1151,20 @@ fn apply_local_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut O
     if let Some(strong) = &o.strong {
         cfg.strong = strong.clone();
         report.set("strong", from);
+    }
+    if let Some(stages) = &o.lifecycle {
+        let mut levels = cfg.lifecycle.unwrap_or_else(|| Lifecycle::of_switches(cfg));
+        let mut changed = false;
+        for stage in WorkStage::ALL {
+            if let Some(level) = stages.level(stage) {
+                levels.set(stage, level);
+                changed = true;
+            }
+        }
+        if changed {
+            cfg.lifecycle = Some(levels);
+            report.set("lifecycle", from);
+        }
     }
     if o.enabled == Some(false) && cfg.enabled {
         cfg.enabled = false;
@@ -743,6 +1237,25 @@ fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut Ov
         max_open,
         daily_strong_cap
     );
+    if let Some(stages) = &o.lifecycle {
+        let mut levels = cfg.lifecycle.unwrap_or_else(|| Lifecycle::of_switches(cfg));
+        let mut lowered = false;
+        for stage in WorkStage::ALL {
+            let Some(theirs) = stages.level(stage) else {
+                continue;
+            };
+            if theirs < levels.level(stage) {
+                levels.set(stage, theirs);
+                lowered = true;
+            } else if theirs > levels.level(stage) {
+                ignore(report, "lifecycle");
+            }
+        }
+        if lowered {
+            cfg.lifecycle = Some(levels);
+            report.set("lifecycle", from);
+        }
+    }
     // Waiting longer before a look is doing less.
     if let Some(secs) = o.quiet_secs {
         if secs > cfg.quiet_secs {
@@ -878,6 +1391,48 @@ pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String
         Autonomy::Auto => "auto",
     };
     set_overlay_value(raw, key, toml_edit::value(value))
+}
+
+/// Set one stage of `[doppel.lifecycle]` in the text of a `project.toml`,
+/// or with `None` drop it so the stage follows every project's again,
+/// leaving every other key and comment as it is. Refuses a file that does
+/// not parse rather than rewriting it.
+pub fn set_overlay_lifecycle(
+    raw: &str,
+    stage: WorkStage,
+    to: Option<Level>,
+) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("project.toml does not parse, so it was left alone: {e}"))?;
+    let doppel = doc
+        .entry("doppel")
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .ok_or("`doppel` in project.toml is not a table")?;
+    match to {
+        Some(level) => {
+            doppel
+                .entry("lifecycle")
+                .or_insert(toml_edit::table())
+                .as_table_like_mut()
+                .ok_or("`doppel.lifecycle` in project.toml is not a table")?
+                .insert(stage.as_str(), toml_edit::value(level.as_str()));
+        }
+        None => {
+            let emptied = doppel
+                .get_mut("lifecycle")
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .is_some_and(|t| {
+                    t.remove(stage.as_str());
+                    t.is_empty()
+                });
+            if emptied {
+                doppel.remove("lifecycle");
+            }
+        }
+    }
+    Ok(doc.to_string())
 }
 
 /// Set `[doppel] research_web` in the text of a `project.toml`, leaving
@@ -2256,6 +2811,390 @@ mod tests {
         assert_eq!(doppel.research_web, Some(false));
         assert!(set_overlay_research_web("slug = = 1", false).is_err());
         assert!(set_overlay_research_web("doppel = 3\n", false).is_err());
+    }
+
+    #[test]
+    fn without_the_setup_the_switches_decide_alone() {
+        let cfg = DoppelConfig {
+            research: Autonomy::Auto,
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
+        for stage in WorkStage::ALL {
+            assert_eq!(cfg.research_for(stage), Autonomy::Auto);
+            assert_eq!(cfg.fix_for(stage), Autonomy::Auto);
+            assert!(!cfg.pushes_for(stage), "{stage:?} pushes without the setup");
+        }
+    }
+
+    #[test]
+    fn the_setup_raises_the_switches_and_each_stage_caps_its_own() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle::default());
+        let (cfg, _) = resolve_doppel_config(&cfg, None, None);
+        assert_eq!(
+            (cfg.research, cfg.fix, cfg.observe),
+            (Autonomy::Auto, Autonomy::Auto, Autonomy::Auto)
+        );
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
+        // Handled: fixes start and push on their own.
+        for stage in [WorkStage::Build, WorkStage::Test, WorkStage::Maintain] {
+            assert_eq!(cfg.fix_for(stage), Autonomy::Auto, "{stage:?}");
+            assert!(cfg.pushes_for(stage), "{stage:?}");
+        }
+        // Prepared: investigated and fixed in a sandbox, never pushed.
+        assert_eq!(cfg.fix_for(WorkStage::Release), Autonomy::Auto);
+        assert!(!cfg.pushes_for(WorkStage::Release));
+        assert_eq!(cfg.fix_for(WorkStage::Operate), Autonomy::Auto);
+        assert!(!cfg.pushes_for(WorkStage::Operate));
+        // A request or a review prepared is an answer, not code.
+        for stage in [WorkStage::Plan, WorkStage::Review] {
+            assert_eq!(cfg.research_for(stage), Autonomy::Auto, "{stage:?}");
+            assert_eq!(cfg.fix_for(stage), Autonomy::Ask, "{stage:?}");
+        }
+        // Deploying is only watched.
+        assert_eq!(cfg.research_for(WorkStage::Deploy), Autonomy::Ask);
+        assert_eq!(cfg.fix_for(WorkStage::Deploy), Autonomy::Ask);
+        assert!(!cfg.pushes_for(WorkStage::Deploy));
+    }
+
+    #[test]
+    fn handling_requests_or_reviews_or_deploys_never_pushes() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle {
+            plan: Level::Handle,
+            review: Level::Handle,
+            deploy: Level::Handle,
+            ..Lifecycle::default()
+        });
+        for stage in [WorkStage::Plan, WorkStage::Review, WorkStage::Deploy] {
+            assert_eq!(cfg.fix_for(stage), Autonomy::Ask, "{stage:?}");
+            assert!(!cfg.pushes_for(stage), "{stage:?}");
+            assert!(!stage.can_be_handled());
+        }
+    }
+
+    #[test]
+    fn only_merge_merges_and_only_where_a_merge_lands_code() {
+        let mut cfg = DoppelConfig::default();
+        let mut levels = Lifecycle::default();
+        for stage in WorkStage::ALL {
+            levels.set(stage, Level::Merge);
+        }
+        cfg.set_lifecycle(levels);
+        for stage in [WorkStage::Build, WorkStage::Test, WorkStage::Maintain] {
+            assert_eq!(cfg.level(stage), Some(Level::Merge), "{stage:?}");
+            assert!(cfg.merges_for(stage), "{stage:?}");
+        }
+        // A merge for releases or production can ship them: the pull
+        // request is opened, the merge stays the developer's.
+        for stage in [WorkStage::Release, WorkStage::Operate] {
+            assert_eq!(cfg.level(stage), Some(Level::Handle), "{stage:?}");
+            assert!(cfg.pushes_for(stage) && !cfg.merges_for(stage), "{stage:?}");
+        }
+        for stage in [WorkStage::Plan, WorkStage::Review, WorkStage::Deploy] {
+            assert_eq!(cfg.level(stage), Some(Level::Prepare), "{stage:?}");
+            assert!(
+                !cfg.pushes_for(stage) && !cfg.merges_for(stage),
+                "{stage:?}"
+            );
+        }
+        // Handled is up to the pull request.
+        cfg.set_lifecycle(Lifecycle::default());
+        assert!(cfg.pushes_for(WorkStage::Build) && !cfg.merges_for(WorkStage::Build));
+        assert!(cfg.merges_for(WorkStage::Maintain));
+    }
+
+    #[test]
+    fn dependabot_updates_merge_only_where_maintenance_is_merged() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle::default());
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Patch);
+        cfg.set_lifecycle(Lifecycle {
+            maintain: Level::Handle,
+            ..Lifecycle::default()
+        });
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+        // A project's committed file that lowers maintenance to handled
+        // turns merging off there.
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let repo: DoppelOverlay = toml::from_str("[lifecycle]\nmaintain = \"handle\"\n").unwrap();
+        let (cfg, _) = resolve_doppel_config(&global, None, Some(&repo));
+        assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Handle));
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+    }
+
+    #[test]
+    fn telling_only_turns_off_what_starts_on_its_own() {
+        let mut cfg = DoppelConfig {
+            auto_merge_dependabot: DependabotMerge::Minor,
+            ..DoppelConfig::default()
+        };
+        cfg.set_lifecycle(Lifecycle {
+            plan: Level::Tell,
+            build: Level::Tell,
+            review: Level::Tell,
+            test: Level::Tell,
+            release: Level::Tell,
+            deploy: Level::Tell,
+            operate: Level::Tell,
+            maintain: Level::Tell,
+        });
+        assert_eq!(
+            (
+                cfg.research,
+                cfg.fix,
+                cfg.observe,
+                cfg.auto_merge_dependabot
+            ),
+            (
+                Autonomy::Ask,
+                Autonomy::Ask,
+                Autonomy::Ask,
+                DependabotMerge::Off
+            )
+        );
+        // A click still works: telling is not switching off.
+        assert!(cfg.fix != Autonomy::Off && cfg.research != Autonomy::Off);
+        // Handling maintenance again keeps the minor updates it had.
+        let mut cfg = DoppelConfig {
+            auto_merge_dependabot: DependabotMerge::Minor,
+            ..DoppelConfig::default()
+        };
+        cfg.set_lifecycle(Lifecycle::default());
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Minor);
+    }
+
+    #[test]
+    fn a_stage_told_caps_the_switch_that_is_its_own() {
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let local = overlay(
+            r#"
+            [doppel.lifecycle]
+            operate = "tell"
+            maintain = "prepare"
+            "#,
+        );
+        let cfg = effective_doppel_config(&global, Some(&local), None);
+        assert_eq!(cfg.observe, Autonomy::Ask);
+        assert_eq!(cfg.auto_merge_dependabot, DependabotMerge::Off);
+        assert!(!cfg.pushes_for(WorkStage::Maintain));
+        assert!(cfg.pushes_for(WorkStage::Build));
+    }
+
+    #[test]
+    fn a_committed_overlay_can_only_lower_a_stage() {
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let repo = overlay(
+            r#"
+            [doppel.lifecycle]
+            build = "tell"
+            deploy = "handle"
+            "#,
+        );
+        let (cfg, report) = resolve_doppel_config(&global, None, Some(&repo));
+        assert_eq!(cfg.level(WorkStage::Build), Some(Level::Tell));
+        assert_eq!(cfg.level(WorkStage::Deploy), Some(Level::Tell));
+        assert!(report.ignored.contains(&"lifecycle".to_string()));
+        assert!(!cfg.pushes_for(WorkStage::Build));
+    }
+
+    #[test]
+    fn a_project_sets_a_stage_before_the_setup_ran_from_its_switches() {
+        // Nothing let doppel act on its own yet: one stage handled here does
+        // not hand it the others.
+        let local = overlay(
+            r#"
+            [doppel.lifecycle]
+            release = "handle"
+            "#,
+        );
+        let cfg = effective_doppel_config(&DoppelConfig::default(), Some(&local), None);
+        assert_eq!(cfg.level(WorkStage::Release), Some(Level::Handle));
+        assert_eq!(cfg.level(WorkStage::Build), Some(Level::Tell));
+        assert_eq!(cfg.level(WorkStage::Maintain), Some(Level::Tell));
+        // The switch the user left at Ask still waits for a click.
+        assert_eq!(cfg.fix_for(WorkStage::Release), Autonomy::Ask);
+        assert!(!cfg.pushes_for(WorkStage::Release));
+    }
+
+    #[test]
+    fn the_lifecycle_round_trips_through_config_toml() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle {
+            deploy: Level::Prepare,
+            ..Lifecycle::default()
+        });
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("[lifecycle]"), "{text}");
+        let back: DoppelConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.lifecycle, cfg.lifecycle);
+        let none: DoppelConfig = toml::from_str("").unwrap();
+        assert_eq!(none.lifecycle, None);
+    }
+
+    /// The switches a stage only caps, as one value to compare.
+    fn grants(cfg: &DoppelConfig) -> (Autonomy, Autonomy, Autonomy, bool, DependabotMerge) {
+        (
+            cfg.research,
+            cfg.fix,
+            cfg.observe,
+            cfg.research_web,
+            cfg.auto_merge_dependabot,
+        )
+    }
+
+    /// Every stage, every level, against every value of the independent
+    /// grants: a stage edit changes that stage and nothing else, setting it
+    /// back restores the config exactly, and what is in force never goes
+    /// beyond a grant.
+    #[test]
+    fn a_stage_edit_moves_no_switch() {
+        let autonomies = [Autonomy::Off, Autonomy::Ask, Autonomy::Auto];
+        let ranges = [
+            DependabotMerge::Off,
+            DependabotMerge::Patch,
+            DependabotMerge::Minor,
+        ];
+        let levels = [Level::Tell, Level::Prepare, Level::Handle, Level::Merge];
+        let mut starts = Vec::new();
+        for research in autonomies {
+            for fix in autonomies {
+                for observe in autonomies {
+                    for research_web in [false, true] {
+                        starts.extend(ranges.map(|range| DoppelConfig {
+                            research,
+                            fix,
+                            observe,
+                            research_web,
+                            auto_merge_dependabot: range,
+                            lifecycle: Some(Lifecycle::default()),
+                            ..DoppelConfig::default()
+                        }));
+                    }
+                }
+            }
+        }
+        for start in &starts {
+            for (stage, level) in WorkStage::ALL
+                .into_iter()
+                .flat_map(|s| levels.map(|l| (s, l)))
+            {
+                let mut cfg = start.clone();
+                let was = Lifecycle::default().level(stage);
+                assert_eq!(cfg.set_stage(stage, level), Some(was != level));
+                assert_eq!(grants(&cfg), grants(start), "{stage:?} {level:?}");
+                let mut expected = Lifecycle::default();
+                expected.set(stage, level);
+                assert_eq!(cfg.lifecycle, Some(expected));
+                let live = effective_doppel_config(&cfg, None, None);
+                for s in WorkStage::ALL {
+                    assert!(live.research_for(s) <= start.research);
+                    assert!(live.fix_for(s) <= start.fix);
+                    assert!(!live.pushes_for(s) || start.fix == Autonomy::Auto);
+                }
+                assert!(live.observe <= start.observe);
+                assert!(live.auto_merge_dependabot <= start.auto_merge_dependabot);
+                assert_eq!(live.research_web, start.research_web);
+                // Undo: the level it had, and the config is the one it
+                // started from.
+                cfg.set_stage(stage, was);
+                assert_eq!(&cfg, start, "{stage:?} {level:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_edit_before_the_setup_changes_nothing() {
+        let mut cfg = DoppelConfig {
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
+        let before = cfg.clone();
+        assert_eq!(cfg.set_stage(WorkStage::Release, Level::Handle), None);
+        assert_eq!(cfg, before);
+    }
+
+    /// The failure this setter replaces: fixes revoked after the setup, a
+    /// global stage lowered and set back. Recomputing the switches from the
+    /// levels (the setup's own `set_lifecycle`) gave fixes back and let
+    /// Build push; a stage edit keeps the revocation through both.
+    #[test]
+    fn a_revoked_grant_survives_a_global_stage_edit_and_its_undo() {
+        let mut cfg = DoppelConfig::default();
+        cfg.set_lifecycle(Lifecycle::default());
+        cfg.fix = Autonomy::Ask;
+        cfg.research = Autonomy::Off;
+        cfg.observe = Autonomy::Off;
+        cfg.research_web = false;
+        cfg.auto_merge_dependabot = DependabotMerge::Off;
+        let revoked = grants(&cfg);
+        let mut levels = cfg.lifecycle.unwrap();
+        levels.set(WorkStage::Review, Level::Tell);
+        let mut recomputed = cfg.clone();
+        recomputed.set_lifecycle(levels);
+        assert_eq!(recomputed.fix, Autonomy::Auto, "what the setup does");
+        for to in [Level::Tell, Level::Prepare] {
+            assert!(cfg.set_stage(WorkStage::Review, to).is_some());
+            assert_eq!(grants(&cfg), revoked);
+            let live = effective_doppel_config(&cfg, None, None);
+            assert!(!live.pushes_for(WorkStage::Build));
+            assert!(!live.merges_for(WorkStage::Maintain));
+            assert_eq!(live.research_for(WorkStage::Test), Autonomy::Off);
+        }
+        // Through config.toml, as a restart reads it.
+        let back: DoppelConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(grants(&back), revoked);
+        assert!(!effective_doppel_config(&back, None, None).pushes_for(WorkStage::Build));
+    }
+
+    /// A global stage edit reaches the projects that inherit the stage, and
+    /// none of a project's own values: its stages and its grants stay.
+    #[test]
+    fn a_global_stage_edit_keeps_what_a_project_set_itself() {
+        let mut global = DoppelConfig::default();
+        global.set_lifecycle(Lifecycle::default());
+        let local = overlay(
+            r#"
+            [doppel]
+            fix = "ask"
+            research_web = false
+            auto_merge_dependabot = "off"
+            [doppel.lifecycle]
+            release = "handle"
+            "#,
+        );
+        for (stage, level) in [
+            (WorkStage::Release, Level::Tell),
+            (WorkStage::Test, Level::Merge),
+            (WorkStage::Maintain, Level::Merge),
+            (WorkStage::Build, Level::Tell),
+        ] {
+            let mut edited = global.clone();
+            edited.set_stage(stage, level);
+            let here = effective_doppel_config(&edited, Some(&local), None);
+            let plain = effective_doppel_config(&edited, None, None);
+            assert_eq!(
+                here.level(WorkStage::Release),
+                Some(Level::Handle),
+                "{stage:?}"
+            );
+            assert_eq!(here.fix, Autonomy::Ask);
+            assert!(!here.research_web);
+            assert_eq!(here.auto_merge_dependabot, DependabotMerge::Off);
+            for s in WorkStage::ALL {
+                assert!(!here.pushes_for(s), "{s:?} pushes where fixes ask");
+            }
+            if stage != WorkStage::Release {
+                assert_eq!(here.level(stage), Some(level.min(stage.most())));
+            }
+            // A project with nothing of its own follows every project's.
+            assert_eq!(plain.level(stage), Some(level.min(stage.most())));
+            assert_eq!(plain.fix, Autonomy::Auto);
+        }
     }
 
     #[test]

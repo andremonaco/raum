@@ -10,7 +10,8 @@
  *     (`DoppelProjectSituation`), how doppel
  *     understands it (`DoppelProjectUnderstanding`, read-only), what else it
  *     noted (to read, add to and take back) and what it learned about the
- *     user there.
+ *     user there, with the work it asked to take over and how detailed its
+ *     replies are (`DoppelWorkflowLearned`).
  *
  * What the user told or allowed doppel is listed in neither: they ask it,
  * and tell it to change, in the chat.
@@ -53,6 +54,7 @@ import {
   doppelReason,
   doppelTry,
 } from "../doppel-parts";
+import { DoppelWorkflowLearned } from "../doppel-workflow";
 import { DoppelOwed } from "./doppel-owed";
 import { DoppelProjectSituation } from "./doppel-situation";
 import { DoppelProjectUnderstanding, createDoppelUnderstanding } from "./doppel-understanding";
@@ -376,6 +378,7 @@ const ProjectSetup: Component<{
               </For>
             </ul>
           </Show>
+          <DoppelWorkflowLearned slug={slug()} onHint={p.onHint} />
         </div>
       </SettingsPanel>
     </div>

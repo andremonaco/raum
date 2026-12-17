@@ -57,7 +57,7 @@ describe("<OnboardingWizard> doppel step", () => {
     expect(called("doppel_set_enabled")).toEqual([]);
   });
 
-  it("leaves doppel off and asleep until its switch turns it on", async () => {
+  it("leaves doppel off and asleep until its setup is confirmed", async () => {
     render(() => <OnboardingWizard onDone={() => {}} />);
     const next = () => screen.getByTestId("onboarding-next") as HTMLButtonElement;
     await fireEvent.click(next());
@@ -70,9 +70,15 @@ describe("<OnboardingWizard> doppel step", () => {
     expect(input.checked).toBe(false);
     expect(step.textContent).toContain("doppel is off");
     expect(face()).toBe("asleep");
+    // The first time, the switch opens the setup; doppel stays off until it is confirmed.
     await fireEvent.click(input);
-    expect(called("doppel_set_enabled")).toEqual([{ enabled: true }]);
-    expect(step.textContent).toContain("doppel is on");
-    expect(face()).toBe("idle");
+    expect(called("doppel_set_enabled")).toEqual([]);
+    expect(step.textContent).toContain("doppel switches on once you confirm the setup below");
+    expect(face()).toBe("asleep");
+    // Moving on without confirming grants nothing and leaves doppel off.
+    await fireEvent.click(next());
+    expect(screen.getByText("3. First project")).toBeTruthy();
+    expect(called("doppel_set_enabled")).toEqual([]);
+    expect(called("doppel_setup_apply")).toEqual([]);
   });
 });

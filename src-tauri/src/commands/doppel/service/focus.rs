@@ -16,7 +16,7 @@ use raum_core::doppel::situation::{
 };
 use raum_core::doppel::{
     ActivityKind, DoppelOps, HeadlessMode, HeadlessOutput, Ledger, RunOutcome, RunRecord, RunUsage,
-    ThreadRole, default_observer_model, headless_spec, ops_schema,
+    default_observer_model, headless_spec, ops_schema,
 };
 use raum_core::harness::ModelOverride;
 use tauri::{AppHandle, Manager, Runtime};
@@ -31,18 +31,17 @@ use crate::state::AppHandleState;
 /// What settling a draft's answer left to do outside the ledger.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct DraftSettled {
-    /// The guess as stored, new or refreshed.
+    /// The guess as stored, new or refreshed. Never said in the chat: it
+    /// shows in the project's settings.
     pub focus: Option<Focus>,
-    /// "My guess at …", for a guess with new words, once a day.
-    pub guess_line: Option<String>,
 }
 
 impl DoppelService {
     /// Draft a focus for `slug` when one is due
     /// (`Situation::focus_draft_due`: no focus the owner set, two lines of
     /// evidence and one newer than the last draft, a day since it, budget
-    /// and pace). Returns the guess it stored; says a new one in the chat
-    /// at most once a day. Not when doppel is busy with the project.
+    /// and pace). Returns the guess it stored, which is never said in the
+    /// chat. Not when doppel is busy with the project.
     pub(crate) async fn draft_focus<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -140,7 +139,7 @@ impl DoppelService {
         let settled = tauri::async_runtime::spawn_blocking(move || {
             let mut settled = DraftSettled::default();
             svc.mutate(&owned, |ledger, now| {
-                settled = settle_focus_draft(ledger, result, &lines, record, now, offset_min);
+                settled = settle_focus_draft(ledger, result, &lines, record, now);
                 true
             });
             settled
@@ -150,9 +149,6 @@ impl DoppelService {
 
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
-        }
-        if let Some(line) = &settled.guess_line {
-            self.post(slug, ThreadRole::Event, line, None);
         }
         // Ending the activity tells the frontend, the guess included.
         drop(activity);
@@ -196,7 +192,6 @@ fn settle_focus_draft(
     lines: &[EvidenceLine],
     mut record: RunRecord,
     now: u64,
-    offset_min: i32,
 ) -> DraftSettled {
     let mut settled = DraftSettled::default();
     ledger.situation.last_draft_ms = now;
@@ -212,9 +207,6 @@ fn settle_focus_draft(
             };
             if kept {
                 settled.focus.clone_from(&ledger.situation.focus);
-            }
-            if stored == Some(DraftStored::New) {
-                settled.guess_line = ledger.situation.take_guess_line(now, offset_min);
             }
         }
         Err(e) => {
@@ -309,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drafted_guess_is_stored_said_once_and_recorded_as_a_study() {
+    fn a_drafted_guess_is_stored_unsaid_and_recorded_as_a_study() {
         let now = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
         let shown = lines(now);
         let record = || RunRecord {
@@ -325,32 +317,22 @@ mod tests {
             &shown,
             record(),
             now,
-            0,
         );
         let focus = first.focus.unwrap();
         assert_eq!(focus.set_by, FocusSource::Drafted);
-        assert_eq!(
-            first.guess_line.as_deref(),
-            Some(
-                "My guess at what you are working toward: “Get the importer working” (from \
-                 what you typed on 3 Dec). Tell me if it is wrong."
-            )
-        );
         assert_eq!(ledger.situation.last_draft_ms, now);
         let run = ledger.runs.last().unwrap();
         assert!(run.study && run.outcome == RunOutcome::Changed);
 
-        // The same guess the next day: refreshed, not said again.
+        // The same guess the next day: refreshed.
         let again = settle_focus_draft(
             &mut ledger,
             Ok(focus_answer("Get the importer working")),
             &shown,
             record(),
             now + DAY_MS,
-            0,
         );
         assert_eq!(again.focus.map(|f| f.id), Some(focus.id));
-        assert_eq!(again.guess_line, None);
 
         // No ops: nothing new, the guess stays to run out on its own.
         let none = settle_focus_draft(
@@ -359,7 +341,6 @@ mod tests {
             &shown,
             record(),
             now + 2 * DAY_MS,
-            0,
         );
         assert_eq!(none, DraftSettled::default());
         assert!(ledger.situation.focus.is_some());
@@ -372,7 +353,6 @@ mod tests {
             &shown,
             record(),
             now + 3 * DAY_MS,
-            0,
         );
         assert_eq!(failed, DraftSettled::default());
         assert_eq!(ledger.situation.last_draft_ms, now + 3 * DAY_MS);

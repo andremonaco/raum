@@ -300,6 +300,8 @@ pub fn run() {
             // doppel — background observer + per-project gap ledger.
             commands::doppel::doppel_get,
             commands::doppel::doppel_get_preferences,
+            commands::doppel::reset::doppel_reset,
+            commands::doppel::reset::doppel_reset_result,
             commands::doppel::doppel_set_enabled,
             commands::doppel::doppel_set_paused,
             commands::doppel::doppel_item_dismiss,
@@ -310,6 +312,7 @@ pub fn run() {
             commands::doppel::doppel_send,
             commands::doppel::doppel_effect_confirm,
             commands::doppel::doppel_effect_undo,
+            commands::doppel::doppel_undo_merges,
             commands::doppel::doppel_thread_page,
             commands::doppel::doppel_message_retry,
             commands::doppel::doppel_mark_seen,
@@ -334,11 +337,20 @@ pub fn run() {
             commands::doppel::dispatch::doppel_fix_not_now,
             commands::doppel::briefing::doppel_briefing,
             commands::doppel::briefing::doppel_week,
+            commands::doppel::briefing::doppel_week_feedback,
             commands::doppel::picture::doppel_project_picture,
             commands::doppel::picture::doppel_duty_settle,
             commands::doppel::publish::doppel_publish_answer,
             commands::doppel::picture::doppel_duty_act,
             commands::doppel::picture::doppel_log_samples,
+            commands::doppel::outcome::doppel_outcomes,
+            commands::doppel::outcome::doppel_outcome_control,
+            commands::doppel::workflow::doppel_workflow_view,
+            commands::doppel::workflow::doppel_workflow_answer,
+            commands::doppel::workflow::doppel_reply_detail,
+            commands::doppel::setup::doppel_setup_context,
+            commands::doppel::policy::doppel_setup_preview,
+            commands::doppel::policy::doppel_setup_apply,
             commands::doppel::reach::doppel_presence,
             commands::doppel::reach::doppel_briefing_since,
             commands::git_log,
@@ -625,12 +637,22 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
         // first `agent_spawn` call would be lost on the broadcast bus.
         commands::agent::ensure_bridge_running(app.handle(), &state.agent_events);
         // doppel listens on the same buses to journal prompts / finished turns.
+        let lock = commands::doppel::SchedulerLock::acquire(&paths::doppel_dir());
+        let ready = commands::doppel::reset::at_startup(app.handle(), lock.as_ref().ok());
         let doppel = commands::doppel::DoppelService::new();
-        doppel.start(
-            app.handle(),
-            state.agent_events.tx.subscribe(),
-            state.agent_events.prompt_tx.subscribe(),
-        );
+        match lock {
+            Ok(lock) => {
+                app.manage(lock);
+                if ready {
+                    doppel.start(
+                        app.handle(),
+                        state.agent_events.tx.subscribe(),
+                        state.agent_events.prompt_tx.subscribe(),
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "doppel: scheduler could not lock this profile"),
+        }
         app.manage(doppel);
         // OS banners for urgent cards while raum is in the background, and
         // when the user left (for the "while you were away" briefing).

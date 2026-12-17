@@ -186,12 +186,8 @@ fn issues_from_before_following_started_are_backlog() {
         { "number": 14, "author": { "login": VIEWER }, "updatedAt": iso(NOW - 50 * HOUR) },
         { "number": 15, "author": { "login": "cy" }, "updatedAt": iso(NOW - 5 * 60 * 1000) },
     ]));
-    assert_eq!(backlog(&rows, since, VIEWER), 2);
-    assert_eq!(
-        backlog_line(2),
-        "2 older open issues are not followed (opened before doppel started following issues)."
-    );
-    // Only #15 moved since: only it is read.
+    // Only #15 moved since: only it is read; the older ones are not
+    // followed, and nothing says so.
     assert_eq!(to_view(&rows, &[], &BTreeMap::new(), since, VIEWER), [15]);
     // Read at that state already: not again.
     let seen: BTreeMap<u64, u64> = [(15, NOW - 5 * 60 * 1000)].into_iter().collect();

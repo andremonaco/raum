@@ -2,10 +2,11 @@
  * doppel's chat: the whole of doppel's space, shown in place of the grid from
  * the face in the top row, the `open-doppel` shortcut or a toast. One
  * conversation, the way a messenger shows one: you write on the right,
- * doppel on the left, in a column of reading width. Where the space is wide
- * enough, a panel beside it shows doppel itself, large and alive, what waits
- * for you, the projects it speaks for (a click addresses one) and what it
- * can do; narrower, a header and a pinned line say the same in short.
+ * doppel on the left, in a column of reading width. While the space is
+ * shown, doppel's panel takes the left sidebar in place of the worktrees:
+ * doppel itself, large and alive, what waits for you, the projects it speaks
+ * for (a click shows one alone) and what it can do. With the sidebar
+ * collapsed or hidden, a header and a pinned line say the same in short.
  *
  * It is bubbles only, back and forth: no suggestions, and no buttons except
  * the answers under a question doppel asks (Allow / Not this one). Everything doppel has to say is a message in it: what it
@@ -17,7 +18,9 @@
  *
  * It is one chat for every project doppel watches: each run of messages
  * says whose it is in the project's colour, and what you write goes to the
- * project you name with `@`, else to the active one.
+ * project you name with `@`, else to the active one. To read one project,
+ * the chat shows it alone (`doppelChatProject`), and what you write goes
+ * there.
  *
  * Nothing is configured here: every setting, per project too, is in
  * Settings → doppel.
@@ -38,7 +41,7 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
-import { Dynamic } from "solid-js/web";
+import { Dynamic, Portal } from "solid-js/web";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type { ProjectListItem } from "../stores/projectStore";
@@ -48,6 +51,9 @@ import {
   type DoppelAction,
   type DoppelBriefing,
   type DoppelEntry,
+  type DoppelJob,
+  type DoppelJobState,
+  type DoppelPr,
   type DoppelCheckQuestion,
   type DoppelDismissReason,
   type DoppelItem,
@@ -73,6 +79,9 @@ import {
   doppelDraft,
   doppelEntrySide,
   doppelEvidenceUrl,
+  doppelJobState,
+  doppelJobStateLabel,
+  doppelJobTitle,
   doppelGettingToKnow,
   doppelHydration,
   doppelInline,
@@ -129,12 +138,21 @@ import {
   loadDoppelThreadPage,
   retryDoppelMessage,
   undoDoppelEffect,
+  doppelMergeLine,
+  type DoppelMergeLine,
+  undoDoppelMerges,
   setDoppelDraft,
   setDoppelSourceConsent,
   showDoppelSession,
   snoozeDoppelItem,
 } from "../lib/doppel";
 import { writePendingText } from "../lib/sessionReference";
+import {
+  askDoppelRail,
+  doppelChatProject,
+  doppelRailHost,
+  showDoppelProject,
+} from "../lib/doppelSpace";
 import { openSettingsSection } from "../lib/settingsNav";
 import { DoppelFigure } from "./doppel-figure";
 import { DoppelSamples, type DoppelSamplesShown } from "./doppel-samples";
@@ -162,6 +180,27 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
+import { DoppelLifecycleSetup } from "./doppel-lifecycle";
+import {
+  doppelResponsibilityAnswer,
+  doppelResponsibilityAsked,
+  doppelResponsibilityAsks,
+  doppelResponsibilityMenu,
+  doppelResponsibilityOfJob,
+  doppelResponsibilityPin,
+  doppelWorkflow,
+  doppelWorkflowPending,
+  watchDoppelWorkflow,
+} from "../lib/doppelWorkflow";
+import {
+  DoppelWorkflowEvidence,
+  DoppelWorkflowJobNote,
+  DoppelWorkflowMenuItems,
+  doppelWorkflowAbout,
+  doppelWorkflowChoices,
+  doppelWorkflowHasMenu,
+} from "./doppel-workflow";
+import { DoppelOutcomeJobs } from "./doppel-outcome";
 import "./doppel-chat.css";
 
 /** Messages from the same side this close together read as one run. */
@@ -172,8 +211,6 @@ const NEAR_END_PX = 64;
 const NEAR_TOP_PX = 40;
 /** Messages a page holds. */
 const PAGE = 40;
-/** From this width on, doppel's panel stands beside the conversation. */
-const WIDE_PX = 960;
 
 /** What doppel does, as its panel says it: one line each, in the order the
  *  work goes. Nothing here is a setting; Settings → doppel holds those. */
@@ -192,11 +229,11 @@ const DOPPEL_ABILITIES: readonly { what: string; how: string }[] = [
   },
   {
     what: "Fixes",
-    how: "In a fresh worktree, never in your checkout. raum pushes a fix only after you allow it.",
+    how: "In a fresh worktree, never in your checkout. It opens the pull request on its own only where you let it handle the work.",
   },
   {
-    what: "Asks first",
-    how: "Anything that changes code, runs a command against your infrastructure or uses the stronger model waits for your click.",
+    what: "Does what you set",
+    how: "How much it does in each stage of your work is yours to set: tell me, get it ready, handle it, or merge it.",
   },
   {
     what: "Learns",
@@ -437,17 +474,293 @@ const CARD_CLOSE_ACTIONS = [
   reason: DoppelDismissReason | null;
 }[];
 
-/** A card doppel raised: what it found and why, and under the bubble what
- *  can be done about it. */
-const CardBubble: Component<{
+/** A job's state, beside its title: a small mark in the state's colour and
+ *  its word. Only colour says the state; the mark is a rounded square. */
+const JobStateMark: Component<{ state: DoppelJobState; label: string }> = (p) => (
+  <Show when={p.label}>
+    <span
+      class="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium"
+      classList={{
+        "text-warning": p.state === "needs",
+        "text-success": p.state === "done",
+        "text-muted-foreground": p.state !== "needs" && p.state !== "done",
+      }}
+      data-testid="doppel-job-state"
+      data-state={p.state}
+    >
+      <span
+        class="size-[7px] shrink-0 rounded-[2px] bg-current"
+        classList={{ "doppel-pulse": p.state === "working" }}
+        aria-hidden="true"
+      />
+      {p.label}
+    </span>
+  </Show>
+);
+
+/** The pull request a piece of work opened or merged: its receipt. A click
+ *  opens it on GitHub. */
+const JobPr: Component<{ pr: DoppelPr }> = (p) => (
+  <button
+    type="button"
+    class="doppel-job-pr focus-ring"
+    title={`Open ${p.pr.url}`}
+    data-testid="doppel-pr"
+    data-state={p.pr.state}
+    onClick={() => void openUrl(p.pr.url).catch(() => undefined)}
+  >
+    <span class="font-semibold text-foreground">#{p.pr.number}</span>
+    <span class="min-w-0 truncate text-foreground-subtle">{p.pr.title ?? "Pull request"}</span>
+    <Show when={p.pr.additions != null && p.pr.deletions != null}>
+      <span class="ml-auto shrink-0 font-mono text-[11.5px]" data-testid="doppel-pr-size">
+        <span class="text-success">+{p.pr.additions}</span>{" "}
+        <span class="text-destructive">−{p.pr.deletions}</span>
+      </span>
+    </Show>
+    <span
+      class="col-start-2 col-end-[-1] text-[12px]"
+      classList={{
+        "text-success": p.pr.state !== "closed" && p.pr.checks === "green",
+        "text-destructive": p.pr.state === "open" && p.pr.checks === "red",
+        "text-muted-foreground":
+          p.pr.state === "closed" || (p.pr.checks !== "green" && p.pr.checks !== "red"),
+      }}
+    >
+      {doppelPrStatus(p.pr)}
+    </span>
+  </button>
+);
+
+/** Undo on a line that told merges doppel made by itself: it opens the
+ *  revert of each, which doppel merges once its checks pass. Only while
+ *  something on the line can still be reverted; the lines after it say how
+ *  the revert goes. */
+const MergeUndo: Component<{ slug: string; line: DoppelMergeLine }> = (p) => {
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const undo = () => {
+    setBusy(true);
+    setError(null);
+    void undoDoppelMerges(p.slug, p.line.seq).then((failed) => {
+      setBusy(false);
+      setError(failed);
+    });
+  };
+  return (
+    <Show when={p.line.state === "undo"}>
+      <Show when={error()}>
+        {(e) => (
+          <span class="text-[12px] text-destructive" data-testid="doppel-merge-undo-error">
+            {e()}
+          </span>
+        )}
+      </Show>
+      <button
+        type="button"
+        class="doppel-job-toggle focus-ring"
+        title="Open the revert and merge it once its checks pass"
+        disabled={busy()}
+        data-testid="doppel-merge-undo"
+        onClick={undo}
+      >
+        {busy() ? "Undoing…" : "Undo"}
+      </button>
+    </Show>
+  );
+};
+
+/** Line `seq` of a view's `merges`, when it told merges that can still be
+ *  undone. */
+const mergeLineOf = (
+  merges: readonly DoppelMergeLine[] | undefined,
+  seq: number,
+): DoppelMergeLine | undefined => {
+  const line = doppelMergeLine(merges, [seq]);
+  return line?.state === "undo" ? line : undefined;
+};
+
+/**
+ * One piece of doppel's work in the conversation: whose it is (the project's
+ * mark in its colour), when it last changed, what it is with where it stands,
+ * then what doppel says about it. What doppel did along the way is folded
+ * under it as its steps. The quiet ⋯ menu holds what can be done about it;
+ * only a question doppel asks has buttons.
+ */
+const JobFrame: Component<{
+  job: DoppelJob;
+  project: ProjectListItem;
+  /** Say the project's name: more than one project's work is shown. */
+  named: boolean;
+  state: DoppelJobState;
+  stateLabel: string;
+  title?: string;
+  atMs: number;
+  now: number;
+  /** The line shown as the job's text, left out of its steps. */
+  shownSeq?: number;
+  projects?: readonly ProjectListItem[];
+  menu?: () => JSX.Element;
+  menuLabel?: string;
+  choices?: JSX.Element;
+  /** Toggles beside the steps', such as More details. */
+  toggles?: JSX.Element;
+  /** The project's merge lines (`DoppelView.merges`): a job that told a
+   *  merge doppel made by itself offers its Undo. */
+  merges?: readonly DoppelMergeLine[];
+  note?: JSX.Element;
+  children?: JSX.Element;
+}> = (p) => {
+  const [stepsOpen, setStepsOpen] = createSignal(false);
+  const steps = () => p.job.messages.filter((m) => m.seq !== p.shownSeq);
+  const merge = () =>
+    doppelMergeLine(
+      p.merges,
+      p.job.messages.map((m) => m.seq),
+    );
+  return (
+    <article
+      class="doppel-job"
+      data-testid="doppel-job"
+      data-job={p.job.id}
+      data-state={p.state}
+      aria-label={p.title ?? p.project.name}
+    >
+      <span
+        class="doppel-job-sigil font-mono font-semibold"
+        style={{ color: p.project.color }}
+        aria-hidden="true"
+        data-testid="doppel-job-sigil"
+      >
+        {p.project.sigil}
+      </span>
+      <div class="min-w-0">
+        <div class="flex min-h-5 items-center gap-2 text-[12px] text-muted-foreground">
+          <Show when={p.named}>
+            <span class="min-w-0 truncate" data-testid="doppel-job-project">
+              {p.project.name}
+            </span>
+          </Show>
+          <span class="ml-auto shrink-0 tabular-nums" data-testid="doppel-job-at">
+            {p.atMs <= p.now ? doppelClock(p.atMs) : ""}
+          </span>
+          <Show when={p.menu}>
+            <DropdownMenu placement="bottom-end">
+              <DropdownMenuTrigger
+                as="button"
+                type="button"
+                class="-mr-1 flex size-5 shrink-0 items-center justify-center rounded-md text-foreground-dim transition-colors hover:bg-hover hover:text-foreground focus-ring"
+                aria-label={p.menuLabel ?? "Actions"}
+                data-testid="doppel-message-menu"
+              >
+                <MoreGlyph class="size-3.5" />
+              </DropdownMenuTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuContent class="ui-sans min-w-56">{p.menu?.()}</DropdownMenuContent>
+              </DropdownMenuPortal>
+            </DropdownMenu>
+          </Show>
+        </div>
+        <Show when={p.title}>
+          {(title) => (
+            <h3
+              class="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[15px] font-semibold leading-snug tracking-[-0.005em] text-foreground"
+              data-testid="doppel-job-title"
+            >
+              <span class="min-w-0">{title()}</span>
+              <JobStateMark state={p.state} label={p.stateLabel} />
+            </h3>
+          )}
+        </Show>
+        <div class="doppel-job-body">{p.children}</div>
+        <Show when={p.choices || p.toggles || steps().length > 0 || merge()?.state === "undo"}>
+          <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+            <Show when={p.choices}>
+              <div class="flex flex-wrap gap-1.5" data-testid="doppel-choices">
+                {p.choices}
+              </div>
+            </Show>
+            <div class="ml-auto flex items-center gap-3">
+              <Show when={merge()}>
+                {(line) => <MergeUndo slug={p.project.slug} line={line()} />}
+              </Show>
+              {p.toggles}
+              <Show when={steps().length > 0}>
+                <button
+                  type="button"
+                  class="doppel-job-toggle focus-ring"
+                  aria-expanded={stepsOpen()}
+                  data-testid="doppel-job-steps-toggle"
+                  onClick={() => setStepsOpen((v) => !v)}
+                >
+                  {steps().length === 1 ? "1 step" : `${steps().length} steps`}
+                </button>
+              </Show>
+            </div>
+          </div>
+        </Show>
+        <Show when={p.note}>
+          <p class="mt-1 text-[11.5px] text-muted-foreground" data-testid="doppel-outcome">
+            {p.note}
+          </p>
+        </Show>
+        <Show when={stepsOpen()}>
+          <ol class="doppel-job-steps" aria-label="What doppel did" data-testid="doppel-job-steps">
+            <For each={steps()}>
+              {(m) => (
+                <li data-testid="doppel-job-step" data-role={m.role}>
+                  <span class="min-w-0 break-words">
+                    <Inline text={m.text} projects={p.projects} />
+                  </span>
+                  <span class="shrink-0 tabular-nums text-foreground-dim">
+                    {doppelClock(m.atMs)}
+                  </span>
+                </li>
+              )}
+            </For>
+          </ol>
+        </Show>
+      </div>
+    </article>
+  );
+};
+
+/** What a job's newest line offers: its live duty and that duty's ⋯ actions. */
+function jobLine(job: DoppelJob, view: DoppelView) {
+  for (const m of [...job.messages].reverse()) {
+    const duty = doppelMessageDuty(m, view.duties);
+    if (duty) return { message: m, duty };
+  }
+  const message = job.messages.at(-1);
+  return message ? { message, duty: job.duty } : undefined;
+}
+
+/** The newest thing doppel wrote about a job, as its text. */
+function jobSaid(job: DoppelJob): DoppelMessage | undefined {
+  return [...job.messages].reverse().find((m) => m.role === "doppel");
+}
+
+/** A card doppel raised, as a job: what it found, where it stands and the
+ *  pull request it went into, with what can be done about it in its menu. */
+const CardJob: Component<{
+  job: DoppelJob;
   item: DoppelItem;
   view: DoppelView;
   project: ProjectListItem;
-  tail: boolean;
+  named: boolean;
+  atMs: number;
   now: number;
+  projects?: readonly ProjectListItem[];
   onHint: (hint: string | null) => void;
   /** Answer the card in the chat. */
   onReply?: () => void;
+  /** The newest line's own ⋯ actions (a duty about the card). */
+  lineActions: () => DoppelMessageAction[];
+  onLineAction: (m: DoppelMessage, a: DoppelMessageAction) => void;
+  /** The newest line's question, with its answers, when its duty asks. */
+  lineChoices?: () => JSX.Element | undefined;
+  lineDetail?: () => JSX.Element | undefined;
+  /** More of its ⋯ menu: a learned responsibility that acted on it. */
+  more?: () => JSX.Element;
 }> = (p) => {
   const [open, setOpen] = createSignal(false);
   const [why, setWhy] = createSignal(false);
@@ -455,7 +768,10 @@ const CardBubble: Component<{
   const slug = () => p.project.slug;
   const investigating = () => p.view.researching.includes(p.item.id);
   const actions = createMemo(() => doppelActions(p.item, p.view));
-  const live = () => p.item.status === "open";
+  const live = () => p.item.status === "open" && !p.job.closed;
+  const state = () => doppelJobState(p.job, p.view);
+  const said = () => jobSaid(p.job);
+  const line = () => jobLine(p.job, p.view);
   const offers = () => live() && (actions().primary !== null || actions().others.length > 0);
   const working = () => {
     if (p.item.status === "claimed") {
@@ -524,10 +840,18 @@ const CardBubble: Component<{
   const fixQuestion = () => (live() ? doppelFixQuestion(p.item, p.view) : null);
 
   return (
-    <Bubble
-      side="doppel"
-      tail={p.tail}
-      wide
+    <JobFrame
+      job={p.job}
+      project={p.project}
+      named={p.named}
+      state={state()}
+      stateLabel={doppelJobStateLabel(p.job, state())}
+      title={p.item.title}
+      atMs={p.atMs}
+      now={p.now}
+      shownSeq={said()?.seq}
+      projects={p.projects}
+      merges={p.view.merges}
       menuLabel={`Actions for: ${p.item.title}`}
       choices={
         fixQuestion() ? (
@@ -542,7 +866,9 @@ const CardBubble: Component<{
               },
             ]}
           />
-        ) : undefined
+        ) : (
+          p.lineChoices?.()
+        )
       }
       menu={() => (
         <div data-testid="doppel-actions">
@@ -568,6 +894,20 @@ const CardBubble: Component<{
             <For each={actions().others}>{(action) => act(action, false)}</For>
             <DropdownMenuSeparator />
           </Show>
+          {/* What the duty about it offers, from the newest line. */}
+          <Show when={line() && p.lineActions().length > 0}>
+            <For each={p.lineActions()}>
+              {(a) => (
+                <DropdownMenuItem
+                  class="text-[13px]"
+                  onSelect={() => p.onLineAction(line()!.message, a)}
+                >
+                  {a.label}
+                </DropdownMenuItem>
+              )}
+            </For>
+            <DropdownMenuSeparator />
+          </Show>
           {/* Work doppel started runs in the background; this brings it forward. */}
           <Show when={!live() && p.item.claimedBy}>
             <DropdownMenuItem
@@ -580,7 +920,7 @@ const CardBubble: Component<{
               Show the session
             </DropdownMenuItem>
           </Show>
-          <Show when={!live()}>
+          <Show when={!live() && !p.job.closed}>
             <DropdownMenuItem
               class="text-[13px]"
               onSelect={() => change("put it back", restoreDoppelItem(slug(), p.item.id))}
@@ -589,51 +929,94 @@ const CardBubble: Component<{
             </DropdownMenuItem>
             <DropdownMenuSeparator />
           </Show>
-          <For each={CARD_CLOSE_ACTIONS}>
-            {(a) => (
-              <DropdownMenuItem
-                class="text-[13px]"
-                onSelect={() =>
-                  change(
-                    a.what,
-                    a.reason === null
-                      ? snoozeDoppelItem(slug(), p.item.id, 24)
-                      : dismissDoppelItem(slug(), p.item.id, a.reason),
-                  )
-                }
-              >
-                {a.label}
-              </DropdownMenuItem>
+          <Show when={!p.job.closed}>
+            <For each={CARD_CLOSE_ACTIONS}>
+              {(a) => (
+                <DropdownMenuItem
+                  class="text-[13px]"
+                  onSelect={() =>
+                    change(
+                      a.what,
+                      a.reason === null
+                        ? snoozeDoppelItem(slug(), p.item.id, 24)
+                        : dismissDoppelItem(slug(), p.item.id, a.reason),
+                    )
+                  }
+                >
+                  {a.label}
+                </DropdownMenuItem>
+              )}
+            </For>
+          </Show>
+          <Show when={p.more}>
+            {(more) => (
+              <>
+                <DropdownMenuSeparator />
+                {more()()}
+              </>
             )}
-          </For>
+          </Show>
         </div>
       )}
+      toggles={
+        <>
+          <Show when={p.job.closed}>
+            <button
+              type="button"
+              class="doppel-job-toggle focus-ring"
+              aria-label={`Restore: ${p.item.title}`}
+              onClick={() => change("restore it", restoreDoppelItem(slug(), p.item.id))}
+            >
+              Restore
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="doppel-job-toggle focus-ring"
+            aria-expanded={open()}
+            aria-label={`${open() ? "Hide" : "Show"} details of: ${p.item.title}`}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open() ? "Fewer details" : "Details"}
+          </button>
+        </>
+      }
     >
-      {/* What it is, in a word, then the finding: a headline and why it
-          matters, the way a friend would say it. */}
-      <p
-        class="flex items-center gap-1.5 text-[12px] leading-none text-muted-foreground"
-        data-testid="doppel-card-kind"
+      {/* What doppel last said about it, else why it matters, the way a
+          friend would say it. A risk still open is marked. */}
+      {/* Put away by the user (dismissed, snoozed): a quiet line says how. */}
+      <Show
+        when={!(p.job.closed && p.item.status !== "done")}
+        fallback={
+          <p class="mt-1 text-[12.5px] text-muted-foreground" data-testid="doppel-closed-item">
+            {doppelClosedLabel(p.item)}
+          </p>
+        }
       >
-        <Show when={p.item.kind === "risk" && live()}>
-          <TriangleAlertIcon class="size-3.5 shrink-0 text-warning" />
-        </Show>
-        <span class="min-w-0 truncate">{doppelCardKindLine(p.item)}</span>
-      </p>
-      <p class="mt-1.5 text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
-        {p.item.title}
-      </p>
-      <p
-        class="mt-1 leading-relaxed text-foreground-subtle"
-        classList={{ "line-clamp-3": !open() }}
-      >
-        {p.item.why}
-      </p>
+        <p
+          class="mt-1 whitespace-pre-wrap break-words leading-relaxed text-foreground-subtle"
+          classList={{ "line-clamp-3": !open() && !said() }}
+          data-testid="doppel-job-text"
+        >
+          <Show when={p.item.kind === "risk" && live()}>
+            <TriangleAlertIcon class="mr-1 inline size-3.5 align-[-2px] text-warning" />
+          </Show>
+          <Show when={said()} fallback={p.item.why}>
+            {(m) => <Inline text={m().text} projects={p.projects} />}
+          </Show>
+        </p>
+      </Show>
+      {/* Cards that joined this one: its fix settles them too. */}
+      <Show when={p.item.joined?.length}>
+        <p class="mt-1 text-[12.5px] text-muted-foreground" data-testid="doppel-joined">
+          Also: {p.item.joined!.map((card) => card.title).join(", ")}
+        </p>
+      </Show>
 
       <Show when={working()}>
         {(line) => (
           <p
-            class="mt-2.5 flex items-center gap-2 rounded-lg bg-canvas/60 px-2.5 py-1.5 text-[12.5px]"
+            class="mt-1.5 flex items-center gap-2 text-[12.5px] text-muted-foreground"
             data-testid="doppel-working"
           >
             <Show
@@ -665,26 +1048,7 @@ const CardBubble: Component<{
       </Show>
 
       {/* Where the work went: the fix's pull request, with its checks. */}
-      <Show when={p.item.pr}>
-        {(pr) => (
-          <p class="mt-2 text-[12.5px] text-muted-foreground" data-testid="doppel-pr">
-            <button
-              type="button"
-              class={LINK}
-              title={`Open ${pr().url}`}
-              onClick={() => void openUrl(pr().url).catch(() => undefined)}
-            >
-              PR #{pr().number}
-            </button>
-            {" · "}
-            <span
-              classList={{ "text-destructive": pr().state === "open" && pr().checks === "red" }}
-            >
-              {doppelPrStatus(pr())}
-            </span>
-          </p>
-        )}
-      </Show>
+      <Show when={p.item.pr}>{(pr) => <JobPr pr={pr()} />}</Show>
 
       {/* A fix that could not start is said in the conversation; the card
           keeps a short reminder until the next attempt. */}
@@ -724,12 +1088,19 @@ const CardBubble: Component<{
           </p>
         )}
       </Show>
+      <Show when={!fixQuestion()}>{p.lineDetail?.()}</Show>
 
       <Show when={open()}>
         <div
           class="mt-3 space-y-3 border-t border-border-subtle pt-3 text-[13px] text-foreground-subtle"
           data-testid="doppel-details"
         >
+          <p class="text-[12px] text-muted-foreground" data-testid="doppel-card-kind">
+            {doppelCardKindLine(p.item)}
+          </p>
+          <Show when={said()}>
+            <p class="leading-relaxed">{p.item.why}</p>
+          </Show>
           <Show when={p.item.note}>{(note) => <p class="leading-relaxed">{note()}</p>}</Show>
           {/* What it saw: quotes, places and links, each on its own line
               against a quiet rule, read as a list rather than as code. */}
@@ -819,21 +1190,92 @@ const CardBubble: Component<{
           </Show>
         </div>
       </Show>
+    </JobFrame>
+  );
+};
 
-      <button
-        type="button"
-        class="mt-2.5 inline-flex items-center gap-1 rounded-md text-[12.5px] text-muted-foreground hover:text-foreground focus-ring"
-        aria-expanded={open()}
-        aria-label={`${open() ? "Hide" : "Show"} details of: ${p.item.title}`}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <Dynamic
-          component={open() ? ChevronDownIcon : ChevronRightIcon}
-          class="size-3.5 shrink-0"
-        />
-        <span>{open() ? "Fewer details" : "More details"}</span>
-      </button>
-    </Bubble>
+/** Something doppel follows without a card, as a job: the duty's title and
+ *  where it stands, what doppel last said about it, and the duty's question
+ *  when it asks one. */
+const DutyJob: Component<{
+  job: DoppelJob;
+  view: DoppelView;
+  project: ProjectListItem;
+  named: boolean;
+  atMs: number;
+  now: number;
+  projects?: readonly ProjectListItem[];
+  lineActions: () => DoppelMessageAction[];
+  onLineAction: (m: DoppelMessage, a: DoppelMessageAction) => void;
+  lineChoices?: () => JSX.Element | undefined;
+  /** What the newest line's question looks like below its text. */
+  lineDetail?: () => JSX.Element | undefined;
+  /** More of its ⋯ menu: a learned responsibility that acted on it. */
+  more?: () => JSX.Element;
+}> = (p) => {
+  const state = () => doppelJobState(p.job, p.view);
+  const shown = () => p.job.messages.at(-1);
+  const title = () => doppelJobTitle(p.job);
+  return (
+    <JobFrame
+      job={p.job}
+      project={p.project}
+      named={p.named}
+      state={state()}
+      stateLabel={doppelJobStateLabel(p.job, state())}
+      title={title()}
+      atMs={p.atMs}
+      now={p.now}
+      shownSeq={shown()?.seq}
+      projects={p.projects}
+      merges={p.view.merges}
+      menuLabel={`Actions for: ${title() ?? "this"}`}
+      choices={p.lineChoices?.()}
+      menu={
+        p.lineActions().length > 0 || p.more
+          ? () => (
+              <>
+                <For each={p.lineActions()}>
+                  {(a) => (
+                    <DropdownMenuItem
+                      class="text-[13px]"
+                      onSelect={() => p.onLineAction(shown()!, a)}
+                    >
+                      {a.label}
+                    </DropdownMenuItem>
+                  )}
+                </For>
+                <Show when={p.more}>
+                  {(more) => (
+                    <>
+                      <Show when={p.lineActions().length > 0}>
+                        <DropdownMenuSeparator />
+                      </Show>
+                      {more()()}
+                    </>
+                  )}
+                </Show>
+              </>
+            )
+          : undefined
+      }
+    >
+      <Show when={shown()}>
+        {(m) => (
+          <p
+            class="mt-1 whitespace-pre-wrap break-words leading-relaxed"
+            classList={{
+              "text-foreground-subtle": !!title(),
+              "text-foreground": !title(),
+            }}
+            data-testid="doppel-job-text"
+          >
+            <Inline text={m().text} projects={p.projects} />
+          </p>
+        )}
+      </Show>
+      {p.lineDetail?.()}
+    </JobFrame>
   );
 };
 
@@ -1178,7 +1620,7 @@ const Notice: Component<{
 );
 
 /** The chat. `view` is the active project's; `others` are the remaining
- *  projects doppel watches. Exported for tests; mounted inside the popover. */
+ *  projects doppel watches. Exported for tests; mounted in doppel's space. */
 export const DoppelChat: Component<{
   view: DoppelView;
   project: ProjectListItem;
@@ -1230,10 +1672,43 @@ export const DoppelChat: Component<{
     const here = { view: v(), project: props.project };
     return [here, ...(props.others ?? []).filter((o) => o.view.enabled)];
   });
-  /** More than one project talks here, so each message says whose it is. */
+  /** More than one project talks here: the chat can show one alone. */
   const multi = () => sources().length > 1;
   const sourceOf = (s: string) => sources().find((src) => src.view.projectSlug === s);
-  const tag = (s: string) => (multi() ? sourceOf(s)?.project.name : undefined);
+  const viewOf = (s: string) =>
+    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
+  // Recurring work doppel asked to take over, in every project it speaks for.
+  createEffect(() => sources().forEach((src) => watchDoppelWorkflow(src.view.projectSlug)));
+  /** Message `seq` of `s` asks to take over recurring work, unanswered yet. */
+  const workflowAsks = (s: string, seq: number) => {
+    const r = doppelResponsibilityAsked(doppelWorkflow(s), seq);
+    return r && doppelResponsibilityAsks(r) ? r : undefined;
+  };
+  const workflowPin = (s: string, seq: number) => {
+    const r = workflowAsks(s, seq);
+    return r ? doppelResponsibilityPin(r) : "";
+  };
+  // ── One project alone ────────────────────────────────────────────────
+  // The chat speaks for every project, or shows one of them alone: its
+  // messages, cards and questions, what waits there, and what is written
+  // goes there unless it names another (`lib/doppelSpace.ts`).
+  /** The project shown alone, while doppel speaks for it among others. */
+  const narrowed = createMemo(() => {
+    const only = doppelChatProject();
+    return only !== null && multi() && sourceOf(only) ? only : null;
+  });
+  /** The projects whose conversation is shown. */
+  const shown = createMemo(() => {
+    const only = narrowed();
+    return only ? sources().filter((src) => src.view.projectSlug === only) : sources();
+  });
+  /** The project the conversation is about: the one shown alone, else the
+   *  active one. */
+  const here = () => narrowed() ?? slug();
+  const hereView = () => viewOf(here()) ?? v();
+  /** More than one project's messages are shown, so each says whose it is. */
+  const mixed = () => shown().length > 1;
+  const tag = (s: string) => (mixed() ? sourceOf(s)?.project.name : undefined);
   /** What doppel is doing right now, the active project's work first. */
   const busyAt = createMemo(() => {
     for (const src of sources()) {
@@ -1243,29 +1718,41 @@ export const DoppelChat: Component<{
     return null;
   });
   const busy = () => busyAt()?.activity ?? null;
+  /** What doppel is doing for the projects shown: the conversation's typing line. */
+  const busyHere = createMemo(() => {
+    for (const src of shown()) {
+      const activity = doppelActivity(src.view);
+      if (activity) return activity;
+    }
+    return null;
+  });
   const meter = createMemo(() => doppelMeter(sources().map((s) => s.view)));
-  const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
+  const gettingToKnow = createMemo(() => doppelGettingToKnow(hereView()));
   const receipt = createMemo(() => {
     const names = new Map(sources().map((s) => [s.view.projectSlug, s.project.name]));
     return doppelReceipt(
-      sources().map((s) => s.view),
+      shown().map((s) => s.view),
       now(),
       (slug) => names.get(slug) ?? slug,
     );
   });
 
+  /** Every project's conversation: what is shown, and what waits in each. */
+  const timeline = createMemo(() =>
+    doppelTimeline(
+      sources().map((s) => s.view),
+      older(),
+    ),
+  );
   const rows = createMemo<Row[]>(() => {
-    const seeds: RowSeed[] = [
-      ...doppelTimeline(
-        sources().map((s) => s.view),
-        older(),
-      ),
-    ];
+    const only = narrowed();
+    const seeds: RowSeed[] = only ? timeline().filter((e) => e.slug === only) : [...timeline()];
     // The briefing belongs to when the user came back; the note on cost is
-    // the newest thing until it was read.
+    // the newest thing until it was read. The briefing speaks for every
+    // project, so it waits while one is shown alone.
     const extras: RowSeed[] = [];
     const b = doppelBriefing();
-    if (b) {
+    if (b && !only) {
       extras.push({
         kind: "briefing",
         key: "briefing",
@@ -1275,7 +1762,7 @@ export const DoppelChat: Component<{
       });
     }
     if (introShown) {
-      extras.push({ kind: "intro", key: "intro", atMs: openedAt, slug: slug() });
+      extras.push({ kind: "intro", key: "intro", atMs: openedAt, slug: here() });
     }
     // Questions that block (atMs at the far end) stay last.
     const merged = [...seeds, ...extras].sort((a, b2) => a.atMs - b2.atMs);
@@ -1289,6 +1776,8 @@ export const DoppelChat: Component<{
       const at = Math.min(row.atMs, today);
       const day = doppelDay(at, today);
       const joins = (a: RowSeed, b2: RowSeed) =>
+        a.kind !== "job" &&
+        b2.kind !== "job" &&
         sideOf(a) === sideOf(b2) &&
         a.slug === b2.slug &&
         Math.abs(Math.min(b2.atMs, today) - Math.min(a.atMs, today)) < RUN_MS;
@@ -1305,32 +1794,59 @@ export const DoppelChat: Component<{
     });
   });
 
-  const viewOf = (s: string) =>
-    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
-  /** The live duty a message is about while it waits for the user. */
-  const owedDuty = (r: Row): DoppelDuty | undefined => {
+  /** The live duty a message or a job is about while it waits for the user. */
+  const owedDuty = (r: RowSeed): DoppelDuty | undefined => {
+    if (r.kind === "job") {
+      const view = viewOf(r.slug);
+      const duty = view ? jobLine(r.job, view)?.duty : r.job.duty;
+      return duty?.nextActor === "developer" ? duty : undefined;
+    }
     if (r.kind !== "message") return undefined;
     const duty = doppelMessageDuty(r.message, viewOf(r.slug)?.duties);
     return duty?.nextActor === "developer" ? duty : undefined;
   };
-  /** What still waits for the user, oldest first: pinned above the chat. */
-  const pinned = createMemo(() =>
-    rows().filter(
-      (r) =>
-        (r.kind === "card" && r.item.status === "open") ||
-        r.kind === "checks" ||
-        r.kind === "consent" ||
-        r.kind === "offer" ||
-        r.kind === "situation_question" ||
-        r.kind === "text_approval" ||
-        owedDuty(r) !== undefined,
-    ),
+  /** Whether a job waits for the user. */
+  const jobNeeds = (r: Extract<RowSeed, { kind: "job" }>): boolean => {
+    const view = viewOf(r.slug);
+    return view ? doppelJobState(r.job, view) === "needs" : false;
+  };
+  /** Whether a row waits for the user. */
+  const waits = (r: RowSeed): boolean =>
+    (r.kind === "job" && jobNeeds(r)) ||
+    r.kind === "checks" ||
+    r.kind === "consent" ||
+    r.kind === "offer" ||
+    r.kind === "situation_question" ||
+    r.kind === "text_approval" ||
+    owedDuty(r) !== undefined ||
+    (r.kind === "message" && workflowAsks(r.slug, r.message.seq) !== undefined);
+  /** What still waits for the user where the chat shows, oldest first:
+   *  pinned above the chat. */
+  const pinned = createMemo(() => rows().filter(waits));
+  /** The work doppel is doing where the chat shows, newest first. */
+  const working = createMemo(() =>
+    rows()
+      .filter((r) => {
+        if (r.kind !== "job") return false;
+        const view = viewOf(r.slug);
+        return view ? doppelJobState(r.job, view) === "working" : false;
+      })
+      .reverse(),
+  );
+  /** The projects where something waits for the user, shown or not. */
+  const waitingIn = createMemo(
+    () =>
+      new Set(
+        timeline()
+          .filter(waits)
+          .map((e) => e.slug),
+      ),
   );
   const pinTitle = (r: Row): string =>
-    r.kind === "card"
-      ? r.item.title
+    r.kind === "job"
+      ? (doppelJobTitle(r.job) ?? firstChars(r.job.messages.at(-1)?.text ?? "", 80))
       : r.kind === "message"
-        ? (owedDuty(r)?.title ?? "")
+        ? (owedDuty(r)?.title ?? workflowPin(r.slug, r.message.seq))
         : r.kind === "checks"
           ? doppelChecksAsk(r.question)
           : r.kind === "consent"
@@ -1388,7 +1904,12 @@ export const DoppelChat: Component<{
     const above = all[all.findIndex((r) => r.key === row.key) - 1];
     if (above?.slug === row.slug) {
       if (above.kind === "message" && above.message.seq === answered.seq) return null;
-      if (above.kind === "card" && above.item.id === answered.itemId) return null;
+      if (above.kind === "job" && above.job.messages.some((j) => j.seq === answered.seq)) {
+        return null;
+      }
+      if (above.kind === "job" && above.job.item && above.job.item.id === answered.itemId) {
+        return null;
+      }
     }
     return firstChars(answered.text, 60);
   };
@@ -1396,8 +1917,8 @@ export const DoppelChat: Component<{
   // Opening the chat is not reading it. A project counts as seen once its
   // content was on screen: one of its cards or questions, or (when it has
   // none) one of its messages. A card further up than the reader scrolled,
-  // or another project's card the "all projects" switch has not revealed,
-  // was not seen. Without IntersectionObserver (tests, old webviews)
+  // or another project's card while one project is shown alone, was not
+  // seen. Without IntersectionObserver (tests, old webviews)
   // whatever is rendered counts as seen.
   const sawCards = new Map<string, Set<string>>();
   const sawCard = new Set<string>();
@@ -1408,7 +1929,7 @@ export const DoppelChat: Component<{
     flushQueued = false;
     for (const s of due) {
       const view = viewOf(s);
-      const hasCards = pinned().some((r) => r.slug === s);
+      const hasCards = waitingIn().has(s);
       if (!view || (hasCards && !sawCard.has(s))) continue;
       // Once per opening, and again for whatever arrives while it is open.
       if (marked.has(s) && view.unseen === 0) continue;
@@ -1450,8 +1971,11 @@ export const DoppelChat: Component<{
   const rowEls = new Map<string, HTMLElement>();
   const seenAs = (row: Row): { card?: boolean; id?: string } | null => {
     switch (row.kind) {
-      case "card":
-        return row.item.status === "open" ? { card: true, id: row.item.id } : {};
+      case "job": {
+        const item = row.job.item;
+        if (item && !row.job.closed && item.status === "open") return { card: true, id: item.id };
+        return owedDuty(row) ? { card: true } : {};
+      }
       case "checks":
       case "consent":
       case "offer":
@@ -1488,18 +2012,18 @@ export const DoppelChat: Component<{
     ].map((m) => m.seq);
     return seqs.length > 0 ? Math.min(...seqs) : 0;
   };
-  /** Every project's conversation is shown from its first message. */
+  /** Every shown project's conversation is shown from its first message. */
   const atStart = () =>
-    sources().every((src) => {
+    shown().every((src) => {
       const s = src.view.projectSlug;
       return startOf()[s] === true || oldestSeq(s) === 0;
     });
   let loadingOlder = false;
-  /** The page before what is shown, for each project that has more; the
-   *  reader stays where they were. */
+  /** The page before what is shown, for each shown project that has more;
+   *  the reader stays where they were. */
   const loadOlder = async () => {
     if (loadingOlder) return;
-    const due = sources()
+    const due = shown()
       .map((src) => src.view.projectSlug)
       .filter((s) => startOf()[s] !== true && oldestSeq(s) > 0)
       .map((s) => [s, oldestSeq(s)] as const);
@@ -1630,9 +2154,34 @@ export const DoppelChat: Component<{
   });
   createEffect(
     on(
-      () => [rows().length, outgoing(), sending(), busy()?.kind] as const,
+      () => [rows().length, outgoing(), sending(), busyHere()?.kind] as const,
       () => {
         if (atEnd()) queueMicrotask(() => toEnd());
+      },
+      { defer: true },
+    ),
+  );
+  /** Older pages, a few at most, while the conversation does not fill the
+   *  box: there is no scrolling up to load them then. */
+  const fillUp = async () => {
+    for (let i = 0; i < 4; i++) {
+      const box = scroller;
+      if (!box || box.scrollHeight - box.clientHeight >= NEAR_TOP_PX || atStart()) return;
+      await loadOlder();
+    }
+  };
+  /** Read from the newest message, the way the chat opens. */
+  const readFromEnd = () => {
+    toEnd();
+    void fillUp();
+  };
+  // Another project shown alone, or every project again.
+  createEffect(
+    on(
+      narrowed,
+      () => {
+        setPinIndex(0);
+        queueMicrotask(readFromEnd);
       },
       { defer: true },
     ),
@@ -1701,7 +2250,7 @@ export const DoppelChat: Component<{
   };
   /** Where what is written goes: see `doppelDestination`. */
   const destination = (text: string) =>
-    doppelDestination({ text, reply: replying(), active: slug(), projects: projects() });
+    doppelDestination({ text, reply: replying(), active: here(), projects: projects() });
   /** The line above the message box. */
   const toLine = () => {
     const to = destination(draft());
@@ -1734,6 +2283,9 @@ export const DoppelChat: Component<{
           ? { seq: answering.seq }
           : { itemId: answering.itemId }
         : undefined;
+    // Written to another project than the one shown alone: that one is
+    // shown now, so the answer is not out of sight.
+    if (narrowed() !== null && to !== narrowed()) showDoppelProject(to);
     setOutgoing({ text, to, afterSeq: lastSeq(to) });
     setDraft("");
     setReplying(null);
@@ -1751,7 +2303,7 @@ export const DoppelChat: Component<{
         setDraft(text);
         if (!replying()) setReplying(answering);
       } else setDoppelDraft(from, text);
-      const name = to === slug() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
+      const name = to === here() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
       setHint(`${name}${doppelSkipLabel(skip)}`);
     }
   };
@@ -1761,7 +2313,7 @@ export const DoppelChat: Component<{
     if (at) return `${multi() ? `${at.project.name} · ` : ""}${doppelActivityPhrase(at.activity)}`;
     return multi() ? `watching ${sources().length} projects` : doppelStatusLine(v());
   };
-  const paused = () => v().paused || v().projectConfig?.paused === true;
+  const paused = () => hereView().paused || hereView().projectConfig?.paused === true;
 
   // Rows are looked up by key, so a row keeps its element (and a card its
   // unfolded details) while the conversation around it changes.
@@ -1790,7 +2342,7 @@ export const DoppelChat: Component<{
           data-kind={row().kind}
         >
           {/* Whose message it is, where the project changes: one chat speaks for every project. */}
-          <Show when={row().tag && multi() && src()}>
+          <Show when={row().tag && row().kind !== "job" && mixed() && src()}>
             {(s) => (
               <p
                 class="mb-1 flex items-center gap-1 text-[11px] font-medium text-foreground-subtle"
@@ -1818,19 +2370,44 @@ export const DoppelChat: Component<{
                     duties: viewOf(row().slug)?.duties,
                   }),
                 );
+                // A question to take over recurring work: Yes and No under it,
+                // the rest in its menu, the failures behind it unfolded there.
+                const asked = () => doppelResponsibilityAsked(doppelWorkflow(row().slug), m().seq);
+                const [behind, setBehind] = createSignal(false);
+                const workflowMenu = () => {
+                  const question = asked();
+                  return question !== undefined && doppelWorkflowHasMenu(question, true);
+                };
                 const menu = () =>
-                  actions().length > 0
+                  actions().length > 0 || workflowMenu()
                     ? () => (
-                        <For each={actions()}>
-                          {(a) => (
-                            <DropdownMenuItem
-                              class="text-[13px]"
-                              onSelect={() => runAction(row().slug, m(), a)}
-                            >
-                              {a.label}
-                            </DropdownMenuItem>
-                          )}
-                        </For>
+                        <>
+                          <For each={actions()}>
+                            {(a) => (
+                              <DropdownMenuItem
+                                class="text-[13px]"
+                                onSelect={() => runAction(row().slug, m(), a)}
+                              >
+                                {a.label}
+                              </DropdownMenuItem>
+                            )}
+                          </For>
+                          <Show when={workflowMenu() && asked()}>
+                            {(question) => (
+                              <>
+                                <Show when={actions().length > 0}>
+                                  <DropdownMenuSeparator />
+                                </Show>
+                                <DoppelWorkflowMenuItems
+                                  slug={row().slug}
+                                  responsibility={question()}
+                                  onHint={setHint}
+                                  behind={{ shown: behind(), toggle: () => setBehind((o) => !o) }}
+                                />
+                              </>
+                            )}
+                          </Show>
+                        </>
                       )
                     : undefined;
                 // ⋯ Show examples on this message: a popover by it.
@@ -1870,10 +2447,14 @@ export const DoppelChat: Component<{
                     (said) => setHint(said || null),
                     (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
                   );
-                const outcomes = () =>
-                  r().effects.flatMap((e) =>
+                const outcomes = () => {
+                  const said = r().effects.flatMap((e) =>
                     e.state !== "awaiting" && e.outcome ? [e.outcome] : [],
                   );
+                  const got = asked();
+                  const answered = got ? doppelResponsibilityAnswer(got) : undefined;
+                  return answered ? [...said, answered] : said;
+                };
                 return (
                   <Show
                     when={m().role !== "event"}
@@ -1888,6 +2469,9 @@ export const DoppelChat: Component<{
                           <Show when={tag(row().slug)}>{(name) => <>{name()} · </>}</Show>
                           <Inline text={m().text} projects={projects()} />
                         </Notice>
+                        <Show when={mergeLineOf(src()?.view.merges, m().seq)}>
+                          {(line) => <MergeUndo slug={row().slug} line={line()} />}
+                        </Show>
                         <Show when={menu()}>
                           {(items) => (
                             <DropdownMenu placement="bottom-start">
@@ -1959,6 +2543,12 @@ export const DoppelChat: Component<{
                                 />
                               )}
                             </For>
+                          ) : workflowAsks(row().slug, m().seq) ? (
+                            <Choices
+                              what={doppelWorkflowAbout(asked()!)}
+                              disabled={doppelWorkflowPending(asked()!.id)}
+                              choices={doppelWorkflowChoices(row().slug, asked()!, setHint)}
+                            />
                           ) : undefined
                         }
                         note={outcomes().length > 0 ? outcomes().join(" ") : undefined}
@@ -1986,6 +2576,11 @@ export const DoppelChat: Component<{
                         <span class="whitespace-pre-wrap break-words">
                           <Inline text={m().text} projects={projects()} />
                         </span>
+                        <Show when={behind() && asked()}>
+                          {(question) => (
+                            <DoppelWorkflowEvidence responsibility={question()} now={now()} />
+                          )}
+                        </Show>
                         <Show when={fixDuty()}>
                           {(ask) => (
                             <>
@@ -2020,67 +2615,191 @@ export const DoppelChat: Component<{
                 );
               }}
             </Match>
-            <Match when={as("card")}>
+            <Match when={as("job")}>
               {(r) => (
                 <Show when={src()}>
-                  {(s) => (
-                    <div data-testid="doppel-item" data-status={r().item.status}>
-                      <CardBubble
-                        item={r().item}
-                        view={s().view}
-                        project={s().project}
-                        tail={row().tail}
-                        now={now()}
-                        onHint={setHint}
-                        onReply={cardReply(row().slug, s().view, r().item)}
-                      />
-                    </div>
-                  )}
-                </Show>
-              )}
-            </Match>
-            <Match when={as("closed")}>
-              {(r) => (
-                <div
-                  class="flex items-baseline justify-center gap-1.5"
-                  data-testid="doppel-closed-item"
-                  data-status={r().item.status}
-                >
-                  <p
-                    class="min-w-0 truncate text-[11px] text-muted-foreground"
-                    title={r().item.title}
-                  >
-                    <Show when={r().item.status === "done"}>
-                      <CheckIcon class="mr-1 inline size-3 align-[-2px] text-success" />
-                    </Show>
-                    <Show when={tag(row().slug)}>{(name) => <>{name()} · </>}</Show>
-                    {doppelClosedLabel(r().item)} · {r().item.title}
-                  </p>
-                  {/* A fix whose pull request is still open is not over yet. */}
-                  <Show when={r().item.pr?.state === "open" && r().item.pr}>
-                    {(pr) => (
-                      <button
-                        type="button"
-                        class={`shrink-0 text-[11px] text-muted-foreground ${LINK}`}
-                        title={`Open ${pr().url}`}
-                        data-testid="doppel-pr"
-                        onClick={() => void openUrl(pr().url).catch(() => undefined)}
+                  {(s) => {
+                    const job = () => r().job;
+                    const line = createMemo(() => jobLine(job(), s().view));
+                    // A card answers Reply itself; a duty's newest line does.
+                    const lineActions = createMemo(() => {
+                      const l = line();
+                      if (!l) return [];
+                      return doppelMessageActions(l.message, [], {
+                        project: s().project.name,
+                        duties: s().view.duties,
+                      }).filter((a) => !(job().item && a.id === "reply"));
+                    });
+                    const dutyAct = (duty: DoppelDuty, action: "fix" | "hold") =>
+                      void actDoppelDuty(row().slug, duty.id, action).then(
+                        (said) => setHint(said || null),
+                        (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
+                      );
+                    // Something doppel follows that a fix would settle: it asks.
+                    const fixAsk = () => {
+                      const duty = line()?.duty;
+                      const question = doppelDutyFixQuestion(duty, s().view);
+                      return duty && question ? { duty, question } : undefined;
+                    };
+                    // A fix's commit waiting for the user's Allow before raum pushes it.
+                    const publishing = () => {
+                      const duty = line()?.duty;
+                      return duty && doppelPublishQuestion(duty) ? duty : undefined;
+                    };
+                    const lineChoices = () => {
+                      const duty = publishing();
+                      if (duty) {
+                        return (
+                          <AllowChoices
+                            what="pushing this commit"
+                            onAnswer={(allow) =>
+                              void answerDoppelPublish(row().slug, duty.id, allow).then(setHint)
+                            }
+                          />
+                        );
+                      }
+                      const ask = fixAsk();
+                      if (!ask) return undefined;
+                      return (
+                        <Choices
+                          what={ask.duty.title}
+                          choices={[
+                            { label: "Fix it", run: () => dutyAct(ask.duty, "fix") },
+                            ...(ask.duty.actions.includes("hold")
+                              ? [{ label: "Not now", run: () => dutyAct(ask.duty, "hold") }]
+                              : []),
+                          ]}
+                        />
+                      );
+                    };
+                    // What a learned responsibility did about this failure: said
+                    // on the job, its actions in the job's menu.
+                    const owned = createMemo(() =>
+                      doppelResponsibilityOfJob(doppelWorkflow(row().slug), job()),
+                    );
+                    const more = () => {
+                      const o = owned();
+                      return o && doppelResponsibilityMenu(o.responsibility).length > 0
+                        ? () => (
+                            <DoppelWorkflowMenuItems
+                              slug={row().slug}
+                              responsibility={o.responsibility}
+                              onHint={setHint}
+                            />
+                          )
+                        : undefined;
+                    };
+                    const lineDetail = () => (
+                      <>
+                        <Show when={owned()}>
+                          {(o) => (
+                            <DoppelWorkflowJobNote
+                              responsibility={o().responsibility}
+                              run={o().run}
+                            />
+                          )}
+                        </Show>
+                        {fixDetail()}
+                      </>
+                    );
+                    const fixDetail = () => (
+                      <Show when={fixAsk()}>
+                        {(ask) => (
+                          <>
+                            <Show when={(ask().duty.fixes ?? []).length > 0}>
+                              <ul class="mt-1.5 text-[12.5px]" data-testid="doppel-fix-choices">
+                                <For each={ask().duty.fixes}>
+                                  {(fix) => (
+                                    <li
+                                      classList={{ "line-through opacity-60": fix.leftOut }}
+                                      data-left-out={fix.leftOut ? "" : undefined}
+                                    >
+                                      <Inline text={`\`${fix.package}\``} /> to {fix.to} ·{" "}
+                                      {fix.severity}
+                                    </li>
+                                  )}
+                                </For>
+                              </ul>
+                            </Show>
+                            <p
+                              class="mt-2.5 text-[13.5px] text-foreground"
+                              data-testid="doppel-fix-question"
+                            >
+                              <Inline text={ask().question} />
+                            </p>
+                          </>
+                        )}
+                      </Show>
+                    );
+                    // ⋯ Show examples on one of its lines: a popover by the job.
+                    let anchor: HTMLDivElement | undefined;
+                    const examples = () => {
+                      const shown = samples();
+                      return shown?.slug === row().slug &&
+                        job().messages.some((m) => m.seq === shown.seq)
+                        ? shown
+                        : undefined;
+                    };
+                    const onLineAction = (m: DoppelMessage, a: DoppelMessageAction) =>
+                      runAction(row().slug, m, a);
+                    return (
+                      <div
+                        ref={(el) => (anchor = el)}
+                        data-testid={job().item ? "doppel-item" : "doppel-duty"}
+                        data-status={job().item?.status}
                       >
-                        PR #{pr().number} · {doppelPrStatus(pr())}
-                      </button>
-                    )}
-                  </Show>
-                  <button
-                    type="button"
-                    class={`shrink-0 text-[11px] text-muted-foreground ${LINK}`}
-                    aria-label={`Restore: ${r().item.title}`}
-                    onClick={() =>
-                      doppelTry(restoreDoppelItem(row().slug, r().item.id), "restore it", setHint)
-                    }
-                  >
-                    restore
-                  </button>
-                </div>
+                        <Show
+                          when={job().item}
+                          fallback={
+                            <DutyJob
+                              job={job()}
+                              view={s().view}
+                              project={s().project}
+                              named={mixed()}
+                              atMs={row().atMs}
+                              now={now()}
+                              projects={projects()}
+                              lineActions={lineActions}
+                              onLineAction={onLineAction}
+                              lineChoices={lineChoices}
+                              lineDetail={lineDetail}
+                              more={more()}
+                            />
+                          }
+                        >
+                          {(item) => (
+                            <CardJob
+                              job={job()}
+                              item={item()}
+                              view={s().view}
+                              project={s().project}
+                              named={mixed()}
+                              atMs={row().atMs}
+                              now={now()}
+                              projects={projects()}
+                              onHint={setHint}
+                              onReply={cardReply(row().slug, s().view, item())}
+                              lineActions={lineActions}
+                              onLineAction={onLineAction}
+                              lineChoices={lineChoices}
+                              lineDetail={lineDetail}
+                              more={more()}
+                            />
+                          )}
+                        </Show>
+                        <Show when={examples()}>
+                          {(shown) => (
+                            <DoppelSamples
+                              lines={shown().lines}
+                              anchor={() => anchor}
+                              onClose={() => setSamples(null)}
+                            />
+                          )}
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </Show>
               )}
             </Match>
             <Match when={as("checks")}>
@@ -2196,7 +2915,8 @@ export const DoppelChat: Component<{
                   <p>
                     Hi, I'm doppel, a second you for what you do not get to. I read what your
                     sessions finish with, check GitHub through your <code>gh</code> login and look
-                    up your dependencies, and I write here when something needs you. Anything that
+                    up your dependencies, and I write here when something needs you. How much I do
+                    on my own is yours to set for each stage of your work; until then, anything that
                     changes code, runs a command against your infrastructure or uses a stronger
                     model waits for your click.
                   </p>
@@ -2208,10 +2928,7 @@ export const DoppelChat: Component<{
           {/* When a run was said, once, under its last bubble. */}
           <Show
             when={
-              row().tail &&
-              row().kind !== "closed" &&
-              row().atMs <= now() &&
-              sideOf(row()) !== "event"
+              row().tail && row().kind !== "job" && row().atMs <= now() && sideOf(row()) !== "event"
             }
           >
             <p
@@ -2232,16 +2949,12 @@ export const DoppelChat: Component<{
     <Show when={rowByKey().get(key)}>{(row) => <RowView row={row()} />}</Show>
   );
 
-  // ── The space's width ──────────────────────────────────────────────
-  // Wide enough, doppel's panel stands beside the conversation; narrower,
-  // a header and the pinned line take its place.
-  const [wide, setWide] = createSignal(false);
-  const measure = (el: HTMLElement) => {
-    if (typeof ResizeObserver !== "function") return;
-    const observer = new ResizeObserver(() => setWide(el.clientWidth >= WIDE_PX));
-    observer.observe(el);
-    onCleanup(() => observer.disconnect());
-  };
+  // ── doppel's panel ─────────────────────────────────────────────────
+  // It takes the left sidebar while the chat is shown; with the sidebar
+  // collapsed or hidden there is no room for it, and a header and the
+  // pinned line take its place.
+  onMount(() => onCleanup(askDoppelRail()));
+  const railed = () => doppelRailHost() !== null;
 
   /** Bring a row into view, from the panel's list of what waits. */
   const showRow = (key: string) => {
@@ -2251,20 +2964,30 @@ export const DoppelChat: Component<{
     }
   };
 
-  /** A click on a project in the panel: what is written next goes there. */
-  const addressProject = (to: string) => {
-    const rest = draft().replace(/^\s*@[\w.-]*\s*/, "");
-    const text = `@${to} ${rest}`;
+  /** Show one project alone, or every project with `null`: from the
+   *  panel's projects or the header's menu. An answer to another project's
+   *  message is no longer one. */
+  const showProject = (only: string | null) => {
     const answering = replying();
-    if (answering && answering.slug !== to) setReplying(null);
-    setDraft(text);
-    setCaret(text.length);
-    setMentionClosed(true);
-    queueMicrotask(() => {
-      composer?.focus();
-      composer?.setSelectionRange(text.length, text.length);
-    });
+    if (only !== null && answering && answering.slug !== only) setReplying(null);
+    showDoppelProject(only);
   };
+  const narrowedProject = () => {
+    const only = narrowed();
+    return only ? sourceOf(only)?.project : undefined;
+  };
+  /** A project's mark, in its colour: in a column of marks, or `inline`
+   *  beside its name. */
+  const Sigil = (p: { project: ProjectListItem; inline?: boolean }) => (
+    <span
+      class="shrink-0 text-center font-mono font-semibold"
+      classList={{ "w-4": !p.inline }}
+      style={{ color: p.project.color }}
+      aria-hidden="true"
+    >
+      {p.project.sigil}
+    </span>
+  );
 
   const presence = () => doppelPresence(v());
   const faceMood = () => doppelMood(presence(), busy(), { activityFirst: true });
@@ -2288,14 +3011,13 @@ export const DoppelChat: Component<{
 
   return (
     <div
-      ref={measure}
       class="doppel-chat flex h-full w-full text-[14px]"
       data-testid="doppel-panel"
       data-project={props.project.slug}
-      data-wide={wide() ? "" : undefined}
+      data-rail={railed() ? "" : undefined}
     >
       <div class="flex min-w-0 flex-1 flex-col">
-        <Show when={!wide()}>
+        <Show when={!railed()}>
           <header class="flex shrink-0 items-center gap-3 border-b border-border-subtle px-4 py-2.5">
             <span
               class="grid size-10 shrink-0 place-items-center text-foreground"
@@ -2321,6 +3043,58 @@ export const DoppelChat: Component<{
                 <Elapsed />
               </p>
             </div>
+            {/* Which projects the chat shows, where the sidebar has no room
+                for doppel's panel. */}
+            <Show when={multi()}>
+              <DropdownMenu placement="bottom-end">
+                <DropdownMenuTrigger
+                  as="button"
+                  type="button"
+                  class="flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 rounded-md px-2 text-[12.5px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring"
+                  aria-label="Projects shown"
+                  data-testid="doppel-shown"
+                >
+                  <Show
+                    when={narrowedProject()}
+                    fallback={<span class="truncate">All projects</span>}
+                  >
+                    {(p) => (
+                      <>
+                        <Sigil project={p()} inline />
+                        <span class="truncate text-foreground">{p().name}</span>
+                      </>
+                    )}
+                  </Show>
+                  <ChevronDownIcon class="size-3.5 shrink-0" />
+                </DropdownMenuTrigger>
+                <DropdownMenuPortal>
+                  <DropdownMenuContent class="ui-sans min-w-48">
+                    <DropdownMenuItem class="text-[13px]" onSelect={() => showProject(null)}>
+                      <span class="w-4 shrink-0" aria-hidden="true" />
+                      <span class="min-w-0 flex-1 truncate">All projects</span>
+                      <Show when={narrowed() === null}>
+                        <CheckIcon class="size-3.5" />
+                      </Show>
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <For each={sources()}>
+                      {(src) => (
+                        <DropdownMenuItem
+                          class="text-[13px]"
+                          onSelect={() => showProject(src.project.slug)}
+                        >
+                          <Sigil project={src.project} />
+                          <span class="min-w-0 flex-1 truncate">{src.project.name}</span>
+                          <Show when={narrowed() === src.project.slug}>
+                            <CheckIcon class="size-3.5" />
+                          </Show>
+                        </DropdownMenuItem>
+                      )}
+                    </For>
+                  </DropdownMenuContent>
+                </DropdownMenuPortal>
+              </DropdownMenu>
+            </Show>
             <SettingsButton />
           </header>
 
@@ -2349,6 +3123,30 @@ export const DoppelChat: Component<{
           </Show>
         </Show>
 
+        {/* One project shown alone, said over the conversation where the
+            panel in the sidebar picked it (without it, the header's menu
+            says it). */}
+        <Show when={railed() && narrowedProject()}>
+          {(p) => (
+            <p
+              class="flex shrink-0 items-center justify-center gap-1.5 border-b border-border-subtle px-4 py-1.5 text-[12px] text-muted-foreground"
+              data-testid="doppel-narrowed"
+            >
+              <Sigil project={p()} inline />
+              <span class="min-w-0 truncate">Only {p().name}</span>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                class={`shrink-0 ${LINK}`}
+                data-testid="doppel-show-all"
+                onClick={() => showProject(null)}
+              >
+                Show all projects
+              </button>
+            </p>
+          )}
+        </Show>
+
         <div class="relative min-h-0 flex-1">
           <div
             ref={(el) => (scroller = el)}
@@ -2365,7 +3163,7 @@ export const DoppelChat: Component<{
                 class="flex h-full flex-col items-center justify-center gap-3 px-8 text-center"
                 data-testid="doppel-empty-chat"
               >
-                <Show when={!wide()}>
+                <Show when={!railed()}>
                   <DoppelFigure class="w-20 text-foreground" depth={3} mood="idle" still />
                 </Show>
                 <p class="max-w-[340px] text-[14px] leading-relaxed text-muted-foreground">
@@ -2381,6 +3179,14 @@ export const DoppelChat: Component<{
                   </li>
                 </Show>
                 <For each={rows().map((r) => r.key)}>{renderRow}</For>
+                {/* Results doppel owns ("get 0.3.0 ready for release"): one
+                    job each that changes in place; mounting only reads them. */}
+                <DoppelOutcomeJobs
+                  projects={shown().map((s) => s.project)}
+                  named={mixed()}
+                  now={now()}
+                  onHint={setHint}
+                />
                 <Show when={outgoingShown()}>
                   {(out) => (
                     <li class="doppel-row mt-3" data-arrived="" data-testid="doppel-outgoing">
@@ -2392,7 +3198,7 @@ export const DoppelChat: Component<{
                     </li>
                   )}
                 </Show>
-                <Show when={sending() || busy()}>
+                <Show when={sending() || busyHere()}>
                   <li
                     class="doppel-row mt-3 flex items-end gap-1.5"
                     data-arrived=""
@@ -2409,50 +3215,71 @@ export const DoppelChat: Component<{
                       </span>
                     </span>
                     <span class="mb-2 min-w-0 truncate text-[12px] text-muted-foreground">
-                      {sending() || !busy() ? "answering…" : doppelActivityPhrase(busy()!)}
+                      {sending() || !busyHere() ? "answering…" : doppelActivityPhrase(busyHere()!)}
                     </span>
                   </li>
                 </Show>
               </ol>
 
-              {/* What "nothing needs you" covers, and what doppel could not see. */}
-              <Show when={pinned().length === 0}>
-                <div
-                  ref={(el) => {
-                    // Nothing waits: there is nothing further up to miss, so
-                    // showing this is seeing the project.
-                    if (!observer) saw(slug(), {});
-                    else {
-                      observed.set(el, { slug: slug() });
-                      observer.observe(el);
-                    }
-                  }}
-                  class="mt-4 space-y-0.5 pb-1"
-                  data-testid="doppel-empty"
+              {/* The one-time setup, until it ran: how much doppel does in
+                  each stage of the work. Older backends send no levels at
+                  all, and then nothing is asked. */}
+              <Show when={props.view.settings.lifecycle === null}>
+                <section
+                  class="mt-8 rounded-2xl border border-border-subtle px-5 py-4"
+                  aria-label="How much doppel takes off your hands"
+                  data-testid="doppel-setup"
                 >
-                  <Show when={paused()}>
-                    <Notice testId="doppel-paused">
-                      Paused for this project ·{" "}
-                      <button type="button" class={LINK} onClick={openDoppelSettings}>
-                        resume in settings
-                      </button>
-                    </Notice>
-                  </Show>
-                  <Show when={gettingToKnow()}>
-                    {(line) => (
-                      <div
-                        data-testid="doppel-getting-to-know"
-                        data-state={doppelHydration(v().knowledge).state}
-                      >
-                        <Notice>{line()}</Notice>
-                      </div>
-                    )}
-                  </Show>
-                  <Notice testId="doppel-receipt">{receipt().line}</Notice>
-                  <Show when={receipt().blind}>
-                    {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
-                  </Show>
-                </div>
+                  <h3 class="text-[15px] font-semibold">What should I take off your hands?</h3>
+                  <p class="mb-4 mt-0.5 text-[13px] text-muted-foreground">
+                    Your work, from a request to production. Set each stage once; I start from
+                    there.
+                  </p>
+                  <DoppelLifecycleSetup />
+                </section>
+              </Show>
+
+              {/* What "nothing needs you" covers, and what doppel could not see.
+                  Keyed by the project it is about, which seeing it marks. */}
+              <Show when={pinned().length === 0 && here()} keyed>
+                {(about) => (
+                  <div
+                    ref={(el) => {
+                      // Nothing waits: there is nothing further up to miss, so
+                      // showing this is seeing the project.
+                      if (!observer) saw(about, {});
+                      else {
+                        observed.set(el, { slug: about });
+                        observer.observe(el);
+                      }
+                    }}
+                    class="mt-4 space-y-0.5 pb-1"
+                    data-testid="doppel-empty"
+                  >
+                    <Show when={paused()}>
+                      <Notice testId="doppel-paused">
+                        Paused for this project ·{" "}
+                        <button type="button" class={LINK} onClick={openDoppelSettings}>
+                          resume in settings
+                        </button>
+                      </Notice>
+                    </Show>
+                    <Show when={gettingToKnow()}>
+                      {(line) => (
+                        <div
+                          data-testid="doppel-getting-to-know"
+                          data-state={doppelHydration(hereView().knowledge).state}
+                        >
+                          <Notice>{line()}</Notice>
+                        </div>
+                      )}
+                    </Show>
+                    <Notice testId="doppel-receipt">{receipt().line}</Notice>
+                    <Show when={receipt().blind}>
+                      {(line) => <Notice testId="doppel-blind">{line()}</Notice>}
+                    </Show>
+                  </div>
+                )}
               </Show>
             </div>
           </div>
@@ -2684,129 +3511,212 @@ export const DoppelChat: Component<{
         </footer>
       </div>
 
-      {/* doppel itself, beside the conversation: large and alive, what waits
-          for you, whom it speaks for, and what it does. */}
-      <Show when={wide()}>
-        <aside
-          class="flex w-[300px] shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
-          aria-label="About doppel"
-          data-testid="doppel-rail"
-        >
-          <div class="relative flex flex-col items-center px-6 pb-6 pt-9 text-center">
-            <SettingsButton class="absolute right-3 top-3" />
-            <div
-              class="text-foreground transition-opacity duration-300"
-              classList={{ "opacity-60": presence() === "paused" }}
-              data-testid="doppel-face"
-              data-presence={presence()}
-              aria-hidden="true"
+      {/* doppel itself, in the sidebar: large and alive, what waits for you,
+          whom it speaks for, and what it does. The portal's own box takes no
+          room, so the panel fills the sidebar's column. */}
+      <Show when={doppelRailHost()}>
+        {(host) => (
+          <Portal
+            mount={host()}
+            ref={(box: HTMLDivElement) => {
+              box.style.display = "contents";
+            }}
+          >
+            <aside
+              class="doppel-rail flex min-h-0 flex-1 flex-col overflow-y-auto"
+              aria-label="About doppel"
+              data-testid="doppel-rail"
             >
-              <DoppelFigure class="w-[176px]" stage depth={4} mood={faceMood()} reacts />
-            </div>
-            <p class="mt-3 flex items-center gap-2">
-              <span class="text-[26px] font-semibold leading-none tracking-[-0.02em] text-foreground">
-                doppel
-              </span>
-              <DoppelPreviewTag />
-            </p>
-            <p
-              class="mt-2 flex min-w-0 max-w-full items-center justify-center gap-1.5 text-[13px] text-muted-foreground"
-              aria-live="polite"
-            >
-              <span class="min-w-0 truncate" data-testid="doppel-status">
-                {statusLine()}
-              </span>
-              <Elapsed />
-            </p>
-          </div>
+              <div class="relative flex flex-col items-center px-6 pb-6 pt-9 text-center">
+                <SettingsButton class="absolute right-3 top-3" />
+                <div
+                  class="max-w-full text-foreground transition-opacity duration-300"
+                  classList={{ "opacity-60": presence() === "paused" }}
+                  data-testid="doppel-face"
+                  data-presence={presence()}
+                  aria-hidden="true"
+                >
+                  <DoppelFigure
+                    class="w-[176px] max-w-full"
+                    stage
+                    depth={4}
+                    mood={faceMood()}
+                    reacts
+                  />
+                </div>
+                <p class="mt-3 flex items-center gap-2">
+                  <span class="text-[26px] font-semibold leading-none tracking-[-0.02em] text-foreground">
+                    doppel
+                  </span>
+                  <DoppelPreviewTag />
+                </p>
+                <p
+                  class="mt-2 flex min-w-0 max-w-full items-center justify-center gap-1.5 text-[13px] text-muted-foreground"
+                  aria-live="polite"
+                >
+                  <span class="min-w-0 truncate" data-testid="doppel-status">
+                    {statusLine()}
+                  </span>
+                  <Elapsed />
+                </p>
+              </div>
 
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-needs">
-            <h3 class="flex items-center gap-2 text-[12.5px] font-medium text-muted-foreground">
-              Needs you
-              <Show when={pinned().length > 0}>
-                <span class="rounded-md bg-selected px-1.5 py-px text-[11px] tabular-nums text-foreground">
-                  {pinned().length}
-                </span>
+              <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-needs">
+                <h3 class="flex items-center gap-2 text-[12.5px] font-medium text-muted-foreground">
+                  Needs you
+                  <Show when={pinned().length > 0}>
+                    <span class="rounded-md bg-selected px-1.5 py-px text-[11px] tabular-nums text-foreground">
+                      {pinned().length}
+                    </span>
+                  </Show>
+                </h3>
+                <Show
+                  when={pinned().length > 0}
+                  fallback={
+                    <p class="mt-1.5 text-[13px] text-foreground-subtle">Nothing right now.</p>
+                  }
+                >
+                  <ul class="-mx-2 mt-1.5 space-y-px">
+                    <For each={pinned()}>
+                      {(r) => (
+                        <li>
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
+                            data-testid="doppel-needs-item"
+                            onClick={() => showRow(r.key)}
+                          >
+                            <span
+                              class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
+                              style={{ color: sourceOf(r.slug)?.project.color }}
+                              aria-hidden="true"
+                            >
+                              {sourceOf(r.slug)?.project.sigil}
+                            </span>
+                            <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                          </button>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </section>
+
+              {/* What doppel is doing for you right now, a click bringing it
+                  into view. Nothing here while it is quiet. */}
+              <Show when={working().length > 0}>
+                <section
+                  class="border-t border-border-subtle px-5 py-4"
+                  data-testid="doppel-working-on"
+                >
+                  <h3 class="text-[12.5px] font-medium text-muted-foreground">Working on</h3>
+                  <ul class="-mx-2 mt-1.5 space-y-px">
+                    <For each={working()}>
+                      {(r) => (
+                        <li>
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
+                            data-testid="doppel-working-item"
+                            onClick={() => showRow(r.key)}
+                          >
+                            <span
+                              class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
+                              style={{ color: sourceOf(r.slug)?.project.color }}
+                              aria-hidden="true"
+                            >
+                              {sourceOf(r.slug)?.project.sigil}
+                            </span>
+                            <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                          </button>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </section>
               </Show>
-            </h3>
-            <Show
-              when={pinned().length > 0}
-              fallback={<p class="mt-1.5 text-[13px] text-foreground-subtle">Nothing right now.</p>}
-            >
-              <ul class="-mx-2 mt-1.5 space-y-px">
-                <For each={pinned()}>
-                  {(r) => (
+
+              {/* The projects doppel speaks for. With more than one, a click
+                  shows that project alone, and again (or All projects) every
+                  project. */}
+              <section
+                class="border-t border-border-subtle px-5 py-4"
+                data-testid="doppel-projects"
+              >
+                <h3 class="text-[12.5px] font-medium text-muted-foreground">Projects</h3>
+                <ul class="-mx-2 mt-1.5 space-y-px">
+                  <Show when={multi()}>
                     <li>
                       <button
                         type="button"
-                        class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] leading-snug text-foreground hover:bg-hover focus-ring"
-                        data-testid="doppel-needs-item"
-                        onClick={() => showRow(r.key)}
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-foreground hover:bg-hover focus-ring"
+                        classList={{ "bg-selected": narrowed() === null }}
+                        aria-pressed={narrowed() === null}
+                        data-testid="doppel-project-all"
+                        onClick={() => showProject(null)}
                       >
-                        <span
-                          class="mt-px w-4 shrink-0 text-center font-mono font-semibold"
-                          style={{ color: sourceOf(r.slug)?.project.color }}
-                          aria-hidden="true"
-                        >
-                          {sourceOf(r.slug)?.project.sigil}
-                        </span>
-                        <span class="line-clamp-2 min-w-0 flex-1">{pinTitle(r)}</span>
+                        <span class="w-4 shrink-0" aria-hidden="true" />
+                        All projects
                       </button>
                     </li>
-                  )}
-                </For>
-              </ul>
-            </Show>
-          </section>
+                  </Show>
+                  <For each={sources()}>
+                    {(src) => (
+                      <li>
+                        <Dynamic
+                          component={multi() ? "button" : "div"}
+                          type={multi() ? "button" : undefined}
+                          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
+                          classList={{
+                            "hover:bg-hover focus-ring": multi(),
+                            "bg-selected": narrowed() === src.project.slug,
+                          }}
+                          aria-pressed={multi() ? narrowed() === src.project.slug : undefined}
+                          title={multi() ? `Show only ${src.project.name}` : undefined}
+                          data-testid="doppel-project"
+                          data-project={src.project.slug}
+                          onClick={
+                            multi()
+                              ? () =>
+                                  showProject(
+                                    narrowed() === src.project.slug ? null : src.project.slug,
+                                  )
+                              : undefined
+                          }
+                        >
+                          <Sigil project={src.project} />
+                          <span class="min-w-0 truncate text-foreground">{src.project.name}</span>
+                          <span class="ml-auto min-w-0 shrink truncate pl-2 text-[12px] text-muted-foreground">
+                            {doppelStatusLine(src.view)}
+                          </span>
+                        </Dynamic>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </section>
 
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-projects">
-            <h3 class="text-[12.5px] font-medium text-muted-foreground">Projects</h3>
-            <ul class="-mx-2 mt-1.5 space-y-px">
-              <For each={sources()}>
-                {(src) => (
-                  <li>
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] hover:bg-hover focus-ring"
-                      title={`Write to doppel about ${src.project.name}`}
-                      data-testid="doppel-project"
-                      data-project={src.project.slug}
-                      onClick={() => addressProject(src.project.slug)}
-                    >
-                      <span
-                        class="w-4 shrink-0 text-center font-mono font-semibold"
-                        style={{ color: src.project.color }}
-                        aria-hidden="true"
-                      >
-                        {src.project.sigil}
-                      </span>
-                      <span class="min-w-0 truncate text-foreground">{src.project.name}</span>
-                      <span class="ml-auto min-w-0 shrink truncate pl-2 text-[12px] text-muted-foreground">
-                        {doppelStatusLine(src.view)}
-                      </span>
-                    </button>
-                  </li>
-                )}
-              </For>
-            </ul>
-          </section>
-
-          <section class="border-t border-border-subtle px-5 py-4" data-testid="doppel-abilities">
-            <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
-            <dl class="mt-2.5 space-y-3">
-              <For each={DOPPEL_ABILITIES}>
-                {(a) => (
-                  <div>
-                    <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
-                    <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
-                      {a.how}
-                    </dd>
-                  </div>
-                )}
-              </For>
-            </dl>
-          </section>
-        </aside>
+              <section
+                class="border-t border-border-subtle px-5 py-4"
+                data-testid="doppel-abilities"
+              >
+                <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
+                <dl class="mt-2.5 space-y-3">
+                  <For each={DOPPEL_ABILITIES}>
+                    {(a) => (
+                      <div>
+                        <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
+                        <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
+                          {a.how}
+                        </dd>
+                      </div>
+                    )}
+                  </For>
+                </dl>
+              </section>
+            </aside>
+          </Portal>
+        )}
       </Show>
     </div>
   );

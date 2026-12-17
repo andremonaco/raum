@@ -209,8 +209,8 @@ pub struct DoppelItem {
     /// and [`Self::fix_destination`] was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_harness: Option<AgentKind>,
-    /// Where raum sends that fix's commit after the developer's Allow on its
-    /// push question, recorded when the fix started, without credentials. `None`: raum does not
+    /// Where raum sends that fix's commit (`commands/doppel/publish.rs`),
+    /// recorded when the fix started, without credentials. `None`: raum does not
     /// publish this fix (a click on a harness that cannot be kept from
     /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,6 +231,14 @@ pub struct DoppelItem {
     /// The commit raum pushed for that fix, last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_pushed: Option<String>,
+    /// What raum recorded about pushing that fix, before the push left raum
+    /// and after: under whose authority, and the exact repository,
+    /// destination, commit and pull request. Only a receipt of an automatic
+    /// push of exactly the commit at the pull request's head lets doppel
+    /// merge it on its own (`commands/doppel/publish.rs::merge_decision`).
+    /// `None`: not pushed, or pushed before receipts; never merged on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_push_receipt: Option<PushReceipt>,
     /// The developer said no to pushing a commit of this fix: no automatic
     /// attempt starts on it until they start one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -259,6 +267,24 @@ pub struct DoppelItem {
     /// own task is no verdict on what doppel raises.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_seq: Option<u64>,
+    /// Cards that joined this one because one change settles them all
+    /// ([`Ledger::join_cards`](super::Ledger::join_cards)): its fix, branch
+    /// and pull request take them along.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<JoinedCard>,
+    /// The card this one joined: closed, its work goes on there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_into: Option<String>,
+}
+
+/// A card that joined another, as its fix needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JoinedCard {
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    pub prompt: String,
 }
 
 /// Where in the software lifecycle something sits. doppel is meant to keep
@@ -319,6 +345,82 @@ pub struct FixPr {
     /// Its branch's head commit (`headRefOid`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// Its title, as GitHub has it: what the chat's receipt names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Lines it adds and removes, as GitHub counts them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    /// The paths it changes, as GitHub lists them: what decides whether
+    /// doppel may merge it on its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+/// Under whose authority raum pushed a fix's commit. The discriminants
+/// keep Unknown the narrowest even though serde requires it last.
+/// Only [`PushAuthority::Automatic`] lets doppel merge the fix's
+/// pull request on its own; an approval of one push is no approval to merge.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PushAuthority {
+    /// The developer's Allow on that fix's push question.
+    Owner = 1,
+    /// No question: the setup said to handle the fix's stage and nothing
+    /// about the fix asked first.
+    Automatic = 2,
+    /// Nobody can tell: raum found the commit on the remote without having
+    /// recorded first that it was about to push it. Also what an older build
+    /// reads a newer authority as.
+    #[default]
+    #[serde(other)]
+    Unknown = 0,
+}
+
+/// What raum records about pushing a fix's commit
+/// (`commands/doppel/publish.rs`). Written before the push leaves raum,
+/// confirmed once the remote shows the commit, and bound to the pull request
+/// once that is known. A publication a quit cut off resumes under the
+/// narrower of the authority it started with and the one it resumes under,
+/// never a broader one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PushReceipt {
+    pub authority: PushAuthority,
+    /// The card whose fix it is.
+    pub item_id: String,
+    /// `host/owner/repo` of the destination, lowercase; empty when its URL
+    /// names no such repository (a local path).
+    pub repository: String,
+    /// Where the commit goes: remote URL, branch and base.
+    pub destination: Destination,
+    /// The commit.
+    pub commit: String,
+    /// The remote showed `commit` on the branch after raum's push, or after
+    /// a push recorded here before a quit cut it off.
+    pub confirmed: bool,
+    /// The pull request raum opened, or found open, for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<u64>,
+    /// When this was last written.
+    pub at_ms: u64,
+}
+
+impl PushReceipt {
+    /// Whether this records exactly this push: the same card, destination
+    /// and commit.
+    #[must_use]
+    pub fn is_for(&self, item_id: &str, destination: &Destination, commit: &str) -> bool {
+        !item_id.is_empty()
+            && !commit.is_empty()
+            && self.item_id == item_id
+            && &self.destination == destination
+            && self.commit == commit
+    }
 }
 
 /// What changed about an item's pull request since it was last seen.
@@ -369,6 +471,33 @@ impl DoppelItem {
             d::WATCH_DEPENDENCIES => Stage::Plan,
             _ if self.kind == ItemKind::Next => Stage::Plan,
             _ => Stage::Build,
+        }
+    }
+
+    /// The stage of the developer's work it belongs to, as the setup names
+    /// them: what that stage's level lets doppel do about it on its own.
+    #[must_use]
+    pub fn work_stage(&self) -> crate::config::WorkStage {
+        use crate::config::WorkStage;
+        use crate::doppel as d;
+        match self.watch.as_deref().unwrap_or_default() {
+            d::WATCH_IDEAS | d::WATCH_ISSUES => WorkStage::Plan,
+            d::WATCH_PULL_REQUESTS => WorkStage::Review,
+            d::WATCH_CI => WorkStage::Test,
+            d::WATCH_DEPENDABOT_PRS
+            | d::WATCH_SECURITY_ALERTS
+            | d::WATCH_AUDIT
+            | d::WATCH_DEPENDENCIES
+            | d::WATCH_TIDY => WorkStage::Maintain,
+            d::WATCH_DEPLOYMENTS => WorkStage::Deploy,
+            d::WATCH_OPERATIONS | d::WATCH_LOGS => WorkStage::Operate,
+            _ => match self.stage() {
+                Stage::Ideate | Stage::Plan => WorkStage::Plan,
+                Stage::Build => WorkStage::Build,
+                Stage::Review => WorkStage::Review,
+                Stage::Ship => WorkStage::Release,
+                Stage::Operate => WorkStage::Operate,
+            },
         }
     }
 
@@ -978,6 +1107,23 @@ pub struct Ledger {
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<MergedPr>,
+    /// What doppel asked of each listed Dependabot pull request on its own
+    /// (a rebase, a re-run), by number, at its head.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub nudged: std::collections::BTreeMap<u64, crate::doppel::duty::maintain::Nudged>,
+    /// The pull request doppel opened to merge several Dependabot updates
+    /// together, while it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_group: Option<UpdateGroup>,
+    /// After a group failed its checks: at most this many updates go into
+    /// the next one, halved each time until one is merged alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_limit: Option<usize>,
+    /// Dependabot pull requests doppel leaves alone at these heads (by
+    /// number): already in a group it merged, or in one someone closed or
+    /// changed. A new head is a new update.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ungrouped: std::collections::BTreeMap<u64, String>,
     /// Where the project stands: commitments, focus, what was observed.
     #[serde(skip_serializing_if = "crate::doppel::situation::Situation::is_empty")]
     pub situation: crate::doppel::situation::Situation,
@@ -999,6 +1145,79 @@ pub struct MergedPr {
     pub url: String,
     pub title: String,
     pub at_ms: u64,
+    /// The pull request of doppel's own fix, not a Dependabot update.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix: bool,
+    /// The line that told the merge: its Undo is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_seq: Option<u64>,
+    /// It was reverted: by doppel on the developer's Undo, or by anyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverted: Option<Revert>,
+}
+
+/// The pull request that merges several Dependabot updates together. Its
+/// branch is made on GitHub from the default branch with each update's own
+/// commit merged in; nothing else is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateGroup {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub branch: String,
+    /// The commit GitHub has it at after the last update went in: the only
+    /// one doppel merges.
+    pub head_sha: String,
+    pub opened_ms: u64,
+    pub members: Vec<GroupMember>,
+    /// The repository allows merge commits: the group is merged with one,
+    /// which marks each update's own pull request merged too.
+    pub merge_commit: bool,
+}
+
+/// One Dependabot update in an [`UpdateGroup`], at the head it went in at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupMember {
+    pub number: u64,
+    pub title: String,
+    pub head_sha: String,
+}
+
+/// A revert of a merge doppel made by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Revert {
+    pub at_ms: u64,
+    /// The revert pull request doppel opened on the developer's Undo;
+    /// `None` when the revert was seen on the default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<RevertPr>,
+}
+
+/// The pull request that reverts a merge, opened on the developer's Undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RevertPr {
+    pub number: u64,
+    pub url: String,
+    /// The commit GitHub made for it: the only one doppel merges.
+    pub head_sha: String,
+    pub state: RevertState,
+}
+
+/// Where a revert pull request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RevertState {
+    /// Open: doppel merges it once its checks pass on its head.
+    #[default]
+    Open,
+    Merged,
+    /// Its checks failed, it was closed or changed by someone: the
+    /// developer's now.
+    Yours,
 }
 
 /// Something doppel learned about what this developer wants from it, in a
@@ -1328,6 +1547,10 @@ pub struct DoppelOp {
     /// ([`crate::doppel::look::fill_from_inputs`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
+    /// For a look's `escalate` with `fix`: other open cards the same change
+    /// settles. Code decides which may join ([`super::Ledger::join_cards`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1673,5 +1896,86 @@ mod tests {
             ..DoppelItem::default()
         };
         assert_eq!(serde_json::to_value(&item).unwrap()["fixWorktree"], "/wt");
+    }
+
+    /// A fix pushed before receipts has none, and nothing is written for
+    /// it; a receipt round-trips, names one push only, and an authority a
+    /// newer raum wrote reads as unknown, which never merges on its own.
+    #[test]
+    fn a_push_receipt_names_one_push_and_old_fixes_have_none() {
+        let old: DoppelItem =
+            serde_json::from_str(r#"{"id":"ab12cd","fixPushed":"0123abc"}"#).unwrap();
+        assert_eq!(old.fix_pushed.as_deref(), Some("0123abc"));
+        assert_eq!(old.fix_push_receipt, None);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("fixPushReceipt")
+                .is_none()
+        );
+
+        let dest = Destination {
+            url: "https://github.com/o/r.git".into(),
+            branch: "doppel/fix-ab12cd".into(),
+            base: "main".into(),
+        };
+        let receipt = PushReceipt {
+            authority: PushAuthority::Automatic,
+            item_id: "ab12cd".into(),
+            repository: "github.com/o/r".into(),
+            destination: dest.clone(),
+            commit: "0123abc".into(),
+            confirmed: true,
+            pull_request: Some(7),
+            at_ms: 5,
+        };
+        let item = DoppelItem {
+            fix_push_receipt: Some(receipt.clone()),
+            ..old
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["fixPushReceipt"]["authority"], "automatic");
+        assert_eq!(json["fixPushReceipt"]["pullRequest"], 7);
+        assert_eq!(
+            json["fixPushReceipt"]["destination"]["branch"],
+            "doppel/fix-ab12cd"
+        );
+        let back: DoppelItem = serde_json::from_value(json).unwrap();
+        assert_eq!(back.fix_push_receipt.as_ref(), Some(&receipt));
+
+        let newer: PushReceipt =
+            serde_json::from_str(r#"{"authority":"delegated","commit":"0123abc"}"#).unwrap();
+        assert_eq!(newer.authority, PushAuthority::Unknown);
+        assert_eq!(PushReceipt::default().authority, PushAuthority::Unknown);
+        assert!(PushAuthority::Unknown < PushAuthority::Owner);
+        assert!(PushAuthority::Owner < PushAuthority::Automatic);
+        assert_eq!(
+            PushAuthority::Automatic.min(PushAuthority::Owner),
+            PushAuthority::Owner
+        );
+
+        assert!(receipt.is_for("ab12cd", &dest, "0123abc"));
+        assert!(
+            !receipt.is_for("ab12cd", &dest, "4567def"),
+            "another commit"
+        );
+        assert!(!receipt.is_for("ff0000", &dest, "0123abc"), "another card");
+        let elsewhere = Destination {
+            branch: "doppel/other".into(),
+            ..dest.clone()
+        };
+        assert!(
+            !receipt.is_for("ab12cd", &elsewhere, "0123abc"),
+            "another branch"
+        );
+        let other_remote = Destination {
+            url: "https://github.com/o/fork.git".into(),
+            ..dest.clone()
+        };
+        assert!(
+            !receipt.is_for("ab12cd", &other_remote, "0123abc"),
+            "another remote"
+        );
+        assert!(!PushReceipt::default().is_for("", &Destination::default(), ""));
     }
 }

@@ -50,6 +50,7 @@ use raum_core::doppel::routines::parse_utc_offset;
 use raum_core::doppel::sources::{
     Feed, SourceState, SourceStatus, WATCH_OUTPUT_CHARS, WatchOutcome, builtin_source, watch_status,
 };
+use raum_core::doppel::workflow::{CiObservation, RunRef, SHARED_NAME, Seen, WorkflowRef};
 use raum_core::doppel::{
     Fact, FixPr, WATCH_AUDIT, WATCH_CI, WATCH_DEPENDABOT_PRS, WATCH_DEPLOYMENTS, WATCH_ISSUES,
     WATCH_PULL_REQUESTS, WATCH_SECURITY_ALERTS, redact_text,
@@ -61,6 +62,8 @@ use crate::commands::github::gh;
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod workflow_tests;
 
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Ceiling on one run of a probe or a custom watch.
@@ -91,6 +94,9 @@ pub struct DependabotPr {
     pub created_ms: u64,
     pub conflicting: bool,
     pub failing: Vec<FailingCheck>,
+    /// Every commit on it was written by Dependabot: nobody else touched
+    /// it. False when its commits could not be read.
+    pub bot_only: bool,
 }
 
 impl DependabotPr {
@@ -134,12 +140,21 @@ pub struct WatchReport {
     /// nothing they left out reads as gone.
     pub capped: Vec<String>,
     pub dependabot: Vec<DependabotPr>,
+    /// Dependabot pull requests doppel asked something of (a rebase, a
+    /// re-run) after `dependabot` was read: what is listed for them is
+    /// from before the ask, so maintain's sync leaves them for next beat.
+    pub asked: Vec<u64>,
     /// The open Dependabot alerts read, every severity: what maintain's
     /// sync reads (`duties::maintain`).
     pub alerts: Vec<AlertRow>,
     /// The open issues, one row each, when the issues watch ran: what
     /// respond's sync reads (`duties::respond`).
     pub issues: Vec<IssueRow>,
+    /// What the CI watch read about each workflow's newest finished run on
+    /// the default branch, by repository, workflow and run id, when it ran
+    /// and GitHub said: what learned responsibilities bind an incident to
+    /// (`workflow::observe`). Ids and names only, never a log.
+    pub ci: Option<CiObservation>,
 }
 
 impl WatchReport {
@@ -169,6 +184,9 @@ impl WatchReport {
         self.dependabot.extend(polled.dependabot);
         self.alerts.extend(polled.alerts);
         self.issues.extend(polled.issues);
+        if polled.ci.is_some() {
+            self.ci = polled.ci;
+        }
     }
 }
 
@@ -188,6 +206,8 @@ struct Polled {
     /// It found more than it reports (past [`MAX_FACTS_PER_WATCH`]): only
     /// the keys it returned are judged.
     capped: bool,
+    /// The CI watch's identities of what it read ([`WatchReport::ci`]).
+    ci: Option<CiObservation>,
 }
 
 impl Polled {
@@ -313,7 +333,7 @@ pub async fn fix_prs(
     answered.then_some(prs)
 }
 
-const FIX_PR_FIELDS: &str = "number,url,state,headRefName,headRefOid,mergeCommit,statusCheckRollup";
+const FIX_PR_FIELDS: &str = "number,url,state,title,additions,deletions,files,headRefName,headRefOid,mergeCommit,statusCheckRollup";
 
 /// The newest pull request on exactly `branch` in a `gh pr list --head`
 /// answer (newest first). Older ones on the same branch — an earlier
@@ -353,6 +373,19 @@ pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> 
                     head_sha: Some(str_at(pr, &["headRefOid"]))
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
+                    title: Some(str_at(pr, &["title"]))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    additions: pr.get("additions").and_then(Value::as_u64),
+                    deletions: pr.get("deletions").and_then(Value::as_u64),
+                    files: pr
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|f| str_at(f, &["path"]).to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
                 },
             ))
         })
@@ -414,7 +447,7 @@ async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
             "30",
             "--json",
             "number,title,url,headRefOid,headRefName,createdAt,mergeable,isDraft,\
-             statusCheckRollup",
+             statusCheckRollup,commits",
         ],
     )
     .await;
@@ -452,37 +485,54 @@ fn security_alerts_polled(json: &Value) -> Polled {
 }
 
 async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
-    let branch = gh::run(
+    let repo = gh::run(
         root,
         &[
             "repo",
             "view",
             "--json",
-            "defaultBranchRef",
-            "-q",
-            ".defaultBranchRef.name",
+            "defaultBranchRef,id,nameWithOwner",
         ],
     )
     .await;
-    let branch = gh_ok(branch)?.stdout.trim().to_string();
+    let repo = gh_json(repo)?;
+    let branch = str_at(&repo, &["defaultBranchRef", "name"])
+        .trim()
+        .to_string();
     if branch.is_empty() {
         return Err("the repository has no default branch on GitHub".to_string());
     }
-    let out = gh::run(
-        root,
-        &[
-            "run",
-            "list",
-            "--branch",
-            &branch,
-            "--limit",
-            CI_RUNS_LISTED,
-            "--json",
-            "workflowName,status,conclusion,url,headSha",
-        ],
-    )
-    .await;
-    let runs = gh_json(out)?;
+    let list = |fields: &'static str| {
+        let branch = branch.clone();
+        async move {
+            gh::run(
+                root,
+                &[
+                    "run",
+                    "list",
+                    "--branch",
+                    &branch,
+                    "--limit",
+                    CI_RUNS_LISTED,
+                    "--json",
+                    fields,
+                ],
+            )
+            .await
+        }
+    };
+    // With the ids learned responsibilities bind to; a `gh` too old to
+    // know one of them still gets the plain list, without identities.
+    let (runs, ci) = match gh_json(list(CI_RUN_FIELDS).await) {
+        Ok(runs) => {
+            let observed = parse_ci_observation(&repo, &runs, &branch);
+            (runs, Some(observed))
+        }
+        Err(e) if e.to_ascii_lowercase().contains("unknown json field") => {
+            (gh_json(list(CI_RUN_FIELDS_PLAIN).await)?, None)
+        }
+        Err(e) => return Err(e),
+    };
     let mut facts = parse_ci_runs(&runs, &branch);
     // A workflow with no finished run in the window (a nightly one in a
     // busy repository) is unknown: its last failure stands.
@@ -500,7 +550,7 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
                 "--limit",
                 "20",
                 "--json",
-                "workflowName,status,conclusion,url,headSha",
+                CI_RUN_FIELDS_PLAIN,
             ],
         )
         .await;
@@ -514,8 +564,100 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
     Ok(Some(Polled {
         judged: Some(judged),
         facts,
+        ci,
         ..Polled::default()
     }))
+}
+
+/// What `gh run list` is asked for on the default branch: what the facts
+/// read, and the ids of the repository's workflow and run (`databaseId`
+/// stays the same across a rerun), the branch it ran on and what started
+/// it.
+const CI_RUN_FIELDS: &str =
+    "workflowName,status,conclusion,url,headSha,databaseId,workflowDatabaseId,headBranch,event";
+/// What the facts alone read.
+const CI_RUN_FIELDS_PLAIN: &str = "workflowName,status,conclusion,url,headSha";
+
+/// Why a workflow's run cannot be told apart, for the owner.
+const NO_IDS: &str = "GitHub did not say which workflow or run this is";
+const NO_REPO: &str = "GitHub did not say which repository this is";
+const OTHER_BRANCH: &str = "its newest run was not a push to the default branch";
+
+/// Per default-branch workflow key, what its newest finished run is, by
+/// id: the same run `parse_ci_runs` reads. Two workflows sharing one name
+/// (two files, or one renamed onto another's name) are ambiguous, and so is
+/// a run of a pull request whose branch has the default branch's name, or
+/// one GitHub gave no ids for. A workflow with no finished run in the
+/// window is absent: unknown, not passing.
+pub fn parse_ci_observation(repo: &Value, runs: &Value, branch: &str) -> CiObservation {
+    let repo_id = str_at(repo, &["id"]).trim().to_string();
+    let name = str_at(repo, &["nameWithOwner"]).trim().to_string();
+    let rows: Vec<&Value> = runs.as_array().into_iter().flatten().collect();
+    let mut workflows = std::collections::BTreeMap::new();
+    for run in &rows {
+        let workflow = str_at(run, &["workflowName"]);
+        let key = branch_key(workflow);
+        if workflow.is_empty()
+            || workflows.contains_key(&key)
+            || str_at(run, &["status"]) != "completed"
+        {
+            continue;
+        }
+        let ambiguous = |why: &str| Seen::Ambiguous {
+            why: why.to_string(),
+        };
+        let ids: std::collections::BTreeSet<u64> = rows
+            .iter()
+            .filter(|r| str_at(r, &["workflowName"]) == workflow)
+            .filter_map(|r| r.get("workflowDatabaseId").and_then(Value::as_u64))
+            .filter(|id| *id != 0)
+            .collect();
+        let workflow_id = run
+            .get("workflowDatabaseId")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let run_id = run.get("databaseId").and_then(Value::as_u64).unwrap_or(0);
+        let head_branch = str_at(run, &["headBranch"]);
+        let event = str_at(run, &["event"]);
+        let seen = if repo_id.is_empty() {
+            ambiguous(NO_REPO)
+        } else if ids.len() > 1 {
+            ambiguous(SHARED_NAME)
+        } else if workflow_id == 0 || run_id == 0 {
+            ambiguous(NO_IDS)
+        } else if (!head_branch.is_empty() && head_branch != branch)
+            || event.starts_with("pull_request")
+        {
+            ambiguous(OTHER_BRANCH)
+        } else {
+            Seen::Run {
+                workflow: WorkflowRef {
+                    repo_id: repo_id.clone(),
+                    repo: name.clone(),
+                    workflow_id,
+                    workflow: workflow.to_string(),
+                    branch: branch.to_string(),
+                },
+                run: RunRef {
+                    run_id,
+                    head_sha: str_at(run, &["headSha"]).to_string(),
+                    url: str_at(run, &["url"]).to_string(),
+                    event: event.to_string(),
+                },
+                failing: matches!(
+                    str_at(run, &["conclusion"]),
+                    "failure" | "timed_out" | "startup_failure"
+                ),
+            }
+        };
+        workflows.insert(key, seen);
+    }
+    CiObservation {
+        repo_id,
+        repo: name,
+        default_branch: branch.to_string(),
+        workflows,
+    }
 }
 
 /// The newest published release's tag (not a draft or a prerelease).
@@ -1024,12 +1166,38 @@ pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
                     .unwrap_or(0),
                 conflicting: str_at(pr, &["mergeable"]) == "CONFLICTING",
                 failing: failing_checks(checks),
+                bot_only: written_by_dependabot(pr.get("commits")),
             })
         })
         .collect()
 }
 
-fn rollup(rollup: Option<&Value>) -> Checks {
+/// Every commit in `commits` (`gh pr list --json commits`) has Dependabot
+/// as its only author. None listed is not "only the bot".
+fn written_by_dependabot(commits: Option<&Value>) -> bool {
+    let is_bot = |author: &Value| {
+        str_at(author, &["login"]) == "dependabot[bot]"
+            || str_at(author, &["name"]) == "dependabot[bot]"
+            || str_at(author, &["email"]).ends_with("+dependabot[bot]@users.noreply.github.com")
+    };
+    let mut commits = commits
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .peekable();
+    commits.peek().is_some()
+        && commits.all(|commit| {
+            let mut authors = commit
+                .get("authors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .peekable();
+            authors.peek().is_some() && authors.all(is_bot)
+        })
+}
+
+pub(crate) fn rollup(rollup: Option<&Value>) -> Checks {
     rollup_checks(check_items(rollup))
 }
 
@@ -1067,18 +1235,20 @@ fn check_failed(item: &Value) -> bool {
     )
 }
 
+/// Green needs at least one check that passed: a PR whose checks were all
+/// skipped or neutral proved nothing, so it counts as having none.
 fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
-    let mut any = false;
+    let mut passed = false;
     let mut pending = false;
     for item in items {
-        any = true;
         // CheckRun: status + conclusion. StatusContext: state.
         let verdict = match str_at(item, &["conclusion"]) {
             "" => str_at(item, &["state"]),
             c => c,
         };
         match verdict {
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "SUCCESS" => passed = true,
+            "NEUTRAL" | "SKIPPED" => {}
             "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
             | "STARTUP_FAILURE" => return Checks::Red,
             _ => pending = true,
@@ -1086,7 +1256,7 @@ fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
     }
     if pending {
         Checks::Pending
-    } else if any {
+    } else if passed {
         Checks::Green
     } else {
         Checks::None
@@ -1479,14 +1649,17 @@ pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
 }
 
 fn mergeable_dependabot_bump(pr: &DependabotPr, policy: DependabotMerge) -> bool {
-    !pr.draft
-        && pr.mergeable
-        && !pr.head_sha.is_empty()
-        && matches!(
-            (policy, bump_of(&pr.title)),
-            (DependabotMerge::Patch, Some(Bump::Patch))
-                | (DependabotMerge::Minor, Some(Bump::Patch | Bump::Minor))
-        )
+    !pr.draft && pr.mergeable && !pr.head_sha.is_empty() && in_merge_range(pr, policy)
+}
+
+/// Its version bump is one doppel may merge under `policy`, whatever its
+/// checks and conflicts say now.
+pub fn in_merge_range(pr: &DependabotPr, policy: DependabotMerge) -> bool {
+    matches!(
+        (policy, bump_of(&pr.title)),
+        (DependabotMerge::Patch, Some(Bump::Patch))
+            | (DependabotMerge::Minor, Some(Bump::Patch | Bump::Minor))
+    )
 }
 
 #[cfg(test)]
@@ -1507,7 +1680,31 @@ mod tests {
             created_ms: 0,
             conflicting: false,
             failing: Vec::new(),
+            bot_only: true,
         }
+    }
+
+    #[test]
+    fn an_update_counts_as_the_bots_only_while_nobody_else_wrote_a_commit() {
+        let listed = |commits: Value| {
+            parse_dependabot_prs(&json!([{ "number": 4, "commits": commits }]))[0].bot_only
+        };
+        let bot = json!({ "authors": [{
+            "login": "",
+            "name": "dependabot[bot]",
+            "email": "49699333+dependabot[bot]@users.noreply.github.com"
+        }]});
+        let person =
+            json!({ "authors": [{ "login": "alice", "name": "Alice", "email": "a@x.test" }]});
+        assert!(listed(json!([bot.clone(), bot.clone()])));
+        assert!(!listed(json!([bot.clone(), person.clone()])));
+        assert!(!listed(
+            json!([{ "authors": [bot["authors"][0].clone(), person["authors"][0].clone()] }])
+        ));
+        // Unread is not the bot's.
+        assert!(!listed(json!([])));
+        assert!(!listed(json!([{ "authors": [] }])));
+        assert!(!parse_dependabot_prs(&json!([{ "number": 4 }]))[0].bot_only);
     }
 
     #[test]
@@ -1605,6 +1802,31 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_pull_request_keeps_its_title_and_size_for_the_receipt() {
+        let json = json!([
+            {"number": 93, "url": "u93", "state": "MERGED",
+             "title": "ci: pass hook ids to the new prek action",
+             "additions": 3, "deletions": 2,
+             "headRefName": "doppel/fix-hooks-0001-ab12cd", "statusCheckRollup": []},
+            // An older gh, or a field it left out: nothing is made up.
+            {"number": 94, "url": "u94", "state": "OPEN", "title": "",
+             "headRefName": "doppel/fix-lint-0001-cd34ef", "statusCheckRollup": []},
+        ]);
+        let prs = parse_fix_prs(&json, &[]);
+        let receipt = |pr: &FixPr| (pr.title.clone(), pr.additions, pr.deletions);
+        assert_eq!(
+            receipt(&prs[0].1),
+            (
+                Some("ci: pass hook ids to the new prek action".to_string()),
+                Some(3),
+                Some(2)
+            )
+        );
+        assert_eq!(receipt(&prs[1].1), (None, None, None));
+        assert!(FIX_PR_FIELDS.contains("title,additions,deletions"));
+    }
+
+    #[test]
     fn a_fix_branch_is_judged_by_its_newest_pull_request() {
         // `gh pr list --head <branch>`, newest first: a second attempt's
         // open PR, then the first attempt's closed one.
@@ -1641,6 +1863,14 @@ mod tests {
                 { "status": "COMPLETED", "conclusion": "FAILURE" } ] },
             { "number": 4, "title": "t", "url": "u4", "mergeable": "MERGEABLE",
               "statusCheckRollup": [] },
+            { "number": 5, "title": "t", "url": "u5", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SKIPPED" },
+                { "status": "COMPLETED", "conclusion": "NEUTRAL" } ] },
+            { "number": 6, "title": "t", "url": "u6", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SKIPPED" },
+                { "status": "COMPLETED", "conclusion": "SUCCESS" } ] },
             { "title": "no number" }
         ]);
         let prs = parse_dependabot_prs(&json);
@@ -1654,9 +1884,12 @@ mod tests {
                 (2, Checks::Pending, false),
                 (3, Checks::Red, true),
                 (4, Checks::None, true),
+                // Only skipped and neutral checks: nothing passed.
+                (5, Checks::None, true),
+                (6, Checks::Green, true),
             ]
         );
-        let fact = dependabot_fact(&prs).unwrap();
+        let fact = dependabot_fact(&prs[..4]).unwrap();
         assert_eq!(fact.key, "dependabot_prs:open");
         assert_eq!(
             fact.summary,

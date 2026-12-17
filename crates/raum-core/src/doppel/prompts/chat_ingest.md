@@ -25,10 +25,16 @@ Only their own words count: text they paste or quote (a log, an issue, an email,
 | `unrule` | they want one of the standing instructions above dropped. `id`: its id. |
 
 <!-- op.task -->
-| `task` | they ask for a piece of work in this project ("look into the slow build", "fix the typo in the README"). `title`: imperative, under 70 characters. `why`: one sentence, in their words where possible. `prompt`: what a coding agent should do, self-contained. `mode`: `research` when they ask to look into or diagnose it, `fix` when they ask to change or fix it. |
+| `task` | they ask for a piece of work in this project ("look into the slow build", "fix the typo in the README"). `title`: imperative, under 70 characters. `why`: one sentence, in their words where possible. `prompt`: what a coding agent should do, self-contained. `mode`: `research` when they ask to look into or diagnose it, `fix` when they ask to change or fix it. `kind`: `all` only when they say it is for every one of their projects. |
+
+<!-- op.updates -->
+| `updates` | they ask you to take care of dependency updates now: Dependabot pull requests, outdated or vulnerable packages ("handle the Dependabot PRs", "get the dependency updates green"). Use this, not `task`, for that work. `mode`: `research` when they only want them looked into, else `fix`. `kind`: `all` only when they say it is for every one of their projects. |
 
 <!-- op.ask -->
 | `ask` | they want doppel to ask before doing something on its own again, or to stop using the web in what it starts on its own. `mode`: `research` (investigations), `fix` (fixes), `observe` (health checks) or `web` (searching and reading the web on its own). |
+
+<!-- op.stage -->
+| `stage` | they say how much you should do in one stage of their work from now on ("handle releases", "just tell me about deploys", "get dependency updates ready, I'll merge them"). `mode`: the stage: `plan` (issues, requests), `build` (what their sessions leave), `review` (pull requests waiting on someone), `test` (checks, CI), `release` (versions, changelogs, tags), `deploy`, `operate` (production, errors, logs) or `maintain` (dependencies, security alerts). `kind`: `tell` (only tell them), `prepare` (get it ready, they decide), `handle` (do it up to the pull request, they merge) or `merge` (also merge it once its checks pass). Use this, not `ask`, when they name a stage. |
 
 <!-- op.verdict -->
 | `verdict` | only when they answer a doppel message above. `kind`: `agreed`, `wrong` (it is not true), `not_wanted` (true, but not worth raising), `already_handled` (done or being done elsewhere) or `corrected` (partly right; their correction in `note`). |

@@ -84,6 +84,7 @@ pub(super) fn situation_view(
     duties: &[Duty],
     now_ms: u64,
     offset_min: i32,
+    extra: Vec<raum_core::doppel::select::Candidate>,
 ) -> SituationView {
     let situation = &ledger.situation;
     SituationView {
@@ -93,7 +94,7 @@ pub(super) fn situation_view(
         outside: situation.inventory.outside.filter(|o| o.people > 0),
         blind: situation.inventory.blind.clone(),
         next: pick::understood_only(
-            pick::rank(ledger, cfg, duties, now_ms, offset_min),
+            pick::rank(ledger, cfg, duties, now_ms, offset_min, extra),
             ledger.understanding.ready(),
         )
         .into_iter()
@@ -137,6 +138,7 @@ fn picture(
     duties: &[Duty],
     now: u64,
     offset_min: i32,
+    extra: Vec<raum_core::doppel::select::Candidate>,
 ) -> ProjectPicture {
     let owed = owed(duties);
     let week_ago = now.saturating_sub(SETTLED_SHOWN_MS);
@@ -167,7 +169,7 @@ fn picture(
         settled: settled.into_iter().map(view_of).collect(),
         checked_at_ms: ledger.checked_at_ms.clone(),
         blind: ledger.blind.clone(),
-        situation: situation_view(ledger, cfg, duties, now, offset_min),
+        situation: situation_view(ledger, cfg, duties, now, offset_min, extra),
     }
 }
 
@@ -193,13 +195,15 @@ pub fn doppel_project_picture(
         &project_slug,
         DutyFilter::ClosedSince(now.saturating_sub(SETTLED_SHOWN_MS)),
     ));
+    let offset_min = watch::local_utc_offset() / 60;
     picture(
         &project_slug,
         &ledger,
         &cfg,
         &duties,
         now,
-        watch::local_utc_offset() / 60,
+        offset_min,
+        pick::additional(store, &project_slug, now, offset_min),
     )
 }
 

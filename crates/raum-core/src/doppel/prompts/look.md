@@ -38,7 +38,7 @@ Answer with `ops`: the changes to the ledger that what is under "To decide" call
 | `verify` for a check | When you are later shown the CI runs for a check's commit, say which run covers the check, or that none does. Never call a check settled without a run you can name; if nothing covers it after a day, the developer is told once. Needs, for each check under "Checks and their CI runs": `id` (the check's id, `d…`), `kind` `covered` with `note` the run's number, or `kind` `none`. |
 
 <!-- ops.escalate -->
-| `escalate` | hand an open card to a stronger agent, at most one a look and only for something that matters. Needs `id` and `mode` ({escalate}); `mode` may also go on an `add`. `research` is a read-only investigation of something broken (a failing check or deployment, an error in production, a vulnerability that may be reachable), not a way to look things up; its report is attached to the card.{fix} |
+| `escalate` | hand an open card to a stronger agent, at most one a look and only for something that matters. Needs `id` and `mode` ({escalate}); `mode` may also go on an `add`. `research` is a read-only investigation of something broken (a failing check or deployment, an error in production, a vulnerability that may be reachable), not a way to look things up; its report is attached to the card.{fix} When other open cards are the same problem (one cause, the same code), name them in `with`: they join this card, and one investigation or one fix and its pull request settle them all. Leave `with` null for cards that only look alike. |
 
 <!-- ops.escalate.fix -->
  `fix` means an agent changes code in its own worktree and opens a pull request: only for a well-understood, self-contained change.

@@ -10,6 +10,14 @@
  * (`doppel-project.tsx`); what doppel knows about a project is in that
  * project's own settings. Everything else, what to watch, what to leave
  * alone, how to behave, the user writes to doppel in the chat.
+ *
+ * **Review setup** opens doppel's setup (`doppel-lifecycle.tsx`) from what
+ * is saved, for every project or one, and saves only a reviewed change;
+ * what it saved stays listed under the button until the setup opens again.
+ * Switching doppel on for the first time, before the setup ever ran (no
+ * levels in the preferences), goes through the same setup: the switch stays
+ * a draft until its confirmation switches doppel on with it, and Cancel
+ * leaves doppel off.
  */
 
 import { type Component, Show, createSignal, onMount } from "solid-js";
@@ -21,10 +29,15 @@ import {
   allDoppelViews,
   configureDoppel,
   getDoppelPreferences,
+  resetDoppel,
   setDoppelEnabled,
+  takeFreshDoppelSetup,
 } from "../../lib/doppel";
-import type { BillingInfo } from "../../lib/usage";
+import type { DoppelSetupReceipt } from "../../lib/doppelPolicy";
+import { doppelBilling } from "../../lib/doppelSetup";
+import { projectStore } from "../../stores/projectStore";
 import { initUsage, usageReport } from "../../stores/usageStore";
+import { DoppelLifecycleSetup, DoppelSetupSaved } from "../doppel-lifecycle";
 import { DoppelDisclaimer, DoppelPreviewTag } from "../doppel-parts";
 import { HARNESS_ICONS } from "../icons";
 import { Button } from "../ui/button";
@@ -42,34 +55,36 @@ const BACKENDS: SelectOption<Backend>[] = [
     return { value: kind, label: kindDisplayLabel(kind), icon: () => <Icon mono /> };
   }),
 ];
-/** How the harness is paid for, which decides what a budget is counted in.
- *  `unknown`: raum could not tell, so both budgets are offered. */
-type Billing = "plan" | "api" | "unknown";
-
-function billingOf(kind: AgentKind | null, info: BillingInfo | undefined): Billing {
-  switch (info?.mode) {
-    case "subscription":
-    case "credits":
-      return "plan";
-    case "api":
-      return "api";
-    default:
-      // OpenCode mixes providers and records each message's cost itself.
-      return kind === "opencode" ? "api" : "unknown";
-  }
-}
-
 const MAX_U32 = 0xffffffff;
 
 export const DoppelSection: Component = () => {
   const [preferences, setPreferences] = createSignal<DoppelPreferences>();
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // The setup, open: to switch doppel on the first time, or to review it.
+  const [setup, setSetup] = createSignal<"enable" | "review" | null>(
+    takeFreshDoppelSetup() ? "enable" : null,
+  );
+  const [confirmReset, setConfirmReset] = createSignal(false);
+  const [resetError, setResetError] = createSignal("");
+  const reset = async () => {
+    if (saving()) return;
+    setSaving(true);
+    setResetError("");
+    try {
+      await resetDoppel();
+    } catch (e) {
+      setResetError(`Could not reset doppel. ${String(e)}`);
+      setSaving(false);
+    }
+  };
+  // What the last confirmed setup saved, until the setup opens again.
+  const [saved, setSaved] = createSignal<DoppelSetupReceipt | null>(null);
 
   const load = async () => {
     setError(null);
     try {
-      const loaded = await getDoppelPreferences();
+      const loaded: DoppelPreferences = await getDoppelPreferences();
       setPreferences(loaded);
     } catch (e) {
       setError(`Could not load doppel settings. ${String(e)}`);
@@ -80,6 +95,33 @@ export const DoppelSection: Component = () => {
     // How each harness is paid for comes with the usage report.
     void initUsage();
   });
+
+  /** The setup ran: the levels are saved. The switch shows only once the
+   *  preferences are read, so this is known before it can be flipped. */
+  const setupRan = () => preferences()?.lifecycle != null;
+
+  const switchOn = (enabled: boolean) => {
+    if (enabled && !setupRan()) {
+      openSetup("enable");
+      return;
+    }
+    if (!enabled && setup() === "enable") {
+      setSetup(null);
+      return;
+    }
+    void save({ enabled });
+  };
+  const openSetup = (mode: "enable" | "review") => {
+    setSaved(null);
+    setSetup(mode);
+  };
+  const setupSaved = (receipt: DoppelSetupReceipt) => {
+    setSaved(receipt);
+    setSetup(null);
+    void load();
+  };
+  const projects = () =>
+    projectStore.items.filter((p) => !p.hidden).map((p) => ({ slug: p.slug, name: p.name }));
 
   const save = async (patch: DoppelPreferencesPatch | { enabled: boolean }) => {
     const previous = preferences();
@@ -134,7 +176,7 @@ export const DoppelSection: Component = () => {
           const harness = () => cfg().harness ?? runningOn();
           const billingInfo = () =>
             usageReport()?.harnesses.find((h) => h.kind === harness())?.billing;
-          const billing = () => billingOf(harness(), billingInfo());
+          const billing = () => doppelBilling(harness(), billingInfo());
           // A dollar budget that is set stays in sight on a plan, too: hidden,
           // it would keep holding doppel back unseen.
           const showsDollars = () => billing() !== "plan" || cfg().daily_budget_cents > 0;
@@ -150,10 +192,14 @@ export const DoppelSection: Component = () => {
                 <div class="settings-list">
                   <ToggleRow
                     label="Enable doppel"
-                    description="Watches your projects in the background while raum is open."
-                    checked={cfg().enabled}
+                    description={
+                      setup() === "enable"
+                        ? "Confirm the setup below to switch it on. Until then it stays off."
+                        : "Watches your projects in the background while raum is open."
+                    }
+                    checked={cfg().enabled || setup() === "enable"}
                     disabled={saving()}
-                    onChange={(enabled) => void save({ enabled })}
+                    onChange={switchOn}
                   />
                   <div class="settings-row">
                     <DoppelDisclaimer class="settings-description text-foreground" />
@@ -166,6 +212,50 @@ export const DoppelSection: Component = () => {
                     onChange={(banners) => void save({ banners })}
                   />
                 </div>
+              </SettingsPanel>
+              <SettingsPanel title="Setup">
+                <Show
+                  when={setup()}
+                  fallback={
+                    <div class="settings-list">
+                      <div class="settings-row">
+                        <span>
+                          <span class="block settings-row-title">How much doppel does</span>
+                          <span class="settings-description mt-0.5 block">
+                            Each stage of your work, what it may do on its own, and what each
+                            project allows. Nothing changes until you confirm a review.
+                          </span>
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => openSetup("review")}
+                          data-testid="doppel-review-setup"
+                        >
+                          Review setup
+                        </Button>
+                      </div>
+                      <Show when={saved()}>
+                        {(receipt) => (
+                          <div class="settings-row settings-description">
+                            <DoppelSetupSaved receipt={receipt()} />
+                          </div>
+                        )}
+                      </Show>
+                    </div>
+                  }
+                >
+                  {(mode) => (
+                    <div class="px-3.5 py-3" data-testid="doppel-settings-setup">
+                      <DoppelLifecycleSetup
+                        enable={mode() === "enable"}
+                        projects={mode() === "enable" ? undefined : projects()}
+                        onSaved={setupSaved}
+                        onCancel={() => setSetup(null)}
+                      />
+                    </div>
+                  )}
+                </Show>
               </SettingsPanel>
               <SettingsPanel title="Backend">
                 <div class="settings-list">
@@ -212,6 +302,62 @@ export const DoppelSection: Component = () => {
                 </div>
               </SettingsPanel>
               <DoppelProjectsPanel />
+              <SettingsPanel title="Start over">
+                <div class="settings-list">
+                  <div class="settings-row">
+                    <p class="settings-description">
+                      Reset doppel for every project in this profile and run setup again.
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={saving() || confirmReset()}
+                      onClick={() => {
+                        setResetError("");
+                        setConfirmReset(true);
+                      }}
+                    >
+                      Reset doppel…
+                    </Button>
+                  </div>
+                  <Show when={confirmReset()}>
+                    <div class="flex flex-col gap-3 p-3" role="group" aria-label="Confirm reset">
+                      <p class="text-xs">
+                        This permanently deletes doppel’s chats, memory, jobs, permissions, budgets
+                        and project settings. You’ll lose its history and undo actions. Your files,
+                        worktrees, terminal sessions and changes already made on GitHub stay as they
+                        are.
+                      </p>
+                      <p class="text-xs">
+                        raum will restart and open setup. doppel stays off until you confirm setup.
+                      </p>
+                      <Show when={resetError()}>
+                        <p role="alert" class="text-xs text-destructive">
+                          {resetError()}
+                        </p>
+                      </Show>
+                      <div class="flex justify-end gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={saving()}
+                          onClick={() => setConfirmReset(false)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={saving()}
+                          onClick={() => void reset()}
+                        >
+                          Reset and restart raum
+                        </Button>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              </SettingsPanel>
             </>
           );
         }}

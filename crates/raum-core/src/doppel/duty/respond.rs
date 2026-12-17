@@ -408,29 +408,6 @@ pub fn room(live: &[Duty]) -> usize {
     MAX_LIVE.saturating_sub(open)
 }
 
-/// Open issues of others from before following began: not followed, only
-/// counted.
-#[must_use]
-pub fn backlog(rows: &[IssueRow], since_ms: u64, viewer: &str) -> usize {
-    rows.iter()
-        .filter(|r| r.author != viewer && r.updated_ms <= since_ms)
-        .count()
-}
-
-/// The line that says how many are not followed.
-#[must_use]
-pub fn backlog_line(count: usize) -> String {
-    if count == 1 {
-        "1 older open issue is not followed (opened before doppel started following issues)."
-            .to_string()
-    } else {
-        format!(
-            "{count} older open issues are not followed (opened before doppel started following \
-             issues)."
-        )
-    }
-}
-
 /// A duty for `view` when it waits for the project since following began:
 /// open, not the viewer's own, its last word from outside.
 #[must_use]

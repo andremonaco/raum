@@ -3,7 +3,7 @@
 //! reads and writes.
 
 use super::*;
-use crate::doppel::effects::{SaidVerdict, VerdictKind};
+use crate::doppel::effects::{ProjectRef, SaidVerdict, VerdictKind};
 use crate::doppel::model::{EscalationMode, IngestState, WorkKind};
 use crate::doppel::trust::Capability;
 
@@ -628,6 +628,29 @@ fn every_kind() -> Vec<Effect> {
             prompt: "Check the parser".into(),
             item_id: Some("ab12cd".into()),
         },
+        Effect::Tasks {
+            title: "Check the parser".into(),
+            why: "You asked for this in the chat.".into(),
+            prompt: "Check the parser".into(),
+            mode: Some(EscalationMode::Fix),
+            projects: vec![
+                ProjectRef {
+                    slug: "p".into(),
+                    name: "shop".into(),
+                },
+                ProjectRef {
+                    slug: "q".into(),
+                    name: "web".into(),
+                },
+            ],
+        },
+        Effect::Updates {
+            mode: EscalationMode::Research,
+            projects: vec![ProjectRef {
+                slug: "p".into(),
+                name: "shop".into(),
+            }],
+        },
         Effect::Start {
             item_id: "ab12cd".into(),
             mode: EscalationMode::Research,
@@ -681,6 +704,20 @@ fn every_kind() -> Vec<Effect> {
             text: "Runs on Fly as shop-web".into(),
             pauses: true,
         },
+        Effect::Outcome {
+            terms: crate::doppel::outcome::DelegationTerms {
+                project_slug: "p".into(),
+                project_name: "Shop".into(),
+                version: "0.3.0".into(),
+                ..Default::default()
+            },
+            outcome_id: Some("o123".into()),
+        },
+        Effect::Stage {
+            stage: crate::config::WorkStage::Release,
+            level: crate::config::Level::Handle,
+            scope: MessageScope::Project,
+        },
     ];
     for e in &all {
         match e {
@@ -688,6 +725,8 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Unrule { .. }
             | Effect::Task { .. }
             | Effect::Start { .. }
+            | Effect::Tasks { .. }
+            | Effect::Updates { .. }
             | Effect::Ask { .. }
             | Effect::WebOff { .. }
             | Effect::Verdict { .. }
@@ -696,7 +735,9 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Promise { .. }
             | Effect::Support { .. }
             | Effect::Note { .. }
-            | Effect::Wrong { .. } => {}
+            | Effect::Wrong { .. }
+            | Effect::Outcome { .. }
+            | Effect::Stage { .. } => {}
         }
     }
     all
@@ -763,6 +804,8 @@ fn every_effect_kind_round_trips_through_its_row() {
             "instruction",
             "unrule",
             "task",
+            "tasks",
+            "updates",
             "start",
             "ask",
             "web_off",
@@ -772,7 +815,9 @@ fn every_effect_kind_round_trips_through_its_row() {
             "promise",
             "support",
             "note",
-            "wrong"
+            "wrong",
+            "outcome",
+            "stage"
         ]
     );
     // The stored kind is the effect's own name for itself.
@@ -1115,7 +1160,9 @@ fn ingest_and_commit(
     let facts = IngestFacts {
         message_seq: answer.seq,
         scope: MessageScope::Project,
+        project_slug: "shop",
         project_name: "shop",
+        projects: &[],
         pasted: false,
         certainty: answer.reply_certainty,
         answered_card: Some(card),

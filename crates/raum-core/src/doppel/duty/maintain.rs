@@ -328,6 +328,83 @@ impl AlertRow {
     }
 }
 
+// ---- what doppel asks of a pull request on its own ---------------------------
+
+/// How long a Dependabot pull request conflicts before doppel asks
+/// Dependabot to rebase it: Dependabot often rebases on its own first.
+pub const REBASE_AFTER_MS: u64 = 2 * 60 * 60 * 1000;
+
+/// What doppel asked of one Dependabot pull request on its own, at its
+/// head: each at most once per head commit. Kept in the ledger
+/// (`Ledger::nudged`) while the pull request is listed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Nudged {
+    /// The head commit the flags below are for.
+    pub head: String,
+    /// When doppel first saw it conflict at this head; 0 while it does not.
+    pub conflicting_since: u64,
+    /// It asked Dependabot to rebase it at this head.
+    pub rebase: bool,
+    /// It re-ran the failed checks at this head.
+    pub rerun: bool,
+}
+
+/// What doppel asks of a Dependabot pull request on its own, where the
+/// developer let it handle maintenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Nudge {
+    /// Comment `@dependabot rebase` (and nothing else).
+    Rebase,
+    /// Re-run the failed jobs of these Actions runs.
+    Rerun(Vec<u64>),
+}
+
+/// Track `pr` in `seen` and say what, if anything, to ask of it now: a
+/// rebase once it conflicted for [`REBASE_AFTER_MS`], or, with every
+/// failing check in an Actions run, one re-run of the failed jobs. Each at
+/// most once per head commit, and only for a pull request doppel would
+/// merge once green (`in_range`: its bump is within what the developer
+/// lets it merge). Marks what it returns as asked: a crash may lose an
+/// ask, never repeat it.
+pub fn nudge(pr: &UpdatePr, seen: &mut Nudged, in_range: bool, now_ms: u64) -> Option<Nudge> {
+    if seen.head != pr.head_sha {
+        *seen = Nudged {
+            head: pr.head_sha.clone(),
+            ..Nudged::default()
+        };
+    }
+    if pr.conflicting {
+        if seen.conflicting_since == 0 {
+            seen.conflicting_since = now_ms;
+        }
+    } else {
+        seen.conflicting_since = 0;
+    }
+    if !in_range || pr.draft || pr.head_sha.is_empty() || !pr.head_ref.starts_with("dependabot/") {
+        return None;
+    }
+    if pr.conflicting {
+        if seen.rebase || now_ms.saturating_sub(seen.conflicting_since) < REBASE_AFTER_MS {
+            return None;
+        }
+        seen.rebase = true;
+        return Some(Nudge::Rebase);
+    }
+    if pr.checks != Checks::Red || seen.rerun || pr.failing.is_empty() {
+        return None;
+    }
+    let mut runs: Vec<u64> = Vec::new();
+    for check in &pr.failing {
+        let run = check.run_id?;
+        if !runs.contains(&run) {
+            runs.push(run);
+        }
+    }
+    seen.rerun = true;
+    Some(Nudge::Rerun(runs))
+}
+
 // ---- opening ---------------------------------------------------------------
 
 /// Why an update needs a decision rather than a merge.
@@ -763,6 +840,12 @@ pub fn belongs_to_batch(duty: &Duty, pr: Option<&UpdatePr>, now_ms: u64) -> bool
 pub const FOLDED: &str = "Followed with the project's other dependency updates.";
 
 /// The developer holds it until it changes (a new head, a fixed version).
+/// The developer put it on hold ([`hold`]), and nothing new joined it.
+#[must_use]
+pub fn held(duty: &Duty) -> bool {
+    duty.step == STEP_HELD
+}
+
 pub fn hold(duty: &mut Duty) {
     if batch::is_batch(duty) {
         return batch::hold(duty);

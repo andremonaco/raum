@@ -20,6 +20,7 @@
  * the last "while you were away" briefing, and the reactions it plays.
  */
 
+import { projectReader } from "./doppelReader";
 import { createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
@@ -35,7 +36,7 @@ import {
   setFocusedPaneId,
 } from "../stores/runtimeLayoutStore";
 import { terminalStore } from "../stores/terminalStore";
-import { closeDoppelInbox } from "./doppelSpace";
+import { closeDoppelInbox, showDoppelProject } from "./doppelSpace";
 import { activateView } from "./viewActivation";
 
 export type DoppelItemKind = "loose_end" | "gap" | "risk" | "next";
@@ -146,6 +147,18 @@ export interface DoppelItem {
   because?: string;
   /** The chat message the developer asked for it in. */
   requestedSeq?: number;
+  /** Cards that joined this one: its fix and pull request settle them too. */
+  joined?: DoppelJoinedCard[];
+  /** The card this one joined; its work goes on there. */
+  joinedInto?: string;
+}
+
+/** Mirror of `raum_core::doppel::JoinedCard`. */
+export interface DoppelJoinedCard {
+  id: string;
+  title: string;
+  why: string;
+  prompt: string;
 }
 
 /** Mirror of `raum_core::doppel::FixPr`. */
@@ -154,6 +167,11 @@ export interface DoppelPr {
   url: string;
   state: "open" | "merged" | "closed";
   checks: "green" | "red" | "pending" | "none";
+  /** Its title on GitHub, once polled. */
+  title?: string;
+  /** Lines it adds and removes, once polled. */
+  additions?: number;
+  deletions?: number;
 }
 
 /** How the user took a report, as kept in doppel's memory. Mirror of
@@ -436,10 +454,67 @@ export interface DoppelSettings {
   autoMergeDependabot: DoppelDependabotMerge;
   heartbeatMinutes: number;
   ideasDays: number;
+  /** How much doppel does in each stage of the work; null until the
+   *  one-time setup ran, absent from older backends. */
+  lifecycle?: DoppelLifecycle | null;
 }
+
+/** How much doppel takes off the developer's hands in one stage: mirror of
+ *  `raum_core::config::Level`. */
+export type DoppelLevel = "tell" | "prepare" | "handle" | "merge";
+
+/** A stage of the developer's work: mirror of `raum_core::config::WorkStage`. */
+export type DoppelWorkStage =
+  | "plan"
+  | "build"
+  | "review"
+  | "test"
+  | "release"
+  | "deploy"
+  | "operate"
+  | "maintain";
+
+export type DoppelLifecycle = Record<DoppelWorkStage, DoppelLevel>;
+
+export const DOPPEL_WORK_STAGES: readonly DoppelWorkStage[] = [
+  "plan",
+  "build",
+  "review",
+  "test",
+  "release",
+  "deploy",
+  "operate",
+  "maintain",
+];
+
+/** What the setup suggests: mirror of `Lifecycle::default`. Work that ends
+ *  in a pull request whose checks say whether it holds is handled up to the
+ *  pull request, dependency updates are merged; what needs judgment is
+ *  prepared; deploying is only watched. */
+export const DOPPEL_SUGGESTED_LIFECYCLE: Readonly<DoppelLifecycle> = {
+  plan: "prepare",
+  build: "handle",
+  review: "prepare",
+  test: "handle",
+  release: "prepare",
+  deploy: "tell",
+  operate: "prepare",
+  maintain: "merge",
+};
+
+/** Stages doppel at most prepares: other people's words, and production.
+ *  Mirror of `WorkStage::can_be_handled`. */
+export const doppelStageCanBeHandled = (stage: DoppelWorkStage): boolean =>
+  stage !== "plan" && stage !== "review" && stage !== "deploy";
+
+/** Stages where doppel may merge its own work: a merge there only lands
+ *  code. Mirror of `WorkStage::can_be_merged`. */
+export const doppelStageCanBeMerged = (stage: DoppelWorkStage): boolean =>
+  stage === "build" || stage === "test" || stage === "maintain";
 
 /** Global preferences as stored in config.toml. */
 export interface DoppelPreferences {
+  lifecycle?: DoppelLifecycle | null;
   enabled: boolean;
   research: DoppelAutonomy;
   fix: DoppelAutonomy;
@@ -457,7 +532,9 @@ export interface DoppelPreferences {
   harness?: AgentKind | null;
 }
 
-export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled" | "harness">> & {
+export type DoppelPreferencesPatch = Partial<
+  Omit<DoppelPreferences, "enabled" | "harness" | "lifecycle">
+> & {
   /** `"auto"` unpins it. */
   harness?: AgentKind | "auto";
 };
@@ -579,6 +656,40 @@ export interface DoppelView {
   effects: DoppelEffect[];
   /** What doppel follows here, live (plan 40). */
   duties: DoppelDuty[];
+  /** The lines that told merges doppel made by itself, and where their
+   *  Undo stands. Absent from older backends. */
+  merges?: DoppelMergeLine[];
+}
+
+/** A line that told merges doppel made by itself. `undo`: something on it
+ *  is merged and can be reverted; `reverting`: a revert waits for its
+ *  checks; `reverted`; `yours`: a revert doppel opened is the user's now. */
+export interface DoppelMergeLine {
+  seq: number;
+  state: "undo" | "reverting" | "reverted" | "yours";
+}
+
+/** The newest of `seqs` that told merges doppel made by itself. */
+export function doppelMergeLine(
+  lines: readonly DoppelMergeLine[] = [],
+  seqs: readonly number[],
+): DoppelMergeLine | undefined {
+  return [...seqs]
+    .sort((a, b) => b - a)
+    .map((seq) => lines.find((l) => l.seq === seq))
+    .find((l) => l !== undefined);
+}
+
+/** Undo on a merge line: GitHub's own revert is opened for each merge it
+ *  told, and doppel merges it once its checks pass. `null` when it went
+ *  through, otherwise what went wrong. */
+export async function undoDoppelMerges(slug: string, seq: number): Promise<string | null> {
+  try {
+    await invoke("doppel_undo_merges", { projectSlug: slug, seq });
+    return null;
+  } catch (e) {
+    return sentence(e, "The revert could not be opened.");
+  }
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -1348,9 +1459,11 @@ export function doppelItemForSession(
 export {
   type DoppelInboxState,
   closeDoppelInbox,
+  doppelChatProject,
   doppelInbox,
   doppelSpaceOpen,
   openDoppelInbox,
+  showDoppelProject,
   toggleDoppelInbox,
 } from "./doppelSpace";
 
@@ -1405,6 +1518,30 @@ export function markDoppelIntroRead(): void {
 
 const firstLookKey = (slug: string) => `raum:doppel-first-look:${slug}`;
 
+export const resetDoppel = () => invoke<void>("doppel_reset");
+
+let freshSetup = false;
+export async function finishDoppelReset(): Promise<boolean> {
+  if (!(await invoke<boolean>("doppel_reset_result"))) return false;
+  memoryFlags.clear();
+  setIntroRead(false);
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key === INTRO_KEY || key.startsWith(firstLookKey(""))) localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage can be unavailable, as in readFlag.
+  }
+  freshSetup = true;
+  return true;
+}
+
+export function takeFreshDoppelSetup(): boolean {
+  const pending = freshSetup;
+  freshSetup = false;
+  return pending;
+}
+
 /** Whether this project already had its first look started from here. */
 export const doppelFirstLookStarted = (slug: string): boolean => readFlag(firstLookKey(slug));
 
@@ -1422,40 +1559,13 @@ export function doppelNeedsFirstLook(view: DoppelView): boolean {
   );
 }
 
-/** Per project, the last `doppel_get` sent and the last one applied. The
- *  backend answers concurrent reads in any order; an answer older than one
- *  already shown is dropped, so a burst of `doppel-changed` events never
- *  leaves an earlier state (a finished activity, a card since closed) on
- *  screen. */
-const requested = new Map<string, number>();
-const applied = new Map<string, number>();
-
-export async function refreshDoppel(slug: string): Promise<void> {
-  const seq = (requested.get(slug) ?? 0) + 1;
-  requested.set(slug, seq);
-  try {
-    const view = await invoke<DoppelView | null>("doppel_get", { projectSlug: slug });
-    if (!view || seq <= (applied.get(slug) ?? 0)) return;
-    applied.set(slug, seq);
-    setViews(slug, reconcile(view));
-  } catch {
-    // Tauri unavailable (unit tests) or doppel not registered — stay empty.
-  }
-}
-
-let listening: Promise<void> | undefined;
-/** Subscribe once to `doppel-changed` (an empty slug means "every project").
- *  Fixes doppel starts on its own are dispatched by the backend. */
-export function ensureDoppelListener(): Promise<void> {
-  listening ??= listen<{ projectSlug: string }>("doppel-changed", (ev) => {
-    const slug = ev.payload?.projectSlug;
-    const targets = slug ? [slug] : Object.keys(views);
-    for (const s of targets) void refreshDoppel(s);
-  })
-    .then(() => undefined)
-    .catch(() => undefined);
-  return listening;
-}
+const projects = projectReader<DoppelView>(
+  "doppel_get",
+  (slug, view) => setViews(slug, reconcile(view)),
+  () => Object.keys(views),
+);
+export const refreshDoppel = projects.refresh;
+export const ensureDoppelListener = projects.subscribe;
 
 /** Tell the backend whether the user is at the window, so it knows when they
  *  left and what a briefing has to cover. */
@@ -2293,8 +2403,7 @@ export interface DoppelBriefing {
   /** What doppel follows, project by project: what waits on the user, then
    *  failures still reported, then what was settled. */
   duties: DoppelBriefDuty[];
-  /** When raum was closed in the window, oldest first: nothing was watched
-   *  then. Said first. */
+  /** When raum was closed in the window, oldest first. Said first. */
   closed: DoppelClosedSpan[];
 }
 
@@ -3144,6 +3253,52 @@ export interface DoppelWeek {
   wrong: number;
   inputTokens: number;
   outputTokens: number;
+  /** What came of the work doppel was given; absent from an older backend. */
+  results?: DoppelWeekResults;
+  /** How long raum was closed in those days while doppel was on: nothing
+   *  was observed then. */
+  unobservedMs?: number;
+}
+
+/** What came of the work doppel was given over the week (backend
+ *  `tally::Results`), counted from its attempts' receipts. */
+export interface DoppelWeekResults {
+  /** Occurrences an accepted responsibility or outcome asked doppel for:
+   *  no rate without them. */
+  eligible: number;
+  /** Of those, done and verified before anyone asked, not taken back. */
+  unasked: number;
+  /** Results doppel got on its own and code verified, not taken back. */
+  verified: number;
+  /** Where the owner asked for it themselves, declined it or took it over. */
+  steppedIn: number;
+  /** Questions the owner said were unnecessary. Never from silence. */
+  unnecessary: number;
+  /** Results the owner said were wrong. */
+  corrected: number;
+  /** Merges doppel made by itself that were reverted. */
+  reverted: number;
+  /** The jobs these rest on. */
+  links: DoppelWeekLink[];
+}
+
+/** What a count in the week's results rests on (backend `tally::LinkKind`). */
+export type DoppelWeekLinkKind =
+  | "unasked"
+  | "stepped_in"
+  | "corrected"
+  | "reverted"
+  | "unnecessary";
+
+/** One job a count rests on (backend `tally::ResultLink`). */
+export interface DoppelWeekLink {
+  attemptId?: number;
+  projectSlug: string;
+  kind: DoppelWeekLinkKind;
+  /** The card's, duty's or pull request's title; absent when doppel no
+   *  longer keeps it. */
+  title?: string;
+  url?: string;
 }
 
 /** The last 7 days of one project (`projectSlug`), or of every visible one
@@ -3386,8 +3541,29 @@ export function doppelClosedLabel(item: DoppelItem): string {
 
 // ── The chat ─────────────────────────────────────────────────────────────
 
-/** One thing in the conversation. Everything doppel has to say is a message:
- *  what it wrote, a card it raised, a question it asks. */
+/** Where a piece of doppel's work stands, as its entry says it. */
+export type DoppelJobState = "working" | "needs" | "waiting" | "done" | "closed" | "settled";
+
+/**
+ * One piece of doppel's work: a card it raised or something it follows, with
+ * every line it wrote about it. It is one entry in the conversation that
+ * changes in place as the work goes on, never one message per event; what it
+ * wrote along the way are its steps.
+ */
+export interface DoppelJob {
+  /** `i:<card id>`, or `d:<duty id>` for a duty without a card. */
+  id: string;
+  /** The card, live or closed. */
+  item?: DoppelItem;
+  closed: boolean;
+  /** The live duty about it, if any. */
+  duty?: DoppelDuty;
+  /** What doppel wrote about it, oldest first. */
+  messages: DoppelMessage[];
+}
+
+/** One thing in the conversation: a message to or from the user, a piece of
+ *  work doppel does, or a question it asks. */
 export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | {
       kind: "message";
@@ -3395,8 +3571,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
       /** The changes this row reports or asks about (`receiptSeq`). */
       effects: DoppelEffect[];
     }
-  | { kind: "card"; item: DoppelItem }
-  | { kind: "closed"; item: DoppelItem }
+  | { kind: "job"; job: DoppelJob }
   | { kind: "checks"; question: DoppelCheckQuestion }
   | { kind: "text_approval"; approval: DoppelTextApproval }
   | { kind: "consent"; source: DoppelSource }
@@ -3406,17 +3581,90 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
 
 /** Who an entry is from, for grouping bubbles. */
 export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
-  e.kind === "message" ? e.message.role : e.kind === "closed" ? "event" : "doppel";
+  e.kind === "message" ? e.message.role : "doppel";
+
+/** Where a job stands. A card someone works on, or doppel investigates, is
+ *  being worked on; an open card, a duty that waits for the user and a fix
+ *  pull request that is green and open need the user; a duty waiting on an
+ *  agent or someone else waits. A duty no longer live has settled. */
+export function doppelJobState(
+  job: DoppelJob,
+  view: Pick<DoppelView, "activity" | "running" | "researching">,
+): DoppelJobState {
+  const item = job.item;
+  if (item) {
+    if (job.closed) return item.status === "done" ? "done" : "closed";
+    const busy =
+      view.researching.includes(item.id) ||
+      doppelActivities(view).some((a) => a.itemId === item.id);
+    if (item.status === "claimed" || item.status === "landed" || busy) return "working";
+    if (item.status === "done") return "done";
+    return "needs";
+  }
+  const duty = job.duty;
+  if (!duty) return "settled";
+  switch (duty.nextActor) {
+    case "developer":
+      return "needs";
+    case "doppel":
+      return "working";
+    default:
+      return "waiting";
+  }
+}
+
+/** What a job's state says beside its title. */
+export function doppelJobStateLabel(job: DoppelJob, state: DoppelJobState): string {
+  switch (state) {
+    case "working":
+      return "Working";
+    case "needs":
+      return "Needs you";
+    case "waiting":
+      return job.duty?.nextActor === "agent" ? "Waiting on the agent" : "Waiting on someone";
+    case "done":
+      return "Done";
+    case "closed":
+      switch (job.item?.status) {
+        case "dismissed":
+          return "Dismissed";
+        case "snoozed":
+          return "Snoozed";
+        case "retired":
+          return "Retired";
+        case "ignored":
+          return "Left alone";
+        default:
+          return "Closed";
+      }
+    default:
+      return "";
+  }
+}
+
+/** A job's headline: the card's or duty's title. A duty that settled and left
+ *  the view has none: its newest line says it. */
+export function doppelJobTitle(job: DoppelJob): string | undefined {
+  return job.item?.title ?? job.duty?.title;
+}
+
+/** When a job last changed: what doppel last wrote about it, when it was
+ *  closed, or when it was raised. */
+function jobAt(job: DoppelJob): number {
+  const last = job.messages.at(-1)?.atMs ?? 0;
+  const closed = job.closed ? (job.item?.closedAtMs ?? job.item?.updatedAtMs ?? 0) : 0;
+  return Math.max(last, closed, job.item?.createdAtMs ?? 0);
+}
 
 /**
- * The conversation with one or more projects, oldest first: the thread, the
- * live cards where they were raised, what was closed where it was closed,
- * the questions about where a project stands and which checks doppel may
- * run where they were asked (the checks right under the overview posted
- * with them), and the questions that block until answered (a permission,
- * a watch from the repository) at the end. The thread's "New: …" line for a
- * card that is shown is left out: the card says it. A check doppel
- * proposes is no row of its own: it is an item of the check question.
+ * The conversation with one or more projects, oldest first: what the user
+ * wrote and doppel's answers, each piece of work doppel does as one job where
+ * it last changed (a card, live or closed, or a duty it wrote about, with
+ * every line it wrote about it), the questions about where a project stands
+ * and which checks doppel may run where they were asked (the checks right
+ * under the overview posted with them), and the questions that block until
+ * answered (a permission, a watch from the repository) at the end. A check
+ * doppel proposes is no row of its own: it is an item of the check question.
  * `older`: pages loaded by scrolling up, per project; they merge in before
  * the view's own messages, each message and effect once.
  */
@@ -3444,39 +3692,68 @@ export function doppelTimeline(
       reported.set(e.receiptSeq, [...(reported.get(e.receiptSeq) ?? []), e]);
     }
     const thread = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    // Every card is a job, live or closed; a duty becomes one once doppel
+    // wrote about it.
+    const jobs = new Map<string, DoppelJob>();
+    // A card that joined another is part of that one's job: what is said
+    // about it goes there.
+    const host = new Map<string, string>();
+    for (const item of [...view.items, ...view.closed]) {
+      if (item.joinedInto && shown.has(item.joinedInto)) host.set(item.id, item.joinedInto);
+    }
+    for (const item of view.items) {
+      if (host.has(item.id)) continue;
+      jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: false, messages: [] });
+    }
+    for (const item of view.closed) {
+      if (host.has(item.id)) continue;
+      jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: true, messages: [] });
+    }
+    const jobOfCard = (id: string) => jobs.get(`i:${host.get(id) ?? id}`);
+    const duties = view.duties ?? [];
+    for (const duty of duties) {
+      if (!doppelDutyLive(duty) || !duty.itemId) continue;
+      const job = jobOfCard(duty.itemId);
+      if (job && !job.duty) job.duty = duty;
+    }
+    const jobOf = (message: DoppelMessage): DoppelJob | undefined => {
+      if (message.itemId && shown.has(message.itemId)) return jobOfCard(message.itemId);
+      if (!message.dutyId) return undefined;
+      const duty = duties.find((d) => d.id === message.dutyId);
+      const live = duty && doppelDutyLive(duty) ? duty : undefined;
+      if (live?.itemId && shown.has(live.itemId)) return jobOfCard(live.itemId);
+      const id = `d:${message.dutyId}`;
+      let job = jobs.get(id);
+      if (!job) {
+        job = { id, duty: live, closed: false, messages: [] };
+        jobs.set(id, job);
+      }
+      return job;
+    };
     for (const message of thread) {
-      const announces =
-        message.role === "event" &&
-        message.itemId != null &&
-        shown.has(message.itemId) &&
-        message.text.startsWith("New: ");
-      if (announces) continue;
+      // What the user wrote, doppel's answers to it and the lines that
+      // report or ask about a change the user's message made stay the
+      // conversation; the rest is about a piece of work and goes into it.
+      const effects = reported.get(message.seq) ?? [];
+      const about =
+        message.role === "user" || message.replyTo != null || effects.length > 0
+          ? undefined
+          : jobOf(message);
+      if (about) {
+        about.messages.push(message);
+        continue;
+      }
       entries.push({
         kind: "message",
         key: `${slug}:m:${message.seq}`,
         atMs: message.atMs,
         slug,
         message,
-        effects: reported.get(message.seq) ?? [],
+        effects,
       });
     }
-    for (const item of view.items) {
-      entries.push({
-        kind: "card",
-        key: `${slug}:i:${item.id}`,
-        atMs: item.createdAtMs,
-        slug,
-        item,
-      });
-    }
-    for (const item of view.closed) {
-      entries.push({
-        kind: "closed",
-        key: `${slug}:i:${item.id}`,
-        atMs: item.updatedAtMs,
-        slug,
-        item,
-      });
+    for (const job of jobs.values()) {
+      entries.push({ kind: "job", key: `${slug}:j:${job.id}`, atMs: jobAt(job), slug, job });
     }
     // doppel's question about where the project stands: where it was asked.
     const question = view.situationQuestion;
@@ -3566,15 +3843,15 @@ export function doppelDay(atMs: number, now: number): string {
 }
 
 export function __resetDoppelForTests(): void {
+  freshSetup = false;
   setViews(reconcile({}));
   closeDoppelInbox();
+  showDoppelProject(null);
   setReaction(null);
   setBriefingSignal(null);
   memoryFlags.clear();
   setIntroRead(readFlag(INTRO_KEY));
-  listening = undefined;
-  requested.clear();
-  applied.clear();
+  projects.reset();
 }
 
 export function __setDoppelViewForTests(view: DoppelView): void {

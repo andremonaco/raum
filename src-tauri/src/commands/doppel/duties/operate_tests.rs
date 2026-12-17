@@ -11,10 +11,12 @@ use raum_core::doppel::duty::work::{self, BUDGET_WAIT, GateInput};
 use raum_core::doppel::duty::{Budget, DutyState};
 use raum_core::doppel::knowledge::{LogProvider, LogTarget};
 use raum_core::doppel::logs::LogWindow;
+use raum_core::doppel::policy::Verdict;
 use raum_core::doppel::{DutyFilter, DutyKind, JournalKind, Pace, ProbeStatus, WATCH_LOGS};
 use raum_core::usage::time::format_rfc3339_ms;
 use serde_json::json;
 
+use super::super::policy;
 use super::super::service::DoppelService;
 use super::super::watch::local_utc_offset;
 use super::operate::{Cli, LogReader, MUTED, newest_deploy, samples, sync};
@@ -420,6 +422,101 @@ async fn muting_the_logs_or_removing_the_target_ends_its_errors() {
     let tells = sync(&svc, SLUG, &root, None, &reader, at(1, 10, 30)).await;
     assert_eq!(tells[0].text, "That log target was removed.");
     assert!(operate_duties(&svc, DutyFilter::Live).is_empty());
+}
+
+/// Reads as [`Recorded`]; while a read runs, the owner refuses target
+/// `refuse`.
+struct Refusing {
+    recorded: Recorded,
+    svc: DoppelService,
+    refuse: &'static str,
+}
+
+impl LogReader for Refusing {
+    fn read(
+        &self,
+        root: &Path,
+        argv: &[String],
+    ) -> impl Future<Output = Result<(Option<i32>, String, bool), String>> + Send {
+        let refuse = self.refuse;
+        self.svc.mutate(SLUG, |ledger, _| {
+            for t in &mut ledger.knowledge.log_targets {
+                if t.id == refuse {
+                    t.status = ProbeStatus::Denied;
+                }
+            }
+            true
+        });
+        self.recorded.read(root, argv)
+    }
+
+    fn last_deploy(
+        &self,
+        root: &Path,
+        environment: Option<&str>,
+    ) -> impl Future<Output = Option<u64>> + Send {
+        self.recorded.last_deploy(root, environment)
+    }
+}
+
+/// Each read goes by the ledger right before it (`policy::read_logs_now`):
+/// a target the owner refuses while the beat reads another is not read, one
+/// never allowed is not either, and nothing is read once doppel is paused
+/// in the project.
+#[tokio::test]
+async fn a_target_refused_during_the_beat_or_never_allowed_is_not_read() {
+    let (_dir, svc, root) = quiet_service();
+    let mut second = target();
+    second.id = "t2".into();
+    second.covered_until_ms = at(0, 23, 10);
+    let mut proposed = target();
+    proposed.id = "t3".into();
+    proposed.status = ProbeStatus::Proposed;
+    proposed.covered_until_ms = at(0, 23, 10);
+    svc.mutate(SLUG, |ledger, _| {
+        ledger.knowledge.log_targets.extend([second, proposed]);
+        true
+    });
+    let reader = Refusing {
+        recorded: Recorded::default(),
+        svc: svc.clone(),
+        refuse: "t2",
+    };
+    reader
+        .recorded
+        .push(fly_output(at(1, 9, 30), at(1, 10, 0), &[]));
+    sync(&svc, SLUG, &root, None, &reader, at(1, 10, 0)).await;
+    assert_eq!(
+        reader.recorded.reads(),
+        1,
+        "t1 only: t2 was refused meanwhile, t3 was never allowed"
+    );
+    let ledger = svc.ledger(SLUG);
+    assert!(policy::read_logs_now(&ledger, "t1").automatic());
+    assert_eq!(
+        policy::read_logs_now(&ledger, "t2").verdict,
+        Verdict::Unavailable
+    );
+    assert_eq!(policy::read_logs_now(&ledger, "t3").verdict, Verdict::Owner);
+    assert_eq!(
+        policy::read_logs_now(&ledger, "gone").verdict,
+        Verdict::Unavailable
+    );
+
+    // Paused in the project: t1 is due again and is not read.
+    svc.mutate(SLUG, |ledger, _| {
+        ledger.paused = true;
+        true
+    });
+    reader
+        .recorded
+        .push(fly_output(at(1, 10, 0), at(1, 10, 30), &[]));
+    sync(&svc, SLUG, &root, None, &reader, at(1, 10, 30)).await;
+    assert_eq!(reader.recorded.reads(), 1);
+    assert_eq!(
+        policy::read_logs_now(&svc.ledger(SLUG), "t1").verdict,
+        Verdict::Deferred
+    );
 }
 
 #[test]

@@ -9,6 +9,11 @@
 //! a session working there), three tries and the duty's runs. A step that
 //! may start takes the app's one paid step ([`start_step`]) and runs in
 //! the background; it never holds the beat.
+//!
+//! The picker's step is also one attempt of its turn
+//! (`delegation::picked`): the gate passes over a turn that waits, the run
+//! is reserved and checked again right before it starts, and its attempt
+//! is settled with its cost once the run is recorded. A click is not.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -32,9 +37,10 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
+use super::super::delegation::picked::{self, StepTerms, Turn};
 use super::super::dispatch::{FixOrigin, dispatch_fix};
 use super::super::service::{
-    ActivityGuard, DoppelService, Research, file_lines, now_ms, resolve_observer_harness,
+    ActivityGuard, DoppelService, Research, RunSkip, file_lines, now_ms, resolve_observer_harness,
     resolve_strong_harness, run_prices, runs_today, skip_text,
 };
 use crate::state::AppHandleState;
@@ -43,6 +49,10 @@ use crate::state::AppHandleState;
 const STEP_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a stronger step may take, as long as an investigation.
 const STRONG_STEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Why a step the picker chose waits for the developer: its runs were cut
+/// off too often (`delegation::picked::Turn::Exhausted`).
+pub(in super::super) const CUT_OFF_TOO_OFTEN: &str =
+    "Its step was cut off too often; it waits for you.";
 /// What a step about a duty that is gone, or a click on one, is told.
 const GONE: &str = "doppel no longer has that.";
 
@@ -280,12 +290,22 @@ pub(in super::super) fn check_step(
         strong_runs_today: u32::try_from(runs_today(ledger, true) + svc.research_in_flight(slug))
             .unwrap_or(u32::MAX),
         strong_cap: cfg.daily_strong_cap,
-        research_auto: cfg.research == Autonomy::Auto,
+        research_auto: cfg.research_for(duty.kind.work_stage()) == Autonomy::Auto,
         step_in_flight: svc.duty_step_in_flight() || project.look_running,
         now_ms: now,
     };
-    let Err(deferral) = work::step_gate(&input) else {
-        return StepCheck::Go;
+    let deferral = match work::step_gate(&input) {
+        // Its gate lets it start; its turn may still wait for its claim.
+        Ok(()) => match picked::step_turn(store, slug, duty, now) {
+            Turn::Free => return StepCheck::Go,
+            Turn::Waits => return StepCheck::Skip,
+            Turn::Exhausted => work::Deferral {
+                why: CUT_OFF_TOO_OFTEN.to_string(),
+                retry_at_ms: None,
+                block: true,
+            },
+        },
+        Err(deferral) => deferral,
     };
     debug!(project = slug, duty = duty_id, why = %deferral.why, "doppel: duty step waits");
     let written = store.update_duty(slug, duty_id, now, |d| {
@@ -403,6 +423,8 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     selection: Option<Selection>,
 ) -> Result<(), String> {
     let started_at = now_ms();
+    // What its attempt is found by after a restart (`delegation::observe`).
+    let run_id = new_run_id(started_at);
     let duty = svc
         .store()
         .duties(slug, DutyFilter::Live)
@@ -479,6 +501,34 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         }
         Tier::Cheap => None,
     };
+    // The picker's step is one attempt of its turn, reserved and checked
+    // again right before it runs; not a failed try when it does not start.
+    let claim = match &selection {
+        Some(chosen) => {
+            let (s, e, owned, chosen, run) = (
+                svc.clone(),
+                env.clone(),
+                slug.to_string(),
+                chosen.clone(),
+                run_id.clone(),
+            );
+            let (of, source, strong) = (duty.clone(), spec.source, tier == Tier::Strong);
+            let claimed = tauri::async_runtime::spawn_blocking(move || {
+                let terms = StepTerms {
+                    duty: &of,
+                    source,
+                    strong,
+                };
+                e.with_state(|state| {
+                    picked::claim_step(&s, state, &owned, &chosen, terms, &run, now_ms())
+                })
+            })
+            .await
+            .unwrap_or(Err(RunSkip::AlreadyRunning));
+            Some(claimed.map_err(|skip| skip_text(skip).to_string())?)
+        }
+        None => None,
+    };
 
     let out = {
         let _busy = env.busy(svc, slug, &duty.title, selection.is_some());
@@ -505,7 +555,8 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     let estimated = out
         .usage
         .estimate(harness, &model_id, &env.with_state(run_prices));
-    let cost = out.usage.cost_usd.or(estimated).map_or(0, usd_micros);
+    let known_cost = out.usage.cost_usd.or(estimated).map(usd_micros);
+    let cost = known_cost.unwrap_or(0);
     let mut tells: Vec<Tell> = Vec::new();
     let mut error: Option<String> = out.answer.as_ref().err().cloned();
     let mut moved_on = false;
@@ -534,7 +585,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     }
     let after = written.ok().flatten();
     let record = RunRecord {
-        id: new_run_id(started_at),
+        id: run_id,
         at_ms: started_at,
         kind: Some(ActivityKind::Duty),
         strong: tier == Tier::Strong,
@@ -565,6 +616,18 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         ledger.record_run(record);
         true
     });
+    // After its run is recorded: a quit in between leaves the run, which
+    // the next start adopts (`runtime::recover_attempts`).
+    if let Some(claim) = claim {
+        let note = if error.is_some() {
+            "the step failed"
+        } else if moved_on {
+            "it came back after its duty had moved on"
+        } else {
+            "its answer is on its duty"
+        };
+        picked::settle(claim, error.is_none(), note, known_cost);
+    }
     for tell in &tells {
         svc.post_tell(slug, tell);
     }

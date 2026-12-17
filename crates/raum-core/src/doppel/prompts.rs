@@ -18,6 +18,8 @@ macro_rules! prompt_file {
     };
 }
 
+pub(crate) const REPLY_DETAIL: &str = prompt_file!("reply_detail.md");
+pub(crate) const RELEASE: &str = prompt_file!("release.md");
 pub(crate) const LOOK: &str = prompt_file!("look.md");
 pub(crate) const OUTSIDE: &str = prompt_file!("outside.md");
 pub(crate) const CHAT_INGEST: &str = prompt_file!("chat_ingest.md");

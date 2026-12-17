@@ -36,6 +36,7 @@ import {
   untrack,
 } from "solid-js";
 import { toast } from "solid-sonner";
+import { openSettingsSection } from "../lib/settingsNav";
 
 import {
   DOPPEL_KIND_LABEL,
@@ -65,6 +66,7 @@ import {
   doppelView,
   ensureDoppelListener,
   fetchDoppelBriefing,
+  finishDoppelReset,
   listenDoppelFixStarted,
   markDoppelFirstLookStarted,
   openDoppelInbox,
@@ -128,7 +130,7 @@ export const DoppelToast: Component<{ pick: DoppelToastPick; toastId: string }> 
     props.pick.kind === "item" ? props.pick.item.title : gist(props.pick.message.text);
 
   const open = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: { project: slug() } });
     toast.dismiss(props.toastId);
   };
 
@@ -207,7 +209,7 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
 ) => {
   const away = () => doppelBriefingLines(props.briefing, nameOf).away;
   const open = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: "all" });
     toast.dismiss(props.toastId);
   };
   return (
@@ -266,7 +268,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
   };
   const found = () => open().length;
   const openInbox = () => {
-    openDoppelInbox();
+    openDoppelInbox({ about: { project: props.slug } });
     toast.dismiss(props.toastId);
   };
   return (
@@ -366,7 +368,7 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
           {item()?.title ?? "a card"}
         </span>
         <span class="truncate font-mono text-[11px] text-muted-foreground">
-          in the background on {props.started.branch}; raum pushes it only after you allow it
+          in the background on {props.started.branch}
         </span>
       </span>
       <div class="flex gap-1.5">
@@ -391,6 +393,15 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
 /** Renders nothing; mount once inside `KeymapProvider`, next to `<Toaster />`. */
 export const DoppelRoot: Component = () => {
   onMount(() => void ensureDoppelListener());
+  onMount(() => {
+    void finishDoppelReset()
+      .then((reset) => {
+        if (reset) openSettingsSection("doppel");
+      })
+      .catch((e) =>
+        toast(`Could not finish resetting doppel. ${String(e)}`, { duration: Infinity }),
+      );
+  });
 
   // Every fix the backend starts sends an agent off: the face points it on
   // its way. One doppel started on its own runs in the background, unasked:

@@ -83,6 +83,12 @@ fn start<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>, slug: String, sele
         }
         // Its gate passed in the walk; the step takes the app's one paid
         // step, or does not start when another took it meanwhile.
+        Action::DutyStep { duty_id } if super::outcome::owns(duty_id) => {
+            super::outcome::start(svc, app, slug, duty_id.clone());
+        }
+        Action::DutyStep { duty_id } if super::workflow::owns(svc.store(), &slug, duty_id) => {
+            super::workflow::start(svc, app, slug, duty_id.clone());
+        }
         Action::DutyStep { .. } => {
             let env = AppStepEnv { app: app.clone() };
             let _ = start_step(svc, &env, slug, selection);
@@ -162,12 +168,24 @@ fn walk(
 /// situation, and its duties' steps (`work::candidates`). Also what the
 /// project's settings show as next (`super::picture`). `duties`: the
 /// project's duties; only the live ones count.
+pub(super) fn additional(
+    store: &raum_core::doppel::DoppelStore,
+    slug: &str,
+    now: u64,
+    offset: i32,
+) -> Vec<select::Candidate> {
+    let mut extra = super::workflow::candidates(store, slug, now, offset);
+    extra.extend(super::outcome::candidates(store, slug, now, offset));
+    extra
+}
+
 pub(super) fn rank(
     ledger: &Ledger,
     cfg: &DoppelConfig,
     duties: &[Duty],
     now_ms: u64,
     offset_min: i32,
+    extra: Vec<select::Candidate>,
 ) -> Vec<Selection> {
     let live: Vec<Duty> = duties
         .iter()
@@ -182,7 +200,7 @@ pub(super) fn rank(
     let signals = select::signals_from_ledger(ledger, muted, followed);
     let subjects: Vec<String> = live.iter().map(|d| d.subject.clone()).collect();
     // A step of a kind whose source is muted waits with its watch.
-    let candidates: Vec<select::Candidate> = work::candidates(&live, &ledger.situation, now_ms)
+    let mut candidates: Vec<select::Candidate> = work::candidates(&live, &ledger.situation, now_ms)
         .into_iter()
         .filter(|c| {
             live.iter()
@@ -191,6 +209,11 @@ pub(super) fn rank(
                 .is_some_and(|spec| !muted(spec.source))
         })
         .collect();
+    candidates.extend(
+        extra
+            .into_iter()
+            .filter(|c| super::outcome::owns(&c.duty_id) || !muted(raum_core::doppel::WATCH_CI)),
+    );
     select::rank_work(&SelectInput {
         now_ms,
         utc_offset_minutes: offset_min,
@@ -242,7 +265,14 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
         .iter()
         .map(|(slug, cfg, ledger)| {
             understood_only(
-                rank(ledger, cfg, &svc.live_duties(slug), now, offset_min),
+                rank(
+                    ledger,
+                    cfg,
+                    &svc.live_duties(slug),
+                    now,
+                    offset_min,
+                    additional(svc.store(), slug, now, offset_min),
+                ),
                 ledger.understanding.ready(),
             )
         })
@@ -336,7 +366,14 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
                 look_runs_today: u32::try_from(gate.looks_today).unwrap_or(u32::MAX),
                 look_cap: gate.share,
             };
-            match check_step(svc, slug, ledger, cfg, duty_id, &project, now) {
+            let check = if super::outcome::owns(duty_id) {
+                super::outcome::check(svc, state, slug, cfg, ledger, duty_id, &project, now)
+            } else if super::workflow::owns(svc.store(), slug, duty_id) {
+                super::workflow::check(svc, slug, cfg, ledger, duty_id, &project, now)
+            } else {
+                check_step(svc, slug, ledger, cfg, duty_id, &project, now)
+            };
+            match check {
                 StepCheck::Go => true,
                 StepCheck::Written => {
                     changed.push(slug.to_string());
@@ -625,13 +662,13 @@ mod tests {
             },
         );
         let cfg = DoppelConfig::default();
-        let ranked = rank(&ledger, &cfg, &[], NOW, 0);
+        let ranked = rank(&ledger, &cfg, &[], NOW, 0, Vec::new());
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].rung, Rung::Demand);
         let muted = DoppelConfig {
             muted: vec!["pull_requests".into()],
             ..DoppelConfig::default()
         };
-        assert!(rank(&ledger, &muted, &[], NOW, 0).is_empty());
+        assert!(rank(&ledger, &muted, &[], NOW, 0, Vec::new()).is_empty());
     }
 }

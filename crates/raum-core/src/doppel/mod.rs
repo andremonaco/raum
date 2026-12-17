@@ -47,6 +47,8 @@ pub mod logs;
 pub mod look;
 pub mod model;
 pub mod origin;
+pub mod outcome;
+pub mod policy;
 pub mod prompt;
 pub(crate) mod prompts;
 pub mod publish;
@@ -61,6 +63,7 @@ pub mod tally;
 pub mod tempo;
 pub mod trust;
 pub mod understanding;
+pub mod workflow;
 
 /// Names of the watches doppel knows. A standing instruction may switch any
 /// of them off; the collectors live in `src-tauri` (they shell out to `gh`
@@ -164,7 +167,7 @@ pub fn watch_label(watch: &str) -> &'static str {
 
 pub use activity::{ActivityBoard, ActivityToken};
 pub use duty::{Actor, Duty, DutyKind, DutyState, DutyView};
-pub use effects::{Effect, EffectState, MessageEffect, SaidVerdict};
+pub use effects::{Effect, EffectState, MessageEffect, ProjectRef, SaidVerdict};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, fix_harness,
     harness_for, worker_git_dirs,
@@ -189,11 +192,13 @@ pub use model::WorkKind;
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, IngestState, ItemKind, ItemStatus,
-    JournalEntry, JournalKind, Ledger, Lesson, MergedPr, MessageScope, PROBABLE_REPLY_MS, Refusal,
-    ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
-    ThreadRole, answerable, new_run_id, probable_reply_to,
+    JoinedCard, JournalEntry, JournalKind, Ledger, Lesson, MergedPr, MessageScope,
+    PROBABLE_REPLY_MS, Refusal, ReplyCertainty, Reported, Response, Revert, RevertPr, RevertState,
+    Rule, RunOutcome, RunRecord, Stage, ThreadMessage, ThreadRole, answerable, new_run_id,
+    probable_reply_to,
 };
 pub use model::{ApprovedText, Cited, Episode, EpisodeKind, TextQuestion, Unlearned};
+pub use model::{GroupMember, UpdateGroup};
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,

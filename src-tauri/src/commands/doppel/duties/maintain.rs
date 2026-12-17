@@ -184,7 +184,15 @@ pub(super) async fn sync(
             .map(|d| d.subject)
             .collect()
     };
+    // doppel just asked these for a rebase or a re-run: their listed state
+    // is from before, so they wait for the next beat's.
+    let asked: Vec<String> = prs
+        .iter()
+        .filter(|pr| report.asked.contains(&pr.number))
+        .map(UpdatePr::subject)
+        .collect();
     let mut followed = own();
+    followed.extend(asked.iter().cloned());
     for pr in &prs {
         let subject = pr.subject();
         if followed.contains(&subject) {
@@ -218,7 +226,7 @@ pub(super) async fn sync(
     let members = batch::collect(
         &prs,
         alerts,
-        |subject| followed.iter().any(|s| s == subject),
+        |subject| followed.iter().chain(&asked).any(|s| s == subject),
         |pr| by_raum.contains(&pr.number),
         now,
     );
@@ -254,7 +262,9 @@ pub(super) fn auto_fix_batch<R: Runtime>(
     default_branch: &str,
     backing_off: bool,
 ) {
-    if cfg.fix != raum_core::config::Autonomy::Auto || !svc.ledger(slug).understanding.ready() {
+    if cfg.fix_for(raum_core::config::WorkStage::Maintain) != raum_core::config::Autonomy::Auto
+        || !svc.ledger(slug).understanding.ready()
+    {
         return;
     }
     let Some(duty) = svc
@@ -442,7 +452,12 @@ pub(super) fn after_fix_answer<E: StepEnv>(
     // P6.3, plan 70 A7 as revised on 2026-12-07), once the
     // project's first overview was shown. The duty remembers the head
     // first, so a second step on the same head starts none.
-    if ledger.understanding.ready() && maintain::wants_investigation(duty, cfg.research) {
+    if ledger.understanding.ready()
+        && maintain::wants_investigation(
+            duty,
+            cfg.research_for(raum_core::config::WorkStage::Maintain),
+        )
+    {
         let marked = svc
             .store()
             .update_duty(slug, &duty.id, now_ms(), maintain::mark_investigated);

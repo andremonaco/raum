@@ -5,9 +5,11 @@
 
 use super::{
     CHANGED_SINCE, Choice, Effect, EffectChoice, EffectState, EffectView, MessageEffect,
-    VerdictKind, doing, failed_line,
+    ProjectRef, VerdictKind, doing, failed_line,
 };
+use crate::config::Level;
 use crate::doppel::model::{EscalationMode, MessageScope};
+use crate::doppel::outcome::deadline_label;
 use crate::doppel::situation::{FILES_SERVICE_ID, RELEASE_ID};
 use crate::doppel::sources::source_label;
 use crate::doppel::trust::Capability;
@@ -50,6 +52,19 @@ impl<F: Fn(&str) -> Option<String>> Wording<'_, F> {
     }
 }
 
+/// The projects by name: "shop", "shop and web", "shop, web and api".
+fn project_names(projects: &[ProjectRef]) -> String {
+    let mut names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].to_string(),
+        n => {
+            let last = names.remove(n - 1);
+            format!("{} and {last}", names.join(", "))
+        }
+    }
+}
+
 /// What doing it on its own is, after "let it".
 fn verb(capability: Capability) -> &'static str {
     match capability {
@@ -86,7 +101,9 @@ fn supported<'a>(commitment_id: &str, subject: &'a str) -> Supported<'a> {
 }
 
 /// The receipt line of an applied effect; `None` when it says nothing
-/// itself (a `Start`, a `Learned` mute, a recorded verdict).
+/// itself (a `Learned` mute, a recorded verdict). Work that starts after
+/// the commit says it is starting; what started where is said by each
+/// project's own line once it did.
 fn applied_line<F: Fn(&str) -> Option<String>>(
     e: &MessageEffect,
     w: &Wording<'_, F>,
@@ -107,6 +124,46 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             MessageScope::Project => format!("Noted for {}: \"{text}\"", w.project),
         },
         Effect::Unrule { text, .. } => format!("Dropped: \"{text}\""),
+        Effect::Start { item_id, mode } => {
+            let title = w.title(Some(item_id.as_str()).filter(|id| !id.is_empty()));
+            match mode {
+                EscalationMode::Research => {
+                    format!("Asking a stronger agent to look into \"{title}\".")
+                }
+                EscalationMode::Fix => {
+                    format!("Starting a fix for \"{title}\" in a new worktree.")
+                }
+            }
+        }
+        Effect::Tasks {
+            title,
+            mode,
+            projects,
+            ..
+        } => {
+            let names = project_names(projects);
+            match mode {
+                Some(EscalationMode::Fix) => {
+                    format!("Starting a fix for \"{title}\" in {names}, each in a new worktree.")
+                }
+                Some(EscalationMode::Research) => {
+                    format!("Asking a stronger agent to look into \"{title}\" in {names}.")
+                }
+                None => format!("Adding a card in {names}: {title}"),
+            }
+        }
+        Effect::Updates { mode, projects } => {
+            let names = project_names(projects);
+            match mode {
+                EscalationMode::Fix => format!(
+                    "Starting a fix for each dependency update that waits for one in {names}."
+                ),
+                EscalationMode::Research => format!(
+                    "Asking a stronger agent to look into the dependency updates that wait \
+                     for one in {names}."
+                ),
+            }
+        }
         Effect::Task { title, item_id, .. } => format!(
             "Added a card: {}",
             item_id
@@ -131,6 +188,30 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 )
             } else {
                 format!("I already don't search the web on my own in {place}.")
+            }
+        }
+        Effect::Stage {
+            stage,
+            level,
+            scope,
+        } => {
+            let place = w.place(*scope);
+            let work = stage.work();
+            if e.before.is_none() {
+                format!("That is already how I treat {work} in {place}.")
+            } else {
+                match level {
+                    Level::Tell => format!("From now on I only tell you about {work} in {place}."),
+                    Level::Prepare => {
+                        format!("From now on I get {work} ready in {place}, and you make the call.")
+                    }
+                    Level::Handle => format!(
+                        "From now on I handle {work} in {place} up to the pull request, and you merge it."
+                    ),
+                    Level::Merge => format!(
+                        "From now on I handle {work} in {place} and merge my fix once its checks pass."
+                    ),
+                }
             }
         }
         Effect::Verdict {
@@ -193,7 +274,8 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 format!("Forgot: \"{text}\"")
             }
         }
-        Effect::Start { .. } | Effect::Learned { .. } | Effect::Verdict { .. } => return None,
+        // An outcome's receipt is its note, made by code from the record.
+        Effect::Learned { .. } | Effect::Verdict { .. } | Effect::Outcome { .. } => return None,
     })
 }
 
@@ -306,6 +388,35 @@ fn question<F: Fn(&str) -> Option<String>>(
                 ),
             }
         }
+        Effect::Tasks {
+            title,
+            mode,
+            projects,
+            ..
+        } => {
+            let names = project_names(projects);
+            match mode {
+                Some(EscalationMode::Fix) => {
+                    format!("Start a fix for \"{title}\" in {names}, each in a new worktree?")
+                }
+                Some(EscalationMode::Research) => {
+                    format!("Start an investigation of \"{title}\" in {names}? It runs read-only.")
+                }
+                None => format!("Add a card in {names}: \"{title}\"?"),
+            }
+        }
+        Effect::Updates { mode, projects } => {
+            let names = project_names(projects);
+            match mode {
+                EscalationMode::Fix => {
+                    format!("Start a fix for each dependency update that waits for one in {names}?")
+                }
+                EscalationMode::Research => format!(
+                    "Start investigations of the dependency updates in {names}? They run \
+                     read-only."
+                ),
+            }
+        }
         Effect::Focus { text, .. } => format!("Note that you are working toward \"{text}\"?"),
         Effect::Promise { text, due_ms, .. } => {
             format!("Note that you promised \"{text}\" by {}?", w.date(*due_ms))
@@ -345,6 +456,39 @@ fn question<F: Fn(&str) -> Option<String>>(
                 q.push_str(" The checks built from it would pause.");
             }
             q
+        }
+        Effect::Stage {
+            stage,
+            level,
+            scope,
+        } => {
+            let place = w.place(*scope);
+            let work = stage.work();
+            match level {
+                Level::Tell => format!("Only tell you about {work} in {place}?"),
+                Level::Prepare => {
+                    format!("Get {work} ready in {place}, and leave the call to you?")
+                }
+                Level::Handle => {
+                    format!(
+                        "Handle {work} in {place} up to the pull request, and leave the merge to you?"
+                    )
+                }
+                Level::Merge => {
+                    format!("Handle {work} in {place} and merge my fix once its checks pass?")
+                }
+            }
+        }
+        Effect::Outcome { terms, .. } => {
+            // The day as it was said, labelled in its own year.
+            let by = terms.due.as_ref().map_or_else(String::new, |d| {
+                format!(" by {} (end of day)", deadline_label(d, d.due_ms))
+            });
+            format!(
+                "Should I get {} {} ready for release{by}? I stop at ready: merging it, \
+                 tagging and publishing stay with you.",
+                terms.project_name, terms.version
+            )
         }
         Effect::Task { .. }
         | Effect::Ask { .. }
@@ -406,16 +550,35 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         Effect::Start {
             mode: EscalationMode::Research,
             ..
+        }
+        | Effect::Tasks {
+            mode: Some(EscalationMode::Research),
+            ..
+        }
+        | Effect::Updates {
+            mode: EscalationMode::Research,
+            ..
         } => pair("Investigate", "Not now"),
         Effect::Start {
             mode: EscalationMode::Fix,
             ..
+        }
+        | Effect::Tasks {
+            mode: Some(EscalationMode::Fix),
+            ..
+        }
+        | Effect::Updates {
+            mode: EscalationMode::Fix,
+            ..
         } => pair("Fix it", "Not now"),
+        Effect::Tasks { mode: None, .. } => pair("Add them", "Don't"),
         Effect::Focus { .. }
         | Effect::Promise { .. }
         | Effect::Support { .. }
         | Effect::Note { .. } => pair("Note it", "Don't"),
         Effect::Wrong { .. } => pair("Forget it", "Keep it"),
+        Effect::Stage { .. } => pair("Change it", "Keep it"),
+        Effect::Outcome { .. } => pair("Take it on", "Don't"),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -438,6 +601,7 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
             format!("Undo: let it {} on its own again", verb(*capability))
         }
         Effect::WebOff { .. } => "Undo: let it search the web on its own again".to_string(),
+        Effect::Stage { stage, .. } => format!("Undo: {} as before", stage.work()),
         Effect::Learned { watch, .. } => format!("Undo: keep raising {}", source_label(watch)),
         Effect::Focus { .. } => "Undo: forget this aim".to_string(),
         Effect::Promise { .. } => "Undo: forget this promise".to_string(),
@@ -451,13 +615,22 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
         },
         Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
         Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
-        Effect::Start { .. } | Effect::Verdict { .. } => return None,
+        // An outcome is cancelled in its job, never by Undo.
+        Effect::Start { .. }
+        | Effect::Tasks { .. }
+        | Effect::Updates { .. }
+        | Effect::Verdict { .. }
+        | Effect::Outcome { .. } => return None,
     })
 }
 
-/// What an answered question says under it.
+/// What an answered question says under it; under a start the developer
+/// typed, only that it did not start.
 fn outcome(e: &MessageEffect) -> Option<String> {
-    let start = matches!(e.effect, Effect::Start { .. });
+    let start = matches!(
+        e.effect,
+        Effect::Start { .. } | Effect::Updates { .. } | Effect::Tasks { mode: Some(_), .. }
+    );
     let everywhere = matches!(
         e.effect,
         Effect::Instruction {
@@ -468,20 +641,26 @@ fn outcome(e: &MessageEffect) -> Option<String> {
             ..
         }
     );
+    let delegated = matches!(e.effect, Effect::Outcome { .. });
     Some(match e.state {
         EffectState::Awaiting => return None,
         EffectState::Undone => "Undone.".to_string(),
+        EffectState::Failed if start => match e.note.as_deref() {
+            Some(why) => format!("It did not start ({why})."),
+            None => "It did not start.".to_string(),
+        },
         _ if !e.asked => return None,
+        // The receipt code made from the record it accepted.
+        EffectState::Applied if delegated => {
+            e.note.clone().unwrap_or_else(|| "Taken on.".to_string())
+        }
+        EffectState::Declined if delegated => "Not taken on.".to_string(),
         EffectState::Applied if start => "Started.".to_string(),
         EffectState::Applied if everywhere => "Saved for all projects.".to_string(),
         EffectState::Applied | EffectState::Recorded => "Saved.".to_string(),
         EffectState::Declined if start => "Not now.".to_string(),
         EffectState::Declined => "Not saved.".to_string(),
         EffectState::Refused => e.note.clone().unwrap_or_else(|| "Not saved.".to_string()),
-        EffectState::Failed if start => match e.note.as_deref() {
-            Some(why) => format!("It did not start ({why})."),
-            None => "It did not start.".to_string(),
-        },
         EffectState::Failed => match e.note.as_deref() {
             Some(CHANGED_SINCE) => CHANGED_SINCE.to_string(),
             note => failed_line(note.unwrap_or("unknown error")),

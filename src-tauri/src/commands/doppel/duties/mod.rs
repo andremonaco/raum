@@ -29,7 +29,7 @@ mod work_tests;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
+use raum_core::config::{Autonomy, DoppelConfig, TrackedSession, WorkStage};
 use raum_core::doppel::duty::Tell;
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
@@ -62,6 +62,13 @@ pub(super) async fn after_beat<R: Runtime>(
 ) {
     let now = now_ms();
     follow(svc, slug, root, cfg, report, probes, now).await;
+    super::outcome::after_beat(svc, app, slug, root, cfg).await;
+    let observed = super::workflow::observe(svc.store(), slug, report, now);
+    let name = super::service::project_name(&app.state::<AppHandleState>().config_store, slug);
+    let offered = super::workflow::evaluate(svc, slug, cfg, &name, now);
+    if observed || offered {
+        super::notify(app, slug);
+    }
     // Explorations wait for a day with plenty of the budget left.
     let pace = svc.pace(
         &app.state::<AppHandleState>(),
@@ -72,7 +79,7 @@ pub(super) async fn after_beat<R: Runtime>(
     // Alerts one fix can update: started here only where fixes may start
     // on their own, and never while the budget is spent or held back.
     let may_spend = pace.routine() && !svc.budget_spent(&app.state::<AppHandleState>(), cfg);
-    if cfg.fix == Autonomy::Auto && may_spend {
+    if cfg.fix_for(WorkStage::Maintain) == Autonomy::Auto && may_spend {
         let branch = maintain::default_branch_of(app, slug).await;
         let backing_off = svc.backing_off(cfg, observer_harness(app, slug, cfg));
         maintain::auto_fix_batch(svc, app, slug, cfg, &branch, backing_off);

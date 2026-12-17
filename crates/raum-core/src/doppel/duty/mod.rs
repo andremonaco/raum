@@ -119,6 +119,22 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
+    /// The stage of the developer's work a duty of this kind belongs to.
+    #[must_use]
+    pub fn work_stage(self) -> crate::config::WorkStage {
+        use crate::config::WorkStage;
+        match self {
+            Self::Verify | Self::Fix | Self::Other => WorkStage::Build,
+            Self::Condition => WorkStage::Test,
+            Self::Decision | Self::Respond | Self::Evolve => WorkStage::Plan,
+            Self::Maintain | Self::Tidy => WorkStage::Maintain,
+            Self::Operate => WorkStage::Operate,
+            Self::Publish => WorkStage::Release,
+        }
+    }
+}
+
+impl DutyKind {
     pub const ALL: [Self; 10] = [
         Self::Verify,
         Self::Condition,

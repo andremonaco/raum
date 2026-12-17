@@ -2,6 +2,8 @@
 
 [default]
 extend-ignore-re = [
+    # The English ordinal suffix in the deadline parser.
+    'strip_suffix\("nd"\)',
     # Hex colors, SHAs
     "\\b[0-9a-fA-F]{6,40}\\b",
 ]

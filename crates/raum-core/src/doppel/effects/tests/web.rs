@@ -26,7 +26,9 @@ fn ingest_as(ops: Vec<DoppelOp>, scope: MessageScope) -> IngestResult {
     let f = IngestFacts {
         message_seq: SEQ,
         scope,
+        project_slug: "shop",
         project_name: "shop",
+        projects: &[],
         pasted: false,
         certainty: None,
         answered_card: None,

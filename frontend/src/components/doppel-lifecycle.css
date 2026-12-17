@@ -1,0 +1,559 @@
+/*
+ * doppel's setup: three starting points, a rail of the stages of the work,
+ * each a bar filled to its level (empty: tell me, a third: get it ready, two
+ * thirds: handle it, full: merge it), the chosen stage below it, the grants
+ * beside the levels, and the review before anything is saved. Monochrome:
+ * the level is the fill.
+ */
+
+.doppel-lifecycle {
+  font-family: system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  --doppel-bubble: color-mix(in oklab, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.doppel-lifecycle-rail {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.doppel-lifecycle-seg {
+  display: block;
+  min-width: 0;
+  border-radius: 8px;
+  padding: 0 0 2px;
+  text-align: left;
+}
+
+.doppel-lifecycle-seg:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.doppel-lifecycle-bar {
+  position: relative;
+  display: block;
+  height: 22px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.doppel-lifecycle-bar::after,
+.doppel-lifecycle-glyph::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 0;
+  background: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .doppel-lifecycle-bar::after,
+  .doppel-lifecycle-glyph::after {
+    transition:
+      height 0.25s ease,
+      background-color 0.25s ease;
+  }
+}
+
+:is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="prepare"]
+  :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
+  height: 33%;
+}
+
+:is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="handle"]
+  :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
+  height: 67%;
+}
+
+:is(.doppel-lifecycle-seg, .doppel-lifecycle-choice)[data-level="merge"]
+  :is(.doppel-lifecycle-bar, .doppel-lifecycle-glyph)::after {
+  height: 100%;
+}
+
+.doppel-lifecycle-seg[aria-selected="true"] .doppel-lifecycle-bar,
+.doppel-lifecycle-choice[aria-checked="true"] .doppel-lifecycle-glyph {
+  border-color: var(--foreground);
+}
+
+.doppel-lifecycle-seg[aria-selected="true"] .doppel-lifecycle-bar::after,
+.doppel-lifecycle-choice[aria-checked="true"] .doppel-lifecycle-glyph::after {
+  background: var(--foreground);
+}
+
+.doppel-lifecycle-name,
+.doppel-lifecycle-level {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doppel-lifecycle-name {
+  margin-top: 6px;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-seg[aria-selected="true"] .doppel-lifecycle-name {
+  color: var(--foreground);
+  font-weight: 550;
+}
+
+.doppel-lifecycle-level {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  opacity: 0.8;
+}
+
+.doppel-lifecycle-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 28px;
+  margin-top: 22px;
+}
+
+@media (max-width: 720px) {
+  .doppel-lifecycle-stage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.doppel-lifecycle-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.doppel-lifecycle-what {
+  margin: 2px 0 12px;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.doppel-lifecycle-choice {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.doppel-lifecycle-choice:hover {
+  background: var(--hover);
+}
+
+.doppel-lifecycle-choice[aria-checked="true"] {
+  border-color: var(--border);
+  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+}
+
+.doppel-lifecycle-choice:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.doppel-lifecycle-choice b {
+  display: block;
+  font-weight: 550;
+}
+
+.doppel-lifecycle-glyph {
+  position: relative;
+  display: block;
+  width: 12px;
+  height: 18px;
+  margin-top: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.doppel-lifecycle-means {
+  display: block;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-never {
+  margin: 12px 0 0;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-never b {
+  color: var(--foreground);
+  font-weight: 550;
+}
+
+.doppel-lifecycle-side h5 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-see {
+  margin: 0;
+  background: var(--doppel-bubble);
+}
+
+.doppel-lifecycle-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+  margin-top: 22px;
+  color: var(--muted-foreground);
+}
+
+.doppel-lifecycle-foot p {
+  max-width: 62ch;
+  margin: 0;
+}
+
+.doppel-lifecycle-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doppel-lifecycle-next,
+.doppel-lifecycle-save {
+  border-radius: 8px;
+  padding: 5px 12px;
+  white-space: nowrap;
+}
+
+.doppel-lifecycle-next {
+  color: var(--foreground);
+}
+
+.doppel-lifecycle-next:hover {
+  background: var(--hover);
+}
+
+.doppel-lifecycle-save {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 550;
+}
+
+.doppel-lifecycle-save:disabled {
+  opacity: 0.6;
+}
+
+.doppel-lifecycle-next:focus-visible,
+.doppel-lifecycle-save:focus-visible,
+.doppel-setup-preset:focus-visible,
+.doppel-setup-project summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* The scope, the starting points and what else it may do. */
+
+.doppel-setup-muted {
+  color: var(--muted-foreground);
+}
+
+.doppel-setup-warn {
+  color: var(--foreground);
+  font-weight: 550;
+}
+
+.doppel-setup-tag {
+  display: inline-block;
+  margin-left: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  vertical-align: 1px;
+}
+
+.doppel-setup-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 16px;
+}
+
+.doppel-setup-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .doppel-setup-presets {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.doppel-setup-preset {
+  display: block;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.doppel-setup-preset:hover {
+  background: var(--hover);
+}
+
+.doppel-setup-preset[aria-checked="true"] {
+  border-color: var(--foreground);
+  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+}
+
+.doppel-setup-preset b {
+  display: block;
+  font-weight: 550;
+}
+
+.doppel-setup-presets + .doppel-setup-muted {
+  margin: 8px 0 18px;
+}
+
+.doppel-setup-note {
+  margin: 8px 0 0;
+  color: var(--foreground);
+}
+
+.doppel-setup-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 22px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  padding: 18px 0 0;
+}
+
+.doppel-setup-grants > legend {
+  float: left;
+  width: 100%;
+  padding: 0;
+}
+
+.doppel-setup-grants > p {
+  margin: 0;
+}
+
+.doppel-setup-choice {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.doppel-setup-choice > legend {
+  padding: 0;
+  font-weight: 550;
+}
+
+.doppel-setup-choice:disabled {
+  opacity: 0.6;
+}
+
+.doppel-setup-choice > p {
+  margin: 4px 0 0;
+}
+
+.doppel-setup-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 4px;
+}
+
+.doppel-setup-option {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.doppel-setup-option input {
+  accent-color: var(--foreground);
+}
+
+.doppel-setup-option input:focus-visible,
+.doppel-setup-field input:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.doppel-setup-choice[data-changed] > legend::after {
+  content: " · changed";
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+
+/* The review. Its actions stay in reach while it scrolls. */
+
+.doppel-setup-review:focus-within h4:focus {
+  outline: none;
+}
+
+.doppel-setup-review-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 14px;
+}
+
+.doppel-setup-review-body h5 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.doppel-setup-review-body p {
+  margin: 0 0 4px;
+}
+
+.doppel-setup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.doppel-setup-project {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.doppel-setup-project + .doppel-setup-project {
+  margin-top: 6px;
+}
+
+.doppel-setup-project summary {
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.doppel-setup-project[open] summary {
+  margin-bottom: 8px;
+}
+
+.doppel-setup-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.doppel-setup-table :is(th, td) {
+  border-top: 1px solid var(--border);
+  padding: 4px 6px 4px 0;
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+
+.doppel-setup-table thead th {
+  border-top: 0;
+  color: var(--muted-foreground);
+}
+
+.doppel-setup-table tbody th {
+  font-weight: 550;
+}
+
+.doppel-setup-table td[data-verdict="automatic"] {
+  font-weight: 550;
+}
+
+.doppel-setup-table td:is([data-verdict="unavailable"], [data-verdict="deferred"]) {
+  color: var(--muted-foreground);
+}
+
+.doppel-setup-table td[data-changed] {
+  background: color-mix(in oklab, var(--foreground) 6%, transparent);
+}
+
+/* What a save did. */
+
+.doppel-setup-saved {
+  margin: 0 0 10px;
+}
+
+.doppel-setup-saved p {
+  margin: 0 0 4px;
+  font-weight: 550;
+}
+
+.doppel-setup-project .doppel-setup-list {
+  margin-top: 8px;
+}
+
+.doppel-setup-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.doppel-setup-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+}
+
+.doppel-setup-field b {
+  display: block;
+  font-weight: 550;
+}
+
+.doppel-setup-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.doppel-setup-input input {
+  width: 6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  padding: 3px 6px;
+  color: var(--foreground);
+}
+
+.doppel-setup-review-actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+  background: var(--background);
+}

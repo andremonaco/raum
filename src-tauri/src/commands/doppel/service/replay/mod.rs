@@ -1628,8 +1628,8 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
         r.prompt
     );
 
-    // Case 20's task asks for research: one card, and a start that waits
-    // for the developer's click.
+    // Case 20's task asks for research: one card, and the investigation
+    // the developer typed, started at once as their click.
     let research = stage(
         &case_paths()
             .into_iter()
@@ -1648,7 +1648,9 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     let facts = IngestFacts {
         message_seq: message.seq,
         scope: message.scope,
+        project_slug: &case.project,
         project_name: &case.project,
+        projects: &[],
         pasted: false,
         certainty,
         answered_card: None,
@@ -1668,7 +1670,7 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
         states,
         vec![
             ("task".to_string(), EffectState::Applied),
-            ("start".to_string(), EffectState::Awaiting)
+            ("start".to_string(), EffectState::Applied)
         ]
     );
 

@@ -1,11 +1,12 @@
 /*
- * doppel's space and its chat. A conversation reads as prose, so it is set
+ * doppel's space, its chat and its panel in the sidebar. A conversation reads as prose, so it is set
  * in the system font like Settings; commands, branches and numbers stay in
  * the mono face.
  */
 
 .doppel-space,
-.doppel-chat {
+.doppel-chat,
+.doppel-rail {
   font-family: system-ui, sans-serif;
   --doppel-bubble: color-mix(in oklab, var(--foreground) 8%, transparent);
   -webkit-font-smoothing: antialiased;
@@ -14,7 +15,8 @@
 .doppel-space :is(code, kbd, pre),
 .doppel-space .font-mono,
 .doppel-chat :is(code, kbd, pre),
-.doppel-chat .font-mono {
+.doppel-chat .font-mono,
+.doppel-rail .font-mono {
   font-family: var(--font-mono);
 }
 
@@ -89,6 +91,92 @@
 .doppel-chip:disabled {
   cursor: not-allowed;
   opacity: 0.5;
+}
+
+/* A piece of doppel's work: one entry that changes in place. The project's
+   mark in its colour stands in the gutter; no bubble, more room around it. */
+.doppel-row[data-kind="job"] {
+  margin-top: 22px;
+}
+
+.doppel-job {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  column-gap: 10px;
+}
+
+.doppel-job-sigil {
+  font-size: 14px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.doppel-job-body {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+/* The pull request it went into: its receipt. */
+.doppel-job-pr {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: 10px;
+  row-gap: 2px;
+  width: 100%;
+  margin-top: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 9px 12px;
+  background: color-mix(in oklab, var(--foreground) 3%, transparent);
+  font-size: 13px;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.doppel-job-pr:hover {
+  background: var(--hover);
+}
+
+.doppel-job-toggle {
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--muted-foreground);
+}
+
+.doppel-job-toggle:hover {
+  color: var(--foreground);
+}
+
+/* What it did along the way, folded under it. */
+.doppel-job-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 10px;
+  border-inline-start: 1px solid var(--border-subtle);
+  padding-inline-start: 12px;
+}
+
+.doppel-job-steps > li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .doppel-pulse {
+    animation: doppel-pulse 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes doppel-pulse {
+  50% {
+    opacity: 0.25;
+  }
 }
 
 .doppel-typing {

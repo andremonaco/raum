@@ -30,7 +30,9 @@ model stays sharp on a small prompt, and one repository's prompts and alerts
 never ride along in a request about another.
 
 doppel is **off until you switch it on** (onboarding, Settings → doppel, or
-the screen its face opens). It runs your own harnesses in the background, so
+the screen its face opens). The first time, the switch opens its setup (see
+[The setup](#the-setup-how-much-it-does-in-each-stage)): doppel stays off
+until you confirm it, and Cancel leaves it off. It runs your own harnesses in the background, so
 it uses their plan or API credit while it works. **There are no estimates yet
 of how much: watch your usage closely, or give doppel a budget** (see
 [Budget](#budget)). Onboarding says so in its own step (what it does, what it
@@ -40,15 +42,18 @@ it on, and if you never went through onboarding doppel says it once as its
 first message in the chat.
 
 **Settings → doppel** holds only what cannot be said in a sentence: the
-switch, the harness doppel runs on, the budget it may use, and a list of
+switch, **Review setup**, the harness doppel runs on, the budget it may
+use, what the last 7 days cost and came to, and a list of
 your projects with a switch each for whether doppel watches it. How it
 understands a project, and what else it noted there, is in that project's
 own settings, under **doppel**, to read. What you told or allowed it is not listed anywhere: you
 ask it. Everything else you tell doppel in the
 chat: it learns how you work by itself, and when it does something you do
 not want, you write it ("stop flagging Dependabot PRs") and it keeps to
-that. doppel only runs while raum is open. Fixes, health checks and merging wait for your
-approval by default.
+that. doppel only runs while raum is open. With the suggested setup it
+investigates and, on an agent it can keep from pushing, prepares fixes on
+its own; pushing a fix, health checks
+and merges wait for your approval unless you chose otherwise.
 
 ## Where a project stands
 
@@ -62,8 +67,8 @@ doppel keeps a short record of where each project stands:
   guess from what you typed to your agents in raum and your own commits in the
   last two weeks. Never from messages other agents or doppel sent, and never
   from a prompt when raum could not tell who wrote it. A guess says so, and runs
-  out a week after the last sign of it. When the guess changes, doppel says it
-  in the chat, at most once a day.
+  out a week after the last sign of it. A guess is never said in the chat:
+  it shows in the project's settings, where you can drop it.
 - **When it was last worked on**, or that doppel could not tell.
 
 raum reads releases, deployments, how many people outside the project opened
@@ -105,7 +110,7 @@ all projects, and something a look was already shown is not picked again for
 a week.
 
 doppel understands a project before it does anything of its own there. Until
-it has shown you its first overview of the project, it picks only work that
+it has taken its first overview of the project, it picks only work that
 is due, and no look starts an investigation, a fix or a health check on its
 own: it recommends them instead. It also researches no dependencies,
 explores nothing, makes no guess at what you are working toward and
@@ -236,7 +241,7 @@ project's failures in one sentence that names them: "Still failing, since
 new and needs you (the most pressing with its one action), what it checked
 and what it could not see, per project, and how many looks it took and what
 they cost. When raum was closed during that time, the briefing says first
-from when to when, since nothing was watched then. When nothing was raised,
+when it was closed. When nothing was raised,
 handled or followed up while you were away there is no briefing at all, not
 even that raum was closed: nothing happened, so nothing is said. The last
 briefing stays in the chat as a message.
@@ -270,27 +275,37 @@ cannot read some of its checks.
 
 ## The chat
 
-doppel talks to you the way a messenger does: one conversation, your
-messages on the right, its own on the left, grouped by day. It is bubbles
-only, back and forth: there are no suggested replies, and the only buttons
-are the answers under a question doppel asks. Everything it has to say is a message in it:
+doppel talks to you in one conversation, grouped by day: your messages on
+the right, its answers to you on the left, and between them **its work**,
+one entry for each piece of it. There are no suggested replies, and the
+only buttons are the answers under a question doppel asks.
 
-- **What it writes**: answers to you, investigation reports, and short
-  system lines ("Merged Dependabot PR #12 …"). **Reply** in the **⋯** menu
-  beside one of its messages answers that message: doppel then answers with
-  it in mind. When doppel answers a message that is not right above, its
-  answer quotes it in one line.
-- **Cards**: something nobody is handling, as a message with its stage and
-  kind, a title and why it matters. What can be done about it is in the
-  quiet **⋯** menu beside the message: **Reply**, the recommended action
-  with what it costs ("Investigate · read-only"), the others, and **Mark
-  done**, **Remind me tomorrow**, **Dismiss** and **Dismiss — it's wrong**.
-  **More details** unfolds the evidence, an investigation's report and, folded once more, the exact text an agent would be told. A
-  card a session is working on says so, with **Show the session**. A card
-  from a look doppel started on its own has **Why this?**, which says what
-  it picked and why.
+- **What it writes to you**: answers, and short system lines ("Merged
+  Dependabot PR #12 …"). **Reply** in the **⋯** menu beside one of its
+  messages answers that message: doppel then answers with it in mind. When
+  doppel answers a message that is not right above, its answer quotes it in
+  one line.
+- **Its work**: each card (something nobody is handling) and each duty it
+  follows is **one job** that changes in place as the work goes on, never a
+  message per event. A job shows its project's mark in the project's colour,
+  when it last changed, its title and where it stands: **Working**, **Needs
+  you**, **Waiting on …**, **Done**, or how you put it away (**Dismissed**,
+  **Snoozed**). Under that: what doppel last said about it (else why it
+  matters), who works on it and on which branch, and the pull request it went
+  into as a receipt (number, title, lines added and removed, its checks); a
+  click opens it on GitHub. What doppel wrote along the way (raised, claimed,
+  opened, checks failed, investigated) is folded under it as **N steps**,
+  each with its time. A job moves to where it last changed. What can be done
+  about it is in the quiet **⋯** menu beside it: **Reply**, the recommended
+  action with what it costs ("Investigate · read-only"), the others, what
+  the duty about it offers, and **Mark done**, **Remind me tomorrow**,
+  **Dismiss** and **Dismiss — it's wrong**. **Details** unfolds what kind of
+  finding it is and where in the work, the evidence, an investigation's
+  report and, folded once more, the exact text an agent would be told. A job
+  a session is working on has **Show the session**. One from a look doppel
+  started on its own has **Why this?**, which says what it picked and why.
 - **Questions**: the read-only checks it would like to run, asked together
-  right under its overview with each exact command, **Allow** and **Not
+  once its overview is taken, with each exact command, **Allow** and **Not
   these** under them and **Leave out** in the ⋯ menu for a single one; or a watch or
   routine the repository asks to run, with the exact command or instruction,
   **Allow** and **Not this one**. A question is the one message with buttons
@@ -304,31 +319,54 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   own*, until you start one from its **⋯** menu. A question about where a project stands ("v2.1.0 was
   published on 28 Nov. Do people rely on it?") has **Yes** and **No**, sits
   where it was asked, and doppel says in the chat what your answer changed.
-- **Closed cards** stay as a quiet line where they were closed, with
-  **restore**.
+- **Closed work** stays as its job where it was closed: done with its
+  result, or put away with a quiet line saying how, and **Restore**.
 - **The briefing** from your last return, and once the note on what doppel
   costs.
 
-The conversation runs in a column of reading width. Where the space is wide
-enough, a **panel** stands beside it: doppel itself, large and alive, with
-its status words; **Needs you**, everything that still waits for you, a
-click bringing it into view however far up it is; **Projects**, each with
-its status words, a click addressing your next message to it (`@project`);
-and **What doppel does**, one line each on what it watches, reads,
-investigates and fixes, what waits for your click and how it learns.
-Narrower, a header carries the face and the status words, and what waits
-for you is **pinned** above the conversation with a count; a click brings
-the next one into view. While doppel
+The conversation runs in a column of reading width. While the space is
+shown, doppel's **panel** takes the left sidebar in place of the worktrees:
+doppel itself, large and alive, with its status words; **Needs you**,
+everything that still waits for you, a click bringing it into view however
+far up it is; **Working on**, the jobs doppel or a session it started is at
+right now, each with its project's mark in its colour (nothing while it is
+quiet); **Projects**, each with its status words, a click showing
+that project alone (see below); and **What doppel does**, one line
+each on what it watches, reads, investigates and fixes, what waits for your
+click and how it learns. Going back to the terminals brings the worktrees
+back as you left them. With the sidebar collapsed or hidden, a header
+carries the face and the status words, and what waits for you is
+**pinned** above the conversation with a count; a click brings the next
+one into view. While doppel
 works, the conversation ends in its typing dots with what it is doing.
 
-There is one chat, not one per project and no project filter: doppel writes
+There is one chat, not one per project: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. What you write goes to the
-active project. Start a message with **@** and a project's name to send it there
+its project, in the project's colour. To read one project, show it
+alone: click it under **Projects** in the panel, or pick it from the
+header's menu (**All projects**) where the sidebar has no room. The chat
+then holds only that project: its messages, cards and questions, what of it
+needs you, its all clear, and older messages as you scroll up. A line over
+the conversation says so ("Only my-app · Show all projects"); clicking the
+project again, **All projects** or **Show all projects** shows every
+project again. The briefing, which speaks for all projects, waits for that.
+The choice stays while raum runs, also when you go back to the terminals;
+a toast or banner about another project shows every project again, so what
+it is about is in view. A message you write to all projects stays with the
+project it was written in.
+
+What you write goes to the
+project shown alone, else to the active project. Start a message with **@** and a project's name to send it there
 (`@my-app is the release ready?`; an **@** at the start opens the list of
-projects), or with **@all** for all your projects; a name later in the text
+projects; while one project is shown alone, the one you name is shown
+instead), or with **@all** for all your projects; a name later in the text
 does not move it, and a line above the message box says where it goes ("To
-doppel · my-app", "To doppel · all projects"). **Reply**, in a message's
+doppel · my-app", "To doppel · all projects"). Work you ask for in every
+project ("… in every project", "… for all my projects") goes to each one
+also without **@all**: a task becomes a card in each project with the
+start you asked for, and the line under your message names the projects
+("Starting a fix for "Add a license file" in my-app and shop, each in a
+new worktree."). **Reply**, in a message's
 **⋯** menu, answers that message and goes to its project, whatever the
 message names; choosing another project from the **@** list stops replying.
 Each answer is to one message: doppel answers the message you replied to, or the
@@ -351,16 +389,34 @@ never applied twice. What you typed applies at once, also when it makes
 doppel do less ("stop flagging lint warnings", "stop watching Dependabot",
 "nobody relies on that release"): the line says what changed ("Stopped
 watching Dependabot pull requests in my-app: …") and **Undo** is in its
-**⋯** menu. Starting an investigation or a fix waits for your click as a
-question, and so does everything in a message that looks pasted (very long,
-many lines, or code) or that answers a card written from text outside your
-team. Asking it to
+**⋯** menu. An investigation or a fix you ask for starts at once, as your
+click on its card would, and the line says so ("Starting a fix for "Fix the
+parser" in a new worktree."); one that did not start says why under it.
+Everything in a message that looks pasted (very long, many lines, or code)
+or that answers a card written from text outside your team waits for your
+click as a question instead, a start included: those words are not your
+own orders. Asking it to
 check with you again only ever takes a permission back; switched off stays
 off. Telling it to stay off the web ("don't search the web on your own")
 does the same for the investigations it starts on its own: they then read
 only the project. That holds for the project, or for every project with
 `@all`. No message switches the web back on: **Undo** on that line does, or
 the config (see [What it may do on its own](#what-it-may-do-on-its-own)).
+
+**Dependency updates.** Ask doppel to take care of them ("handle the
+Dependabot PRs", "get the dependency updates green in every project") and
+it starts a fix in a worktree for each update it follows that a fix
+settles: a Dependabot pull request that is red, a major or unclassified
+one, a security alert with a fixed version, the routine updates one fix
+brings together (see [What doppel follows](#what-doppel-follows)). An
+update a fix is already at work on, and one you held, is left alone; at
+most five start in a project for one message. Each fix says in its
+project that it started, and one line there says the rest ("No dependency
+update here waits for a fix.", "2 more dependency updates wait: ask again
+once these are done."). Each fix is followed to its pull request, and the
+thread says when it is green and ready for you to merge. A fix raum runs
+in its sandbox asks before it is pushed unless you set Maintain to Handle
+it (see [Pushing a fix](#pushing-a-fix)).
 
 You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it notes what you said, close to your words, with your
@@ -382,9 +438,10 @@ watching" / "Keep watching" for pasted text, and for an instruction that
 sounds like it is meant everywhere "Only my-app" / "All projects" /
 "Don't", which always asks). A question is
 answered once; after that its answer shows under it ("Saved.", "Saved for
-all projects.", "Started.", "Not now."). Starting from a question counts as
-your own click on the card, the same as **Investigate** or **Fix in a
-worktree** there; a start that did not happen says why under the question.
+all projects.", "Started.", "Not now."). Starting from a question, or from
+your own words, counts as your own click on the card, the same as
+**Investigate** or **Fix in a worktree** there; a start that did not happen
+says why under the question or the line.
 What a message changed can be taken back with **Undo** in the **⋯** menu
 of the line that says so, one Undo per change ("Undo: remove the card",
 "Undo: forget this aim"). Undo puts back only what is still as the message left it: a card
@@ -446,8 +503,8 @@ an investigation, an answer, a look or a step in something it follows, a
 scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
-next to the face stays readable; the chat's header (its panel, where there is
-room) shows the activity
+next to the face stays readable; the chat's header (its panel in the sidebar,
+where the sidebar is open) shows the activity
 anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
 Quitting raum stops everything doppel runs in the background (looks,
@@ -473,10 +530,12 @@ settled:
   shown the newest CI runs on its branch (workflow, result, commit) and
   says which run covers the check, or that none does. raum settles it only
   when that run was shown, passed, and ran at that commit or at a later one
-  that contains it; it says so in your next briefing. The run fails, no run
-  is confirmed for it within a day, or the session left it failing or could
-  not run it: one message in the session's words, pinned until you answer
-  it.
+  that contains it; it says so in your next briefing. The run fails, or the
+  session left it failing: one message in the session's words, pinned until
+  you answer it. What doppel cannot confirm (the session could not run it,
+  the change was never committed, no run covered it within a day) it stops
+  following without a message, since you heard the session say it; it is
+  kept with why, and never counts as passed.
 - **A failure.** A red default branch, a failing deployment or health
   check, an open security alert or audit finding stays open until a watch
   that looked at it reports it gone. A watch doppel could not read, or one
@@ -547,9 +606,11 @@ settled:
   error for 3 hours over enough lines, and until then doppel never says all
   clear. See [Observing the running system](#observing-the-running-system).
 
-doppel never writes to GitHub and never deletes anything without your
-click: a draft reply is copied for you to post, and branches go only on
-Delete merged branches. The judging steps of these five use the budget
+doppel never writes to GitHub without your click, apart from what you
+let it handle in maintenance (merging, and asking Dependabot to rebase or
+re-run, see [Dependency updates](#watches)), and never deletes anything
+without your click: a draft reply is copied for you to post, and branches
+go only on Delete merged branches. The judging steps of these five use the budget
 (see [Budget](#budget)); plain following up does not. The steps for an
 issue, an update and an error answer the same way: one choice from that
 kind's own list, one sentence for you, and only what that choice needs (why,
@@ -592,8 +653,8 @@ message never lets doppel explore on its own. How often, and how:
 | none | general ideas every `ideas_days`, if you set it | nothing |
 
 Nothing happens with `research = "off"`, with the `ideas` source switched
-off, while less than half of the budget is left, or before doppel has shown
-you its first overview of the project.
+off, while less than half of the budget is left, or before doppel has taken
+its first overview of the project.
 
 - **An offer** is one cheap run with no tools at all: it sees only your
   focus and the lines of yours it came from, and suggests one question. The
@@ -664,8 +725,9 @@ session for everything else.
   not), make the change, run the checks and commit it with a message that
   says which checks it ran and how they went, and not to push. On an agent
   that can be kept from pushing (today Codex) it runs in a sandbox without
-  network, and once it has a commit doppel asks you once whether raum
-  should push it (see [Pushing a fix](#pushing-a-fix));
+  network, and once it has a commit raum pushes it where you set the stage
+  to Handle it, and otherwise doppel asks you once whether to (see
+  [Pushing a fix](#pushing-a-fix));
   on any other agent it runs with your
   own agent settings, like a session you start, and you push it yourself
   (the card says so). raum starts it itself, so a fix doppel decides on
@@ -766,6 +828,19 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
+- **It learns how detailed to be, per project.** Your own remarks to
+  doppel, or prompts you typed to your agents while doppel watches your
+  sessions ("keep it short", "your answers are too long"), are read by
+  fixed rules in code, not by a model: two in a row the same way make a
+  habit, and one remark against the habit corrects it at once. Questions,
+  negations, pasted text and anything ambiguous count for nothing. The
+  result only changes how its replies and investigation reports are
+  written, never what doppel may do or which decision it asks you for.
+  Only your own choice can apply to every project, and then only that
+  choice (concise or detailed) is stored, nothing it rested on; a
+  project's own choice or habit wins there. In the project's settings
+  you can review the evidence, change the choice, forget it or share just
+  the choice with your other projects.
 - **It never changes your agents' instruction files.** What doppel
   learns stays in its own lessons and reaches only its own runs and the
   briefs of fixes it starts. It reads a project's `AGENTS.md` and
@@ -893,27 +968,25 @@ noted in words. A note raum does not take
 is not dropped in silence: why goes to the follow-up run when there is one,
 and into raum's log.
 
-**The overview.** When the first study is done, doppel posts its overview
-of the project in the chat, once: what its passes were shown ("I read 5
-files and 12 chats (Claude Code)", each file counted once), one line for
-each of the nine
-areas, what is true right now, what it can see, what it cannot see and why,
-and what it could not find ("If you know, tell me in a reply."). When it
-found running parts it can check, the [one question](#observing-the-running-system)
-about those checks comes right under it. When studies keep failing (three
-in a row), the overview says so and shows what the files alone show, so no
-project stays without one; the next study that finishes posts a full one.
-After you choose **study the project again**, the study ends in a new
-overview too. Until the first overview is shown, doppel starts nothing of
-its own in the project beyond what is due (see
+**The overview.** When the first study is done, doppel takes its overview
+of the project, once: what its passes were shown ("I read 5 files and 12
+chats (Claude Code)", each file counted once), one line for each of the
+nine areas, what is true right now, what it can see, what it cannot see and
+why, and what it could not find. It is not posted in the chat: the
+project's settings show it. When it found running parts it can check, the
+[one question](#observing-the-running-system) about those checks opens
+with it. When studies keep failing (three in a row), the overview is taken
+from what the files alone show, so no project stays without one; the next
+study that finishes takes a full one. After you choose **study the project
+again**, the study ends in a new overview, and that one is the answer in
+the chat. Until the first overview is taken, doppel starts nothing of its
+own in the project beyond what is due (see
 [What it works on](#what-it-works-on)).
 
-**Later.** When a later study changes what it knows about where the project
-runs, how it is watched or its releases, doppel says so in one message
-("How it is watched changed: Sentry `shop-web`: …"). The other areas change
-quietly; the settings view shows them. What it could not find the overview
-says once and the settings view keeps showing; doppel does not ask about it
-again.
+**Later.** What a later study changes (where the project runs, how it is
+watched, its releases, any area) the settings view shows; the chat says
+nothing about it. What it could not find stays listed there; doppel does
+not ask about it.
 
 **Answering and correcting it.** Answer a gap, or say a note is wrong, in
 any message to the project, a reply or not (see
@@ -1002,7 +1075,7 @@ line that fit a short character set, and only when the command passes the
 read-only test below on its own. A part named only in an agent's chat or in text
 anyone can write gets none; one you name in a message to doppel gets its
 check through the next question. All of them are asked together, as **one
-question** in the chat, right under the overview: "May I run these 2
+question** in the chat, once the overview is taken: "May I run these 2
 read-only checks? They run on this computer with your own login, about
 every 30 minutes, and I only speak up when something changes.", then each
 check with its exact command. **Allow** runs every check not left out (each
@@ -1305,8 +1378,8 @@ and Not needed. It moves on by itself when you answer ("you answered;
 waiting for @ana"), when the author replies (it looks again), when the
 issue gets a milestone or is assigned to you (scheduled), and it is done
 when the issue is closed (with GitHub's reason), when a fix it led to is
-merged, or when you switch the `issues` watch off. doppel never writes to
-GitHub: an issue you call not needed is yours to close.
+merged, or when you switch the `issues` watch off. doppel never writes on
+an issue: one you call not needed is yours to close.
 
 **Dependency updates.** doppel does not repeat GitHub's lists to you. What
 needs no judgment is one message per project. Code decides what is in it,
@@ -1322,7 +1395,9 @@ from numbers, checked package names and checked versions:
   (see [What it may do on its own](#what-it-may-do-on-its-own)) doppel
   starts it itself. **Investigate** asks a stronger agent first.
 - **Rebase**: pull requests that have conflicted with the base branch for
-  a day, with the comment that brings them up to date.
+  a day, with the comment that brings them up to date. Where doppel
+  handles maintenance it asks Dependabot itself (below), so only the ones
+  the rebase did not settle are left here.
 - **Waiting**: alerts with no fixed version yet. Alone they are followed
   without a message.
 
@@ -1511,8 +1586,8 @@ missed while raum was closed fires once when raum opens, not once per missed
 slot.
 
 A routine's look behaves like every other background look: when it raises
-something, the card appears and the thread gets the usual "New: …" line;
-when there is nothing to raise, it says nothing.
+something, the card appears in the chat as its own job, with no line
+saying it is new; when there is nothing to raise, it says nothing.
 
 Custom watches and routines are sources like the built-in ones: a card one
 of them raises sits in the stage it declared, a standing instruction that
@@ -1578,6 +1653,16 @@ each entry. An entry no op names needs nothing from doppel: nothing follows
 from it, or a session or a card already has it. A landed card nothing settles
 is shown again at the next look.
 
+**One investigation for one piece of work.** Before an investigation
+starts, doppel reserves it for the project, the card and the evidence the
+card stands on. When a look's escalation, your click and an accepted
+responsibility ask for the same one at once, one run starts, its cost is
+counted once, and each of them gets its result. Right before the run
+starts, each request is checked again on its own terms against the
+settings and the card as they are then. New evidence on the card is new
+work. Scheduled work, fixes and publication also use reservations.
+Each write still requires its own [permission](#what-it-may-do-on-its-own).
+
 raum remembers when you left — the window lost focus, or raum quit while
 you were in it — so coming back can be met with a briefing of what doppel raised, what got handled and how
 (a merged pull request, a session, handled elsewhere, dismissed), which pull
@@ -1589,6 +1674,23 @@ Settings shows the last 7 days for each project: what doppel cost and what
 came of it (looks, cards and how you took them, investigations, fixes).
 Costs a harness does not report are estimated from its token counts and
 list prices, and marked as estimated.
+
+Below that, one line says what came of work you handed over: how many
+failures an accepted responsibility covered (see
+[Taking over a recurring CI investigation](#taking-over-a-recurring-ci-investigation))
+and how many of those doppel finished, verified by code, before anyone
+asked; where you stepped in (you asked for it yourself, declined it or
+took it over); results of what it started on its own that code
+verified; merges of its own that were reverted;
+and how long the foreground watcher was offline while raum was closed. A result counts
+once, however many sources asked for it and however often raum
+restarted, and a revert takes its credit back. Parts that are zero are
+left out; with nothing handed over it says there is no rate yet. In a
+project's settings the jobs behind the counts are listed. It is counted
+on this computer from doppel's own records: no estimate of time saved,
+and nothing is sent anywhere or posted in the chat. Use **Result was wrong** or **Question was unnecessary** on a listed job
+to record feedback. Only your click counts as feedback. A correction removes
+credit for the result.
 
 ## Two tiers
 
@@ -1645,6 +1747,20 @@ for:
 - *Explore*: the exploration you click Explore on (see
   [Exploring toward your focus](#exploring-toward-your-focus)), with the
   same posture and limits as an investigation you click, the web included.
+
+doppel works as a developer would: what belongs together is done together.
+When a look hands a card to the stronger agent and other open cards are the
+same problem (one cause, the same code), they join that card: one
+investigation, one fix, one branch and one pull request settle them all,
+and the chat shows them as one job ("Also: …") with the pull request
+listing what the change also settles. A card joins only where the fix could
+carry it without asking anything new: from the project (never from outside
+text, an issue or a web-informed report), of the same stage of the work
+(so the setup's level for it covers the whole fix), in the same worktree, with no
+fix, investigation or pull request of its own, and not one you said no or
+not now to fixing; at most four join one card. The look proposes which
+cards are one problem; code decides which may join. A joined fix counts
+once toward the fixes doppel starts on its own.
 
 ## Harness contract
 
@@ -1837,7 +1953,99 @@ pace.
 
 ## What it may do on its own
 
-doppel asks before it acts, and it **learns what it may do** from what you
+### The setup: how much it does in each stage
+
+When you switch doppel on for the first time (in onboarding, in Settings →
+doppel, or the first time you open its space), it opens its setup: how much
+it should take off your hands in each stage of your work, from a request to
+production. **Review setup** in Settings → doppel opens the same setup
+later, starting from what is saved, for every project or for one project's
+own exceptions.
+
+| Stage    | What it covers                     | Levels it offers                          |
+| -------- | ---------------------------------- | ----------------------------------------- |
+| Plan     | Issues and requests from people    | Tell me, Get it ready                     |
+| Build    | What your agents finish            | Tell me, Get it ready, Handle it, Merge it |
+| Review   | Pull requests waiting on someone   | Tell me, Get it ready                     |
+| Test     | Checks and CI                      | Tell me, Get it ready, Handle it, Merge it |
+| Release  | Versions, changelogs, tags         | Tell me, Get it ready, Handle it          |
+| Deploy   | Getting it to where it runs        | Tell me, Get it ready                     |
+| Operate  | Production: errors, health, logs   | Tell me, Get it ready, Handle it          |
+| Maintain | Dependencies and security alerts   | Tell me, Get it ready, Handle it, Merge it |
+
+The level is how much of the work doppel does on its own. **Tell me**:
+doppel watches, checks what it finds, and tells you; anything that changes
+code, runs a check against your infrastructure or uses the stronger model
+waits for your click. **Get it ready**: it investigates on its own and
+prepares the fix in a sandbox; pushing it waits for your Allow. **Handle
+it**: raum pushes its fix and opens the pull request without asking (see
+[Pushing a fix](#pushing-a-fix)); you merge it. **Merge it**: it also
+merges that pull request once its checks pass (see
+[Merging its own fixes](#merging-its-own-fixes)), and in Maintain it
+merges green Dependabot updates within the range you allow and keeps them
+moving (see [Dependency updates](#watches)). Each level is the most it
+does there: what the grants below hold back, it does not do. Requests and reviews are other people's
+words and deploying is production, so doppel at most prepares them; a
+merge for a release or in production can ship it, so there it at most
+opens the pull request. Each stage shows what you would see in the chat
+at each level, and what doppel never does there.
+
+**Starting points.** The setup starts from one of three; after that you
+can set any stage on its own.
+
+| Starting point | Levels |
+| -------------- | ------ |
+| Tell me        | every stage Tell me |
+| Get it ready (suggested) | every stage Get it ready, Deploy Tell me |
+| Handle it      | Build, Test, Release, Operate and Maintain Handle it; Plan and Review Get it ready; Deploy Tell me |
+
+None of them merges: **Merge it** is a choice per stage (Build, Test,
+Maintain), and merging Dependabot updates also needs a range of updates
+you allow (`auto_merge_dependabot`). None of them lets doppel run while
+raum is closed.
+
+**Grants beside the levels.** Investigating on its own (`research`),
+fixing on its own (`fix`), running the health checks you allowed
+(`observe`), the web in its own investigations (`research_web`) and the
+Dependabot range are settings of their own (see [Learning](#learning)). A
+stage only caps them: at Tell me investigations and fixes there wait for
+your click, Operate at Tell me keeps health checks to your click, and
+Maintain below Merge it merges no Dependabot update. Raising a stage
+never raises a grant, and lowering one never changes a grant. The one
+exception is your first setup: Get it ready and Handle it set
+investigations and fixes to *on its own* where they are still at their
+default (*when I click*). A grant you switched off, or any grant once a
+setup was saved, stays as it is; the review names it, and giving it back
+is its own choice.
+
+**The review.** Before anything is saved the setup shows exactly what
+would change, for every project or for one project's own exceptions (one
+or the other per save), and what that means in each project it affects:
+per stage, whether investigations, fixes, pushes and merges then run on
+their own, wait for your click, or cannot happen, and why (which setting,
+and whether it is set for every project, by the project, or by the
+repository's `.raum.toml`; or that no installed agent can run a fix
+without pushing). It lists every place where doppel would newly push or
+merge on its own, including where it only would once such an agent is
+installed. Check which agent will do each part, any fallback, recent cost
+and the spending limits. A zero dollar limit allows unlimited API spend.
+A zero plan threshold turns off the plan cutoff. You can change both
+limits when reviewing all projects. Only **Confirm** saves, and only the change you reviewed: if a
+setting the review read changed meanwhile, nothing is saved and you review
+again. A review that changes nothing saves nothing; Back or Cancel saves
+nothing and starts nothing. A project whose permissions date from before
+the setup keeps them until you confirm a change there.
+
+Every project's levels are stored as `[doppel.lifecycle]` in
+`config.toml`; a project's own exceptions go into its `project.toml`
+(`[doppel.lifecycle] release = "handle"`); a committed `.raum.toml` can
+only lower one. A settings file that is there but cannot be read (for
+example a typo in a key that decides what doppel may do) holds everything
+doppel would do on its own wherever it applies, until it reads again.
+
+### Learning
+
+doppel **learns what it may do** from what you
 do. When you started three of the investigations it suggested, started three
 of its fixes yourself, or allowed its checks three times without refusing
 them, it asks in the chat, once: "Should I … on my own in this
@@ -1848,11 +2056,35 @@ of this in Settings: ask doppel in the chat what it may do, and tell it
 there to ask again ("ask me before you fix anything", "ask me before you
 investigate"), which takes the permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
-only take a permission away, never grant one, so nothing an agent read can
-talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
+only take a permission away, so nothing an agent read can talk doppel into
+more autonomy. Investigations you asked for that make up a question about
+one CI workflow (see
+[Taking over a recurring CI investigation](#taking-over-a-recurring-ci-investigation))
+do not count toward this question as well.
+
+The one exception is a stage of the setup: "handle
+releases", "only tell me about deploys" or "get dependency updates ready"
+sets that stage, for the project you wrote in (with `@all`, for every
+project), with a receipt and **Undo**. Code reads your words, not the
+model: a stage goes higher at once only when your own words direct that
+level for that stage, in the scope the message went to, and only after
+the setup ran. A question ("do you handle releases?"), a negation ("don't
+merge updates"), work for one occasion ("fix this failing test once"),
+words for all projects sent to one (or the reverse) change nothing, and
+the line says why; hedged or quoted words, pasted text and a reply about
+one card or duty wait for your click on the exact change. Setting a stage
+to Tell me applies at once. A higher stage never brings a
+grant with it: where it would need one you have not given (investigating
+or fixing on its own, a range of Dependabot updates), nothing changes and
+the line names what is missing. Requests, reviews and deploys are never
+handled, and releases and production never merged. **Undo** puts back
+only what is still as the message left it. Ask "what do you handle?" and
+doppel answers from the same decisions its own steps check right before
+they act. Asking again turns `auto` into `ask`; when it
 already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
-learned, and pushing a fix is never on its own: every fix asks (see
-[Pushing a fix](#pushing-a-fix)).
+learned, and a fix is pushed without asking only in a stage you set to
+Handle it or Merge it (see [Pushing a fix](#pushing-a-fix)), and merged
+only where you set Merge it.
 
 The same keys can be set by hand in `config.toml` (all projects) or a
 project's `project.toml`.
@@ -1902,27 +2134,133 @@ card starts on its own.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
-green, and the card is done when the pull request is merged — not when a
+green (then it is ready for you to merge), and the card is done when the
+pull request is merged — not when a
 later look thinks so. A pull request closed without merging reopens the
 card. A claimed card whose session went quiet for 48
 hours goes back to open. A full ledger never swallows a risk: it takes the
 place of the oldest open card that is not a risk, and when every slot is a
 risk it goes on top of the cap (five more at most).
 
-Auto-merge is strictly opt-in. When enabled, a heartbeat merges (squash) a
-Dependabot PR only if it is not a draft, GitHub reports it mergeable, it has
-checks and every one is green, and its title is a single-package bump of plain release versions (never a
-prerelease) within
-the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
-require a merge queue, grouped updates, `0.x` minor bumps and anything
-doppel cannot classify are left for you. At most three merges per heartbeat,
-each logged in the thread.
+Auto-merge is strictly opt-in. When enabled, doppel merges a Dependabot PR
+only if it is not a draft, GitHub reports it mergeable, at least one check
+passed and none failed or is still running (a pull request whose checks
+were all skipped or neutral counts as having none), and its title is a
+single-package bump of plain release versions (never a prerelease) within
+the allowed range. Pull requests that require a merge queue, Dependabot's
+own grouped updates, `0.x` minor bumps and anything doppel cannot classify
+are left for you.
+
+Two or more such updates are merged together, in one pull request, so CI
+runs once for all of them and nothing lands that was not checked together.
+doppel makes a `doppel/dependency-updates-…` branch on GitHub from the
+default branch and merges each update's own commit into it there, exactly
+as Dependabot made it; one that conflicts with the others is left for the
+next group. It opens the pull request ("Update 6 dependencies (#45, #46,
+…)", the updates listed in it) and merges it once its checks pass on the
+commit GitHub made, with a merge commit where the repository allows one,
+so each update's own pull request shows as merged too (squashed
+otherwise; Dependabot then closes them). If the group fails its checks,
+doppel closes it and tries again with half as many, down to one update
+merged alone, which finds the update that breaks the others in a few
+rounds. A group someone else closes, pushes to or merges is theirs, and
+its updates stay theirs at those commits. A single update is merged
+(squash) as it is, at the head commit doppel checked.
+
+At most ten merges per project a day (a group counts once), none while CI
+on the default branch fails or a deploy failed, and the settings are read
+again before each write. The thread says it once on the project's
+dependency updates job: "Grouped 6 updates in #70. I merge them together
+once its checks pass.", then "Merged #70 with 6 Dependabot updates once
+its checks passed: …", with **Undo**.
+
+Where you set Maintain to **Merge it** in the setup, doppel also keeps
+those updates moving. For a Dependabot pull request it would merge once
+green (its bump is within the allowed range) and that only Dependabot
+wrote, it asks two things on GitHub, each at most once per head commit:
+
+- the comment `@dependabot rebase` once the pull request has conflicted
+  with the base branch for two hours (Dependabot often rebases on its own
+  first);
+- one re-run of the failed jobs when every failing check ran in GitHub
+  Actions (a flaky test then passes without you).
+
+It writes no other comment, review or label anywhere. At most three such
+asks per heartbeat, each checked against your settings again right before
+it is sent; they show in no line of their own, the merge that follows
+does. An update that fails again after its re-run is followed as below.
+
+### Taking over a recurring CI investigation
+
+When you keep asking doppel to investigate the same CI workflow failing on
+the default branch, it can offer to do that step itself. Today this is
+the only recurring work it learns to take over.
+
+- **What counts.** One failing stretch of one workflow (by GitHub's
+  repository and workflow ids, not its name) is one example, once CI was
+  seen passing before it. It counts when you asked for the investigation
+  yourself (your click on its card, or your own typed words, not pasted)
+  and the investigation ended in a decision. Reruns, repeated polls, a
+  restart, a release tag or a second request on the same failure add
+  nothing; a workflow whose name another one shares, or a failure from
+  before raum recorded these ids, does not count. Examples older than 120
+  days drop out.
+- **The question.** After three such failures of one workflow, where
+  investigations in Test already start on their own and doppel did not
+  investigate one of them on its own, it asks once in the chat, in words
+  written by code: the project, the workflow and branch, the three dated
+  failures with run, commit and decision, what an investigation typically
+  costs there (or that it is unknown), and that it stops at the decision.
+  It grants nothing. If what the question rests on no longer holds (you
+  undid a request), doppel takes the question back.
+- **After you accept.** Each failure of that workflow that starts after
+  your answer becomes due work on the one picker. Right before it starts,
+  doppel decides again from the settings in force: one read-only
+  investigation within the budget; with investigations set to ask, one
+  **Investigate** for you on the failure instead; with them off, nothing;
+  work a session or a fix already covers is followed, not repeated; a
+  failure you turned down is left alone. At most one run per failure,
+  also across restarts. The decision goes on the failure; no fix starts
+  from it on its own, and the failure stays open until CI passes again.
+- **Stopping it.** Declining keeps it quiet until you reopen it. Stopping
+  it, Undo and forgetting are recorded as your click with a line in the
+  chat, and a stopped one stays stopped across restarts. The ordinary CI
+  watch goes on either way.
+
+Use the question in chat to review the three examples and answer it.
+The job menu and project settings let you stop the responsibility.
+
+### Getting a release ready
+
+Ask doppel to get a named version ready for release in one project,
+for example “Get raum 0.3.0 ready for release by Friday.” Check the
+resolved date and scope on the job. A request that leaves important
+terms unclear needs another answer before work starts.
+
+The job follows the release pull request, its current commit, the
+version files, changelog, required checks and any blockers you named.
+A new commit invalidates previous proof. A deadline approaching with
+checks outstanding means the release is at risk. You can amend the
+terms, pause the job, take over a check, hand it back or cancel.
+Closing the job yourself records your decision separately from the
+evidence of readiness.
+
+When permitted, doppel prepares a correction in a separate worktree.
+The draft stays local. You decide whether to use it and retain control
+of merging, tagging, publishing and deploying the release.
 
 ### Pushing a fix
 
-No fix pushes itself, and raum pushes one only after your **Allow** on that
-fix's question: one click per fix, always. No setting, no offer and nothing
-said in the chat lets raum push a fix on its own.
+No fix pushes itself. raum pushes one in two cases: in a stage you set to
+**Handle it** in the setup, it pushes the fix and opens its pull request
+without asking, unless the fix changes something that always asks (below),
+its card came from text outside the project or a web-informed report, or
+you said no to pushing its last fix; everywhere else, only after your
+**Allow** on that fix's question, one click per fix. No offer raises a
+stage, and a message raises one only as [Learning](#learning) says.
+Before each push raum records how it was allowed (your Allow, or the
+setup), with the repository, branch, commit and, later, the pull request;
+only a push the setup allowed can lead to a merge of doppel's own.
 
 A fix session doppel can keep from pushing runs in a sandbox without
 network: it changes the code and commits. Then doppel asks once in the
@@ -1936,8 +2274,7 @@ question named and open the pull request. **Not this one** leaves the
 branch where it is, says where, puts the card back as open, and doppel
 does not start another fix of it on its own. The question is written by
 raum from what it recorded: no model can ask it, answer it or change where
-the commit goes. A fix based on text from outside the project asks like
-every other.
+the commit goes. A fix based on text from outside the project always asks.
 
 A fix you click on an agent that cannot be kept from pushing is your own
 session: raum does not push it. If none of your agents can run in such a
@@ -1954,15 +2291,17 @@ the pull request's: doppel asks nothing more about it.
 
 ## When raum is closed
 
-doppel runs inside raum. When raum is closed, nothing is watched. Quitting
-raum stops what doppel runs in the background, and raum notes when it quit.
+All observation stops when raum quits. raum records when it quit.
 If raum stopped without quitting (a crash, the machine turned off), it
 counts from the last minute doppel was running.
 
 When raum starts again:
 
-- An investigation you asked for that quitting (or a crash) cut off is
-  started again, once, and its card says so. An exploration you clicked
+- Before anything starts, an investigation that was reserved or running
+  when raum stopped is reconciled from what can be seen; nothing is
+  started again blindly. An investigation you asked for that quitting (or
+  a crash) cut off is started again, once, and its card says so; cut off a
+  second time, it waits for your click. An exploration you clicked
   goes back to its message for your next click. Anything else that was
   running is not started again; what is still due (checks it owes you,
   routines, a focus) is taken up by the next round as always, within your
@@ -1981,12 +2320,18 @@ and an Allow whose push reached the remote before raum quit gets its pull
 request, without a second push, when you allow it again. A fix whose
 session is still working waits for its turn to end, as always.
 
+doppel's scheduler runs in one process per profile at a time: raum takes
+the profile's lock (`state/doppel/scheduler.lock`) before doppel starts,
+and lets it go when it quits.
+
 ## Configuration
 
-**Settings → doppel** has the global switch, desktop notifications, the
-harness, the budget and the projects with a switch each. The gear in the
-chat's header or panel opens it. Everything else is said in the
-chat or, for the advanced settings, set in `config.toml`.
+**Settings → doppel** has the global switch, **Review setup**, desktop
+notifications, the harness, the budget and the projects with a switch
+each. The gear in the chat's header or panel opens it. Everything else is
+said in the chat or, for the advanced settings, set in `config.toml`.
+Edited by hand, `config.toml` is not reviewed: what you write there
+applies as written.
 
 ```toml
 [doppel]
@@ -2030,6 +2375,47 @@ instead (see [Exploring toward your focus](#exploring-toward-your-focus)).
 `[[doppel.watches]]` and `[[doppel.routines]]` in `config.toml` apply to
 every project (a routine there fires once per project).
 
+
+### Merging its own fixes
+
+Where you set a stage to **Merge it** (Build, Test or Maintain), doppel
+merges the pull request of its own fix once GitHub says its checks pass,
+and only when all of this holds:
+
+- raum's record shows it pushed the fix without asking (see
+  [Pushing a fix](#pushing-a-fix)), and the pull request's head is still
+  the commit raum pushed: anything someone else pushed to it waits for
+  you. A fix pushed on your Allow, or one pushed before raum kept that
+  record, stays yours to merge even where the stage now says Merge it;
+- nobody took the fix over, and you did not say no to it;
+- it changes at most 200 lines, and nothing that always asks (CI,
+  publishing, what agents read, git hooks, doppel's own files);
+- nothing is failing on the default branch or in a deploy;
+- doppel merged fewer than three of its own fixes in the project in the
+  last day.
+
+It merges (squash) at exactly the commit it checked, at most one a
+heartbeat, and reads your settings again right before it does. If the
+card is gone, or the project, repository, pull request or head commit is
+not the one it selected, it sends no merge, even when another pull
+request would qualify. GitHub still enforces the branch's protection. The fix's own entry in the chat
+says "Merged #52 … once its checks passed."
+
+### Undoing a merge
+
+Every line that says doppel merged something by itself (its own fix, or
+Dependabot updates) has **Undo**. It opens GitHub's own revert of each
+merge on the line ("Opened #60 to revert #52. I merge it once its checks
+pass.") and doppel merges that revert once its checks pass on the commit
+GitHub made for it. If its checks fail, someone pushes to it or closes it,
+or no check runs on it in a day, doppel leaves it to you and says so.
+
+A revert, by your Undo or by anyone on the default branch (`git revert`
+or GitHub's Revert button, within a week of the merge), also stops doppel
+merging that kind of work in the project: the project's own level for
+that stage goes from **Merge it** to **Handle it**, and doppel says so on
+the same job. Tell it in the chat to merge there again ("merge dependency
+updates in raum") when you want it back.
 ### Per-project settings
 
 `config.toml` is the default. A project can change it in two places, read in
@@ -2110,10 +2496,34 @@ every project, keyed by project slug:
 - `runtime_state` and `runtime_gaps`, for all projects together: when
   doppel was last running (or raum quit), and each span of ten minutes or
   more in which raum was closed (the newest 100).
+- `attempts`, `attempt_sources` and `action_receipts`: each investigation
+  reserved for one piece of work, who asked for it, and what came of it
+  and what it cost, once each. The week's results are counted from these.
+- `workflow_incidents`, `workflow_examples`, `workflow_responsibilities`,
+  `workflow_runs` and `workflow_state`: the CI failures doppel could tell
+  apart, the ones you had investigated (by ids and dates only), its
+  question and your answers, what it did about each later failure, and a
+  project's reply detail. `reply_shared` holds only the reply detail you
+  chose for every project.
+- `outcomes`, `outcome_checks` and `outcome_evidence` exist for release
+  readiness, the checks and the evidence read for them.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
-is enough to read it. Deleting the file while raum is closed resets doppel for
-every project.
+is enough to read it. Schema changes only add: a raum older than the database
+opens it as it is and keeps its data.
+
+**Starting over.** Switching doppel off keeps your setup and history. To
+start from scratch, go to **Settings → doppel → Start over**, choose
+**Reset doppel…** and confirm **Reset and restart raum**. This permanently
+clears chats, lessons, jobs, approvals, undo history, budgets, custom watches
+and other local doppel settings across this profile, including hidden projects
+and the history of removed projects. raum reopens the first setup. Cancelling
+setup leaves doppel off. It cannot bring the deleted data back.
+
+Reset leaves your repositories, worktrees, terminal sessions and remote
+changes alone. A session already running in a terminal can continue working.
+When you enable doppel again, it can learn from existing project files and
+session history again. Project rules in a committed `.raum.toml` still apply.
 
 Removing a project keeps its doppel data. Adding the same checkout again (the
 same folder) takes it over: a re-added project gets a new slug, and what
@@ -2154,10 +2564,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
-- doppel does not run while raum is closed. A CI run that failed and
-  recovered while raum was closed is not seen. A small helper that would
-  keep following what comes due while raum is closed is planned, not
-  built.
 - doppel starts a fix on its own only with an agent it can keep from
   pushing: today only Codex. With only Claude Code or OpenCode installed, a
   fix starts on your click, as a session with your own flags, and you push
@@ -2197,7 +2603,11 @@ ledger that no longer parses is moved to the `quarantine` table.
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
-  `overview.rs` (the overview, later notes and the settings view).
+  `overview.rs` (the overview and the settings view);
+  `policy.rs` the one decision on what runs on its own, the effective view
+  and the setup's reviewed edits; `workflow.rs` recurring CI
+  investigations; `tally/results.rs` the week's results; `store/delegation.rs`
+  reserved attempts and their receipts and `outcome.rs` release readiness.
   The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
   `crates/raum-core/src/config.rs`.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
@@ -2214,13 +2624,19 @@ ledger that no longer parses is moved to the `quarantine` table.
   paid steps: their gate, one at a time, their runs, and the card Fix,
   Investigate and Clean up work on), `picture.rs` (what a
   project's settings show of it: what is owed and where it stands),
-  `understanding.rs` (posting the overview,
-  answering the check question, the lookups), `mod.rs` (IPC).
+  `understanding.rs` (taking the overview,
+  answering the check question, the lookups), `policy.rs` (the decision
+  read from the files, the ledger and this machine; the setup's review and
+  save), `delegation.rs` (reserving and settling attempts), `workflow.rs`
+  (recurring CI investigations and reply detail in the heartbeat, the
+  picker and the chat), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
 - `frontend/src/components/doppel.tsx` (the face, doppel's tab, and its
-  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown),
+  space), `frontend/src/lib/doppelSpace.ts` (whether the space is shown,
+  the project the chat shows alone, and the sidebar slot its panel is
+  drawn into),
   `doppel-chat.tsx` (the chat), `doppel-samples.tsx` (Show examples, a
   popover never posted to the chat), `settings-modal/doppel.tsx` and
   `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`
@@ -2228,7 +2644,10 @@ ledger that no longer parses is moved to the `quarantine` table.
   (where a project stands), `settings-modal/doppel-understanding.tsx` (how
   doppel understands a project), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
-  `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
+  `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`,
+  `doppel-lifecycle.tsx` (the setup, with `lib/doppelSetup.ts` and
+  `lib/doppelPolicy.ts`), `settings-modal/doppel-week.tsx` (the last 7
+  days and their results).
 
 `RAUM_DOPPEL_LIVE=claude-code|codex|opencode cargo test -p raum doppel -- --ignored`
 runs one real triage look and the reading of one message against a throwaway repository;

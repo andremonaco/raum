@@ -671,3 +671,17 @@ describe("<DoppelRoot> fixes doppel starts on its own", () => {
     expect(shown.textContent).toContain("That session is no longer running.");
   });
 });
+
+it("returns to doppel settings and clears only its onboarding flags after a reset", async () => {
+  localStorage.setItem("raum:doppel-intro-read", "1");
+  localStorage.setItem("raum:keep", "1");
+  invoke.mockImplementation(async (cmd: unknown) => (cmd === "doppel_reset_result" ? true : null));
+  const opened = vi.fn();
+  window.addEventListener("raum:open-settings", opened, { once: true });
+  render(() => <DoppelRoot />);
+  await waitFor(() => expect(opened).toHaveBeenCalledOnce());
+  expect(opened.mock.calls[0][0].detail.section).toBe("doppel");
+  expect(localStorage.getItem("raum:doppel-first-look:p")).toBeNull();
+  expect(localStorage.getItem("raum:doppel-intro-read")).toBeNull();
+  expect(localStorage.getItem("raum:keep")).toBe("1");
+});
