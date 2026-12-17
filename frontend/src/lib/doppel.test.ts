@@ -1765,6 +1765,28 @@ describe("the conversation", () => {
     lastOutput: "",
   });
 
+  it("shows a card that joined another inside that one's job", () => {
+    const v = view({
+      thread: [{ seq: 1, atMs: NOW - 1000, role: "doppel", text: "Test added.", itemId: "join11" }],
+      items: [
+        item({
+          id: "host11",
+          joined: [{ id: "join11", title: "Add the test", why: "", prompt: "" }],
+        }),
+      ],
+      closed: [item({ id: "join11", status: "retired", joinedInto: "host11" })],
+    });
+    const t = doppelTimeline([v]);
+    expect(t.map((e) => e.key)).toEqual(["p:j:i:host11"]);
+    const job = t[0]!.kind === "job" ? t[0]!.job : undefined;
+    expect(job?.messages.map((m) => m.seq)).toEqual([1]);
+    // Its host gone from the view, it is its own job again.
+    const alone = doppelTimeline([
+      view({ closed: [item({ id: "join11", status: "retired", joinedInto: "host11" })] }),
+    ]);
+    expect(alone.map((e) => e.key)).toEqual(["p:j:i:join11"]);
+  });
+
   it("is in time order: messages, and each piece of work where it last changed", () => {
     const v = view({
       thread: [

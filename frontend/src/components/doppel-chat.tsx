@@ -976,6 +976,12 @@ const CardJob: Component<{
           </Show>
         </p>
       </Show>
+      {/* Cards that joined this one: its fix settles them too. */}
+      <Show when={p.item.joined?.length}>
+        <p class="mt-1 text-[12.5px] text-muted-foreground" data-testid="doppel-joined">
+          Also: {p.item.joined!.map((card) => card.title).join(", ")}
+        </p>
+      </Show>
 
       <Show when={working()}>
         {(line) => (

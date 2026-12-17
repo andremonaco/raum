@@ -259,6 +259,24 @@ pub struct DoppelItem {
     /// own task is no verdict on what doppel raises.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_seq: Option<u64>,
+    /// Cards that joined this one because one change settles them all
+    /// ([`Ledger::join_cards`](super::Ledger::join_cards)): its fix, branch
+    /// and pull request take them along.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<JoinedCard>,
+    /// The card this one joined: closed, its work goes on there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joined_into: Option<String>,
+}
+
+/// A card that joined another, as its fix needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JoinedCard {
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    pub prompt: String,
 }
 
 /// Where in the software lifecycle something sits. doppel is meant to keep
@@ -1457,6 +1475,10 @@ pub struct DoppelOp {
     /// ([`crate::doppel::look::fill_from_inputs`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
+    /// For a look's `escalate` with `fix`: other open cards the same change
+    /// settles. Code decides which may join ([`super::Ledger::join_cards`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

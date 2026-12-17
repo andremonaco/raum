@@ -120,6 +120,13 @@ Each names the code that enforces it. Never loosen one without a test.
   A revert, by that Undo or seen on the default branch, lowers the
   project's own level for that stage from Merge to Handle
   (`revert::pull_back`); only the developer's words raise it again.
+- Cards that are one problem are worked as one: a look's `escalate` may
+  name others in `with`, and code alone decides which join
+  (`Ledger::join_cards`): open, from the project, the same stage of the
+  work and the same worktree, no
+  fix, investigation or pull request of their own, not declined or "not
+  now", at most `MAX_JOINED_CARDS`. Joining only carries what a fix of the
+  host may already do; it never widens what a push or merge asks.
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel never writes to a project's agent instruction files

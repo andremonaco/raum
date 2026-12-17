@@ -22,7 +22,8 @@
           "session",
           "note",
           "mode",
-          "inputs"
+          "inputs",
+          "with"
         ],
         "properties": {
           "op": {
@@ -110,6 +111,15 @@
               "enum": [
                 "j111"
               ]
+            }
+          },
+          "with": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
             }
           }
         }

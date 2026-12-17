@@ -116,6 +116,8 @@ struct Subject {
     live: bool,
     pushed: Option<String>,
     why: String,
+    /// The titles of the cards that joined it: the same change settles them.
+    also: Vec<String>,
     evidence: Vec<String>,
 }
 
@@ -137,6 +139,7 @@ impl Subject {
                     live: item.status.is_live(),
                     pushed: item.fix_pushed.clone(),
                     why: item.why.clone(),
+                    also: item.joined.iter().map(|j| j.title.clone()).collect(),
                     evidence: item.evidence.clone(),
                 })
             }
@@ -559,7 +562,13 @@ async fn push_and_open(
     )
     .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     .unwrap_or_default();
-    let body = rules::pr_body(&subject.why, &subject.evidence, &commits, sha);
+    let body = rules::pr_body(
+        &subject.why,
+        &subject.also,
+        &subject.evidence,
+        &commits,
+        sha,
+    );
     let number = match env.pull_request(common, dest, &subject.title, &body).await {
         Ok(number) => number,
         Err(e) => {

@@ -1380,6 +1380,13 @@ pub fn build_research_prompt(project_name: &str, project_root: &str, item: &Dopp
         "Project: {project_name} — {project_root}\n\n# Question\n{}\n\n# Why it came up\n{}\n",
         item.title, item.why
     );
+    // Cards that joined it: the same problem, seen from elsewhere.
+    if !item.joined.is_empty() {
+        p.push_str("\n# The same problem, as it also showed\n");
+        for card in &item.joined {
+            let _ = writeln!(p, "- {}: {}", card.title.trim(), card.why.trim());
+        }
+    }
     if !item.evidence.is_empty() {
         p.push_str("\n# Pointers\n");
         for e in &item.evidence {
@@ -1470,8 +1477,29 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
     if !item.why.trim().is_empty() {
         let _ = write!(p, "\n\nContext: {}", item.why.trim());
     }
+    // Cards that joined this one: the same change settles them, in the
+    // same commit.
+    if !item.joined.is_empty() {
+        p.push_str("\n\nIn the same change, also:\n");
+        for card in &item.joined {
+            let task = if card.prompt.trim().is_empty() {
+                card.title.trim()
+            } else {
+                card.prompt.trim()
+            };
+            let _ = write!(p, "- {task}");
+            if !card.why.trim().is_empty() {
+                let _ = write!(p, " ({})", card.why.trim());
+            }
+            p.push('\n');
+        }
+    }
     if !item.evidence.is_empty() {
-        p.push_str("\n\nPointers:\n");
+        p.push_str(if item.joined.is_empty() {
+            "\n\nPointers:\n"
+        } else {
+            "\nPointers:\n"
+        });
         for e in &item.evidence {
             let _ = writeln!(p, "- {e}");
         }
@@ -2855,6 +2883,31 @@ Only the standing instructions above still hold; each line here was said at the 
         assert!(p.contains("Reachable via src/merge.ts:8."));
         assert!(p.contains("open a pull request"));
         assert_eq!(p.matches("doppel:ab12cd").count(), 1);
+    }
+
+    #[test]
+    fn a_fix_brief_asks_for_the_joined_cards_in_the_same_change() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Fix the refund rounding".into(),
+            why: "Refunds are off by a cent.".into(),
+            prompt: "Round refunds half-even.".into(),
+            evidence: vec!["src/refund.rs:40".into()],
+            joined: vec![crate::doppel::JoinedCard {
+                id: "ef34ab".into(),
+                title: "Add the refund rounding test".into(),
+                why: "Nothing covers it.".into(),
+                prompt: "Test refunds of odd cents.".into(),
+            }],
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item, &Ledger::default());
+        assert!(p.contains(
+            "In the same change, also:\n- Test refunds of odd cents. (Nothing covers it.)\n\
+             \nPointers:\n- src/refund.rs:40"
+        ));
+        // The session binds to the card that carries the fix alone.
+        assert!(!p.contains("doppel:ef34ab"));
     }
 
     #[test]

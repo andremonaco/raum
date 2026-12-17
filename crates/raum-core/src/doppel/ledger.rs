@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, MergedPr, Refusal, Reported, Response, Revert,
-    RevertState, Rule, RunRecord,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, JoinedCard, Ledger, MergedPr, Refusal, Reported,
+    Response, Revert, RevertState, Rule, RunRecord,
 };
 use super::origin::Origin;
 use super::secrets::redact_text;
@@ -138,6 +138,10 @@ pub struct RequestedTask<'a> {
     pub message_seq: u64,
 }
 
+/// The most cards that join one card ([`Ledger::join_cards`]): a fix stays
+/// one change a reviewer can follow.
+pub const MAX_JOINED_CARDS: usize = 4;
+
 /// Why [`Ledger::add_requested`] added nothing: a live card has that title.
 pub const ALREADY_ON_THE_LIST: &str = "it is already on the list";
 
@@ -152,6 +156,8 @@ pub struct ApplyReport {
     pub rules: u32,
     /// Facts learned or forgotten, probes proposed.
     pub knowledge: u32,
+    /// Cards that joined another, one change settling them all.
+    pub joined: u32,
     /// Ops dropped by a guard (cap, duplicate, unknown id, …).
     pub rejected: u32,
     /// Ids of the items added by this run, in order.
@@ -181,6 +187,7 @@ impl ApplyReport {
             + self.retired
             + self.rules
             + self.knowledge
+            + self.joined
             > 0
     }
 }
@@ -192,6 +199,91 @@ impl Ledger {
 
     pub fn item_mut(&mut self, id: &str) -> Option<&mut DoppelItem> {
         self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    /// Fold the open cards `with` into open card `host`: they are one
+    /// problem, so one investigation, one fix, one branch and one pull
+    /// request settle them all, as a developer would bundle them. A card joins only where a fix doppel
+    /// starts on `host` could carry it without asking anything new: open,
+    /// from the project (never from outside text, an issue or a web-informed
+    /// report), in the same worktree, with no fix, investigation or pull
+    /// request of its own going, and not one the developer said no or not
+    /// now to fixing. At most [`MAX_JOINED_CARDS`] join one card. Each that
+    /// joins closes as joined, its evidence, sources and task carried over.
+    /// Returns the ids that joined.
+    pub fn join_cards(&mut self, host: &str, with: &[String], now_ms: u64) -> Vec<String> {
+        let Some(h) = self.items.iter().find(|i| i.id == host) else {
+            return Vec::new();
+        };
+        if h.status != ItemStatus::Open || super::authority::item_is_outside(h) {
+            return Vec::new();
+        }
+        let (worktree, title, stage) = (h.worktree.clone(), h.title.clone(), h.work_stage());
+        let room = MAX_JOINED_CARDS.saturating_sub(h.joined.len());
+        let mut ids: Vec<String> = Vec::new();
+        for id in with.iter().map(|id| id.trim()) {
+            if ids.len() == room || id == host || ids.iter().any(|j| j == id) {
+                continue;
+            }
+            let joins = self.items.iter().find(|i| i.id == id).is_some_and(|c| {
+                c.status == ItemStatus::Open
+                    && !super::authority::item_is_outside(c)
+                    && c.watch.as_deref() != Some(super::WATCH_ISSUES)
+                    && !c.research_is_outside()
+                    && c.worktree == worktree
+                    // The setup's level for the host's stage is what the fix
+                    // may do: a card of another stage would ride on it.
+                    && c.work_stage() == stage
+                    && !c.research_running
+                    && !c.fix_declined
+                    && !c.fix_not_now
+                    && c.pr.as_ref().is_none_or(|pr| pr.state != "open")
+            });
+            if joins {
+                ids.push(id.to_string());
+            }
+        }
+        let mut carried: Vec<DoppelItem> = Vec::new();
+        for item in &mut self.items {
+            if !ids.contains(&item.id) {
+                continue;
+            }
+            carried.push(item.clone());
+            item.status = ItemStatus::Retired;
+            item.joined_into = Some(host.to_string());
+            item.note = Some(redact_text(&format!(
+                "Joined “{title}”: one change settles both."
+            )));
+            item.updated_at_ms = now_ms;
+            item.closed_at_ms = now_ms;
+            item.joined.clear();
+        }
+        let Some(h) = self.item_mut(host) else {
+            return Vec::new();
+        };
+        for c in carried {
+            for e in c.evidence {
+                if !h.evidence.contains(&e) {
+                    h.evidence.push(e);
+                }
+            }
+            for s in c.sources {
+                if !h.sources.contains(&s) {
+                    h.sources.push(s);
+                }
+            }
+            h.joined.push(JoinedCard {
+                id: c.id,
+                title: c.title,
+                why: c.why,
+                prompt: c.prompt,
+            });
+            h.joined.extend(c.joined);
+        }
+        if !ids.is_empty() {
+            h.updated_at_ms = now_ms;
+        }
+        ids
     }
 
     /// Apply the observer's ops. Unknown or disallowed ops are counted as
@@ -251,6 +343,10 @@ impl Ledger {
                     });
                     match (id, mode) {
                         (Ok(id), Ok(mode)) => {
+                            // The cards that are the same problem join it:
+                            // one investigation, one fix, one pull request.
+                            let with = op.with.as_deref().unwrap_or_default();
+                            report.joined += self.join_cards(&id, with, now_ms).len() as u32;
                             report.escalations.push(Escalation {
                                 item_id: id.clone(),
                                 mode,
@@ -2294,6 +2390,94 @@ mod tests {
             2,
         );
         assert_eq!((r.added, r.rejected), (0, 1));
+    }
+
+    #[test]
+    fn a_fix_takes_the_cards_one_change_settles_along() {
+        let titles = [
+            "Fix the refund rounding",
+            "Add the refund rounding test",
+            "Stop the refund log spam",
+            "From an issue",
+            "Declined before",
+            "Another worktree",
+            "From outside text",
+        ];
+        let mut l = ledger_with(&titles);
+        l.items[1].sources = vec!["ci:main".into()];
+        l.items[1].evidence = vec!["tests/refund.rs:12".into()];
+        l.items[3].watch = Some(super::super::WATCH_ISSUES.into());
+        l.items[4].fix_declined = true;
+        l.items[5].worktree = Some("/w/other".into());
+        l.items[6].outside_input = true;
+        let mut other_stage = add("Deploy the refund service");
+        other_stage.kind = Some("risk".into());
+        l.apply_ops(
+            &DoppelOps {
+                ops: vec![other_stage],
+                ..DoppelOps::default()
+            },
+            LedgerLimits {
+                max_open: 50,
+                ..LedgerLimits::default()
+            },
+            8,
+        );
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        l.items[7].source_stage = Some(crate::doppel::Stage::Operate);
+        assert_ne!(l.items[7].work_stage(), l.items[0].work_stage());
+        let mut esc = op("escalate", &ids[0]);
+        esc.mode = Some("fix".into());
+        esc.with = Some(ids[1..].iter().cloned().chain(["nope00".into()]).collect());
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![esc],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            9,
+        );
+        assert_eq!(r.joined, 2);
+        assert!(r.changed());
+        let host = &l.items[0];
+        assert_eq!(
+            host.joined
+                .iter()
+                .map(|j| j.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Add the refund rounding test", "Stop the refund log spam"]
+        );
+        assert!(host.sources.contains(&"ci:main".to_string()));
+        assert!(host.evidence.contains(&"tests/refund.rs:12".to_string()));
+        for joined in &l.items[1..3] {
+            assert_eq!(joined.status, ItemStatus::Retired);
+            assert_eq!(joined.joined_into.as_deref(), Some(ids[0].as_str()));
+            assert_eq!(joined.closed_at_ms, 9);
+        }
+        for kept in &l.items[3..] {
+            assert_eq!(kept.status, ItemStatus::Open, "{}", kept.title);
+        }
+        // A card that joined cannot be a host; an investigation takes the
+        // same cards along as a fix.
+        assert!(l.join_cards(&ids[1], &[ids[3].clone()], 10).is_empty());
+        l.items[4].fix_declined = false;
+        let mut research = op("escalate", &ids[0]);
+        research.mode = Some("research".into());
+        research.with = Some(vec![ids[4].clone()]);
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![research],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            11,
+        );
+        assert_eq!(r.joined, 1);
+        // At most four join one card.
+        let mut l = ledger_with(&["a", "b", "c", "d", "e", "f"]);
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(l.join_cards(&ids[0], &ids[1..], 12).len(), MAX_JOINED_CARDS);
+        assert!(l.join_cards(&ids[0], &ids[5..], 13).is_empty());
     }
 
     #[test]

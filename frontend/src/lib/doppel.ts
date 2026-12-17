@@ -146,6 +146,18 @@ export interface DoppelItem {
   because?: string;
   /** The chat message the developer asked for it in. */
   requestedSeq?: number;
+  /** Cards that joined this one: its fix and pull request settle them too. */
+  joined?: DoppelJoinedCard[];
+  /** The card this one joined; its work goes on there. */
+  joinedInto?: string;
+}
+
+/** Mirror of `raum_core::doppel::JoinedCard`. */
+export interface DoppelJoinedCard {
+  id: string;
+  title: string;
+  why: string;
+  prompt: string;
 }
 
 /** Mirror of `raum_core::doppel::FixPr`. */
@@ -3641,24 +3653,33 @@ export function doppelTimeline(
     // Every card is a job, live or closed; a duty becomes one once doppel
     // wrote about it.
     const jobs = new Map<string, DoppelJob>();
+    // A card that joined another is part of that one's job: what is said
+    // about it goes there.
+    const host = new Map<string, string>();
+    for (const item of [...view.items, ...view.closed]) {
+      if (item.joinedInto && shown.has(item.joinedInto)) host.set(item.id, item.joinedInto);
+    }
     for (const item of view.items) {
+      if (host.has(item.id)) continue;
       jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: false, messages: [] });
     }
     for (const item of view.closed) {
+      if (host.has(item.id)) continue;
       jobs.set(`i:${item.id}`, { id: `i:${item.id}`, item, closed: true, messages: [] });
     }
+    const jobOfCard = (id: string) => jobs.get(`i:${host.get(id) ?? id}`);
     const duties = view.duties ?? [];
     for (const duty of duties) {
       if (!doppelDutyLive(duty) || !duty.itemId) continue;
-      const job = jobs.get(`i:${duty.itemId}`);
+      const job = jobOfCard(duty.itemId);
       if (job && !job.duty) job.duty = duty;
     }
     const jobOf = (message: DoppelMessage): DoppelJob | undefined => {
-      if (message.itemId && shown.has(message.itemId)) return jobs.get(`i:${message.itemId}`);
+      if (message.itemId && shown.has(message.itemId)) return jobOfCard(message.itemId);
       if (!message.dutyId) return undefined;
       const duty = duties.find((d) => d.id === message.dutyId);
       const live = duty && doppelDutyLive(duty) ? duty : undefined;
-      if (live?.itemId && shown.has(live.itemId)) return jobs.get(`i:${live.itemId}`);
+      if (live?.itemId && shown.has(live.itemId)) return jobOfCard(live.itemId);
       const id = `d:${message.dutyId}`;
       let job = jobs.get(id);
       if (!job) {

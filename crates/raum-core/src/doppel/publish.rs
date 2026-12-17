@@ -128,15 +128,31 @@ pub const ON_THE_REMOTE: &str =
 /// The fix's base could not be found, so what it changes is unknown.
 pub const UNKNOWN_CHANGE: &str = "raum could not tell what the fix changes, so it did not push.";
 
-/// The pull request's body: why, the evidence, the commits' own messages
-/// (the fix brief asks for what changed and which checks ran), and who
-/// pushed. Redacted.
+/// The pull request's body: why, what else the same change settles (the
+/// cards that joined), the evidence, the commits' own messages (the fix
+/// brief asks for what changed and which checks ran), and who pushed.
+/// Redacted.
 #[must_use]
-pub fn pr_body(why: &str, evidence: &[String], commits: &str, sha: &str) -> String {
+pub fn pr_body(
+    why: &str,
+    also: &[String],
+    evidence: &[String],
+    commits: &str,
+    sha: &str,
+) -> String {
     let mut body = String::new();
     if !why.trim().is_empty() {
         body.push_str(why.trim());
         body.push_str("\n\n");
+    }
+    if !also.is_empty() {
+        body.push_str("The same change also settles:\n");
+        for title in also {
+            body.push_str("- ");
+            body.push_str(title.trim());
+            body.push('\n');
+        }
+        body.push('\n');
     }
     let evidence: Vec<&String> = evidence
         .iter()
@@ -360,6 +376,7 @@ mod tests {
     fn the_pull_request_body_is_redacted_and_says_who_pushed() {
         let body = pr_body(
             "The cache key ignores the tenant.",
+            &[],
             &["src/cache.rs:12".to_string()],
             "Key the cache by tenant\n\nChecks: cargo test (passed).\ntoken=ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
             "0123456789",
@@ -369,6 +386,17 @@ mod tests {
         assert!(!body.contains("ghp_0123"), "{body}");
         assert!(body.ends_with(
             "Prepared by doppel in a session that could not push; raum pushed commit 0123456."
+        ));
+        let body = pr_body(
+            "Refunds are off by a cent.",
+            &["Add the refund rounding test".to_string()],
+            &["src/refund.rs:40".to_string()],
+            "",
+            "0123456789",
+        );
+        assert!(body.starts_with(
+            "Refunds are off by a cent.\n\nThe same change also settles:\n\
+             - Add the refund rounding test\n\n- src/refund.rs:40\n"
         ));
     }
 }

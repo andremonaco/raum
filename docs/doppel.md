@@ -1703,6 +1703,20 @@ for:
   [Exploring toward your focus](#exploring-toward-your-focus)), with the
   same posture and limits as an investigation you click, the web included.
 
+doppel works as a developer would: what belongs together is done together.
+When a look hands a card to the stronger agent and other open cards are the
+same problem (one cause, the same code), they join that card: one
+investigation, one fix, one branch and one pull request settle them all,
+and the chat shows them as one job ("Also: …") with the pull request
+listing what the change also settles. A card joins only where the fix could
+carry it without asking anything new: from the project (never from outside
+text, an issue or a web-informed report), of the same stage of the work
+(so the setup's level for it covers the whole fix), in the same worktree, with no
+fix, investigation or pull request of its own, and not one you said no or
+not now to fixing; at most four join one card. The look proposes which
+cards are one problem; code decides which may join. A joined fix counts
+once toward the fixes doppel starts on its own.
+
 ## Harness contract
 
 doppel is its own harness on top of whichever agent harness it is given. All

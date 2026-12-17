@@ -179,7 +179,8 @@ pub fn look_inputs(
 /// op's `inputs` may name only this run's journal ids. The op item is
 /// [`ops_schema_for`]'s with the look's ops; `sources` and `watch` are left
 /// out (code fills them), and there is no `reply`. With no journal input,
-/// `inputs` can only be null.
+/// `inputs` can only be null. Where it may hand a card on, `with` names the
+/// cards a fix takes along.
 #[must_use]
 pub fn look_schema(inputs: &[LookInput], escalate: bool) -> Value {
     let mut ops: Vec<&str> = LOOK_OPS.to_vec();
@@ -207,9 +208,19 @@ pub fn look_schema(inputs: &[LookInput], escalate: bool) -> Value {
             },
         );
     }
+    // The cards a fix takes along (`Ledger::join_cards` decides which).
+    if escalate && let Some(properties) = item["properties"].as_object_mut() {
+        properties.insert(
+            "with".into(),
+            json!({ "type": ["array", "null"], "items": { "type": "string" } }),
+        );
+    }
     if let Some(required) = item["required"].as_array_mut() {
         required.retain(|r| r != "sources" && r != "watch");
         required.push(json!("inputs"));
+        if escalate {
+            required.push(json!("with"));
+        }
     }
     json!({
         "type": "object",
