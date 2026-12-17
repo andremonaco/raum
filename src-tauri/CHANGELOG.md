@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/andremonaco/raum/releases/tag/v0.2.2) - 2026-12-17
+
+### Added
+
+- feat(doppel): reset local data and reopen first-time setup
+- feat(doppel): recover delegated work and follow CI and release outcomes
+- feat(doppel): review setup changes against one permission policy
+- feat(doppel): cards that are one problem are worked as one
+- feat(doppel): Dependabot updates are merged together in one pull request
+- feat(doppel): merges stop on red, cap at ten a day and can be undone
+- feat(doppel): the setup's fourth level, Merge it, lets doppel merge its own fixes
+- feat(doppel): the chat stops saying what doppel noticed on its own
+- feat(doppel): handled maintenance asks Dependabot to rebase and re-runs a failed check
+- feat(doppel): a one-time setup decides how much doppel does in each stage
+- feat(doppel): each piece of work is one job that changes in place
+
+
 ## [0.2.1](https://github.com/andremonaco/raum/releases/tag/v0.2.1) - 2026-12-10
 
 ### Added
