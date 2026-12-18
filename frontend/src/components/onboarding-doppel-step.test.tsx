@@ -6,7 +6,7 @@
  * setup's confirmation, and Cancel leaves it off. Seeing it counts as the
  * intro.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn(async (..._args: unknown[]): Promise<unknown> => null);
@@ -207,10 +207,22 @@ describe("<OnboardingDoppelStep>", () => {
   });
 
   describe("the setup", () => {
+    const LEVEL_NAME: Record<string, string> = {
+      tell: "Tell me",
+      prepare: "Get it ready",
+      handle: "Handle it",
+      merge: "Merge it",
+    };
+    const rows = () => screen.getAllByTestId("doppel-lifecycle-stage");
+    /** Each stage's row as its name and level: "BuildHandle it". */
     const stages = () =>
-      screen.getAllByTestId("doppel-lifecycle-stage").map((b) => b.textContent ?? "");
-    const choices = () =>
-      screen.getAllByTestId("doppel-lifecycle-level").map((b) => ({
+      rows().map(
+        (r) => `${r.getAttribute("aria-label")}${LEVEL_NAME[r.getAttribute("data-level") ?? ""]}`,
+      );
+    const levels = (i: number) => within(rows()[i]!).getAllByTestId("doppel-lifecycle-level");
+    /** The levels stage `i` offers, and the one chosen. */
+    const choices = (i: number) =>
+      levels(i).map((b) => ({
         level: b.getAttribute("data-level"),
         checked: b.getAttribute("aria-checked") === "true",
       }));
@@ -243,7 +255,7 @@ describe("<OnboardingDoppelStep>", () => {
         "MaintainGet it ready",
       ]);
       // Requests are other people's words: at most prepared.
-      expect(choices()).toEqual([
+      expect(choices(0)).toEqual([
         { level: "tell", checked: false },
         { level: "prepare", checked: true },
       ]);
@@ -251,7 +263,7 @@ describe("<OnboardingDoppelStep>", () => {
         "Answering anyone in your name",
       );
       expect(screen.getByTestId("doppel-lifecycle").textContent).toContain(
-        "Change it any time in the chat",
+        "I work only while raum is open",
       );
       // Nothing is saved by passing the screen.
       expect(called("doppel_setup_apply")).toHaveLength(0);
@@ -260,14 +272,14 @@ describe("<OnboardingDoppelStep>", () => {
 
     it("shows what the developer would see, and switches on with the confirmed review", async () => {
       await on();
-      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-stage")[1]!);
-      expect(choices().map((c) => c.level)).toEqual(["tell", "prepare", "handle", "merge"]);
+      await fireEvent.click(within(rows()[1]!).getByTestId("doppel-lifecycle-name"));
+      expect(choices(1).map((c) => c.level)).toEqual(["tell", "prepare", "handle", "merge"]);
       const see = () => screen.getByText(/fix\/booking/).textContent ?? "";
       expect(see()).toContain("pushing it waits for you");
-      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-level")[3]!);
+      await fireEvent.click(levels(1)[3]!);
       expect(see()).toContain("merged #54 once its checks passed");
       expect(stages()[1]).toBe("BuildMerge it");
-      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-level")[0]!);
+      await fireEvent.click(levels(1)[0]!);
       expect(see()).toContain("stopped without testing");
       expect(stages()[1]).toBe("BuildTell me");
       expect(state()).toBe("doppel switches on once you confirm the setup below");
@@ -328,18 +340,7 @@ describe("<OnboardingDoppelStep>", () => {
         "OperateHandle it",
         "MaintainMerge it",
       ]);
-      await fireEvent.click(screen.getAllByTestId("doppel-lifecycle-stage")[4]!);
-      expect(choices().map((c) => c.level)).toEqual(["tell", "prepare", "handle"]);
-    });
-
-    it("walks the stages with Next", async () => {
-      await on();
-      await fireEvent.click(screen.getByTestId("doppel-lifecycle-next"));
-      expect(screen.getByTestId("doppel-lifecycle-next").textContent).toBe("Next: Review");
-      const selected = screen
-        .getAllByTestId("doppel-lifecycle-stage")
-        .findIndex((b) => b.getAttribute("aria-selected") === "true");
-      expect(selected).toBe(1);
+      expect(choices(4).map((c) => c.level)).toEqual(["tell", "prepare", "handle"]);
     });
   });
 });

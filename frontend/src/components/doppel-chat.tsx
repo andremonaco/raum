@@ -180,7 +180,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
-import { DoppelLifecycleSetup } from "./doppel-lifecycle";
 import {
   doppelResponsibilityAnswer,
   doppelResponsibilityAsked,
@@ -211,35 +210,6 @@ const NEAR_END_PX = 64;
 const NEAR_TOP_PX = 40;
 /** Messages a page holds. */
 const PAGE = 40;
-
-/** What doppel does, as its panel says it: one line each, in the order the
- *  work goes. Nothing here is a setting; Settings → doppel holds those. */
-const DOPPEL_ABILITIES: readonly { what: string; how: string }[] = [
-  {
-    what: "Watches",
-    how: "Failing CI, reviews waiting on you, security alerts, deployments, new issues and dependency updates.",
-  },
-  {
-    what: "Reads your sessions",
-    how: "What your agents finish with, so work left half done does not get lost.",
-  },
-  {
-    what: "Investigates",
-    how: "Digs into a finding on the stronger model and reports back here.",
-  },
-  {
-    what: "Fixes",
-    how: "In a fresh worktree, never in your checkout. It opens the pull request on its own only where you let it handle the work.",
-  },
-  {
-    what: "Does what you set",
-    how: "How much it does in each stage of your work is yours to set: tell me, get it ready, handle it, or merge it.",
-  },
-  {
-    what: "Learns",
-    how: "From your clicks and replies. Tell it what to stop flagging, or @ a project to talk about it.",
-  },
-];
 
 /** The usage bar's fill, in the tones of the sidebar's usage meters. */
 const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
@@ -3221,21 +3191,29 @@ export const DoppelChat: Component<{
                 </Show>
               </ol>
 
-              {/* The one-time setup, until it ran: how much doppel does in
-                  each stage of the work. Older backends send no levels at
-                  all, and then nothing is asked. */}
+              {/* Until the setup ran: where to set how much doppel does.
+                  The setup itself is in Settings. Older backends send no
+                  levels at all, and then nothing is asked. */}
               <Show when={props.view.settings.lifecycle === null}>
                 <section
-                  class="mt-8 rounded-2xl border border-border-subtle px-5 py-4"
+                  class="mt-8 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl border border-border-subtle px-5 py-4"
                   aria-label="How much doppel takes off your hands"
                   data-testid="doppel-setup"
                 >
-                  <h3 class="text-[15px] font-semibold">What should I take off your hands?</h3>
-                  <p class="mb-4 mt-0.5 text-[13px] text-muted-foreground">
-                    Your work, from a request to production. Set each stage once; I start from
-                    there.
-                  </p>
-                  <DoppelLifecycleSetup />
+                  <div>
+                    <h3 class="text-[15px] font-semibold">What should I take off your hands?</h3>
+                    <p class="mt-0.5 text-[13px] text-muted-foreground">
+                      Choose how far I go in each stage of your work.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="rounded-lg bg-primary px-3 py-1.5 text-[13px] font-medium text-primary-foreground"
+                    onClick={openDoppelSettings}
+                    data-testid="doppel-setup-open"
+                  >
+                    Open setup
+                  </button>
                 </section>
               </Show>
 
@@ -3694,25 +3672,6 @@ export const DoppelChat: Component<{
                     )}
                   </For>
                 </ul>
-              </section>
-
-              <section
-                class="border-t border-border-subtle px-5 py-4"
-                data-testid="doppel-abilities"
-              >
-                <h3 class="text-[12.5px] font-medium text-muted-foreground">What doppel does</h3>
-                <dl class="mt-2.5 space-y-3">
-                  <For each={DOPPEL_ABILITIES}>
-                    {(a) => (
-                      <div>
-                        <dt class="text-[13px] font-medium text-foreground">{a.what}</dt>
-                        <dd class="mt-0.5 text-[12.5px] leading-relaxed text-foreground-subtle">
-                          {a.how}
-                        </dd>
-                      </div>
-                    )}
-                  </For>
-                </dl>
               </section>
             </aside>
           </Portal>

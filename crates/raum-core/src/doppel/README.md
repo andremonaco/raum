@@ -251,14 +251,18 @@ Each names the code that enforces it. Never loosen one without a test.
   the user asked for the study (`understanding::take_overview`), no count
   of issues it does not follow, and no check it could not confirm
   (`duty::verify::set_aside`). Those show in the project's settings.
-- Settings → doppel holds the switch, **Review setup**, urgent desktop
+- Settings → doppel holds the switch, the setup, urgent desktop
   notifications, the harness, the budget with a read-only line of last
   week's cost and results, and the projects with a switch each.
-- The setup (`doppel-lifecycle.tsx`) is one screen in onboarding, in the
-  chat while it never ran, and behind Review setup: three starting points
-  (none merges, none runs while raum is closed), each stage's level, the
-  grants as their own choices, then the backend's review; only Confirm
-  saves. A first enable stays a draft until then.
+- The setup (`doppel-lifecycle.tsx`) is one screen in onboarding and, once
+  it ran, always in Settings → doppel; the chat only links there while it
+  never ran, and never holds it. Three starting points (none merges, none
+  runs while raum is closed), then one grid of every stage against the
+  same four levels (a level a stage cannot take is simply not there), the
+  grants as rows with a dropdown each, and the backend's review; only the
+  review's Save saves, and Review and save is off until something changed.
+  Keep its text short: a label and a control, one line of explanation at
+  most. A first enable stays a draft until then.
   What doppel knows of a project is in that project's settings. Never add a
   behaviour toggle or a list of what it was told.
 - Where it is switched on, show `DOPPEL_USAGE_DISCLAIMER`.

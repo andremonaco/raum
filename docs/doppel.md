@@ -42,7 +42,7 @@ it on, and if you never went through onboarding doppel says it once as its
 first message in the chat.
 
 **Settings → doppel** holds only what cannot be said in a sentence: the
-switch, **Review setup**, the harness doppel runs on, the budget it may
+switch, what doppel does (its setup), the harness doppel runs on, the budget it may
 use, what the last 7 days cost and came to, and a list of
 your projects with a switch each for whether doppel watches it. How it
 understands a project, and what else it noted there, is in that project's
@@ -330,10 +330,8 @@ doppel itself, large and alive, with its status words; **Needs you**,
 everything that still waits for you, a click bringing it into view however
 far up it is; **Working on**, the jobs doppel or a session it started is at
 right now, each with its project's mark in its colour (nothing while it is
-quiet); **Projects**, each with its status words, a click showing
-that project alone (see below); and **What doppel does**, one line
-each on what it watches, reads, investigates and fixes, what waits for your
-click and how it learns. Going back to the terminals brings the worktrees
+quiet); and **Projects**, each with its status words, a click showing
+that project alone (see below). Going back to the terminals brings the worktrees
 back as you left them. With the sidebar collapsed or hidden, a header
 carries the face and the status words, and what waits for you is
 **pinned** above the conversation with a count; a click brings the next
@@ -1955,12 +1953,20 @@ pace.
 
 ### The setup: how much it does in each stage
 
-When you switch doppel on for the first time (in onboarding, in Settings →
-doppel, or the first time you open its space), it opens its setup: how much
-it should take off your hands in each stage of your work, from a request to
-production. **Review setup** in Settings → doppel opens the same setup
-later, starting from what is saved, for every project or for one project's
-own exceptions.
+When you switch doppel on for the first time (in onboarding or in Settings
+→ doppel), it opens its setup: how much it should take off your hands in
+each stage of your work, from a request to production. Afterwards the
+setup is always there under **What doppel does** in Settings → doppel,
+showing what is saved, for every project or for one project's own
+exceptions. Where doppel is on but the setup never ran, its chat has a
+button that opens it there.
+
+It is one grid: a row per stage, a column per level, and a stop wherever
+the stage can take that level, filled up to the one you chose. Below it,
+the stage you last touched shows what you would see in the chat at its
+level and what doppel never does there; the grants follow as rows with a
+dropdown each. **Review and save** is available once something changed,
+**Discard** goes back to what is saved.
 
 | Stage    | What it covers                     | Levels it offers                          |
 | -------- | ---------------------------------- | ----------------------------------------- |
@@ -1987,8 +1993,7 @@ moving (see [Dependency updates](#watches)). Each level is the most it
 does there: what the grants below hold back, it does not do. Requests and reviews are other people's
 words and deploying is production, so doppel at most prepares them; a
 merge for a release or in production can ship it, so there it at most
-opens the pull request. Each stage shows what you would see in the chat
-at each level, and what doppel never does there.
+opens the pull request.
 
 **Starting points.** The setup starts from one of three; after that you
 can set any stage on its own.
@@ -2030,10 +2035,12 @@ merge on its own, including where it only would once such an agent is
 installed. Check which agent will do each part, any fallback, recent cost
 and the spending limits. A zero dollar limit allows unlimited API spend.
 A zero plan threshold turns off the plan cutoff. You can change both
-limits when reviewing all projects. Only **Confirm** saves, and only the change you reviewed: if a
-setting the review read changed meanwhile, nothing is saved and you review
-again. A review that changes nothing saves nothing; Back or Cancel saves
-nothing and starts nothing. A project whose permissions date from before
+limits when reviewing all projects. What each project then does and who
+does the work are folded under **What it means in each project**. Only
+**Save** in the review saves (**Switch on doppel** the first time), and
+only the change you reviewed: if a setting the review read changed
+meanwhile, nothing is saved and you review again. A review that changes
+nothing saves nothing; Back or Cancel saves nothing and starts nothing. A project whose permissions date from before
 the setup keeps them until you confirm a change there.
 
 Every project's levels are stored as `[doppel.lifecycle]` in
@@ -2326,7 +2333,7 @@ and lets it go when it quits.
 
 ## Configuration
 
-**Settings → doppel** has the global switch, **Review setup**, desktop
+**Settings → doppel** has the global switch, the setup, desktop
 notifications, the harness, the budget and the projects with a switch
 each. The gear in the chat's header or panel opens it. Everything else is
 said in the chat or, for the advanced settings, set in `config.toml`.

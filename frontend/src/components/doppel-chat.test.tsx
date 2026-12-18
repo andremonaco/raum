@@ -1484,7 +1484,12 @@ describe("<DoppelChat> the one-time setup", () => {
     chat(view({ settings: { ...view().settings, lifecycle: null } }));
     const setup = screen.getByTestId("doppel-setup");
     expect(setup.textContent).toContain("What should I take off your hands?");
-    expect(within(setup).getAllByTestId("doppel-lifecycle-stage")).toHaveLength(8);
+    // The setup itself is in Settings: the chat only leads there.
+    expect(within(setup).queryByTestId("doppel-lifecycle")).toBeNull();
+    const opened = await settingsOpened(() =>
+      fireEvent.click(within(setup).getByTestId("doppel-setup-open")),
+    );
+    expect(opened).toEqual([{ section: "doppel" }]);
     cleanup();
     chat(
       view({

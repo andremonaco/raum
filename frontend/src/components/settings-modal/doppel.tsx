@@ -11,13 +11,12 @@
  * project's own settings. Everything else, what to watch, what to leave
  * alone, how to behave, the user writes to doppel in the chat.
  *
- * **Review setup** opens doppel's setup (`doppel-lifecycle.tsx`) from what
- * is saved, for every project or one, and saves only a reviewed change;
- * what it saved stays listed under the button until the setup opens again.
- * Switching doppel on for the first time, before the setup ever ran (no
- * levels in the preferences), goes through the same setup: the switch stays
- * a draft until its confirmation switches doppel on with it, and Cancel
- * leaves doppel off.
+ * **What doppel does** is doppel's setup (`doppel-lifecycle.tsx`), there to
+ * edit once it ran: for every project or one, saved only through its
+ * review. Switching doppel on for the first time, before the setup ever ran
+ * (no levels in the preferences), goes through the same setup: the switch
+ * stays a draft until the setup's save switches doppel on with it, and
+ * Cancel leaves doppel off.
  */
 
 import { type Component, Show, createSignal, onMount } from "solid-js";
@@ -33,11 +32,10 @@ import {
   setDoppelEnabled,
   takeFreshDoppelSetup,
 } from "../../lib/doppel";
-import type { DoppelSetupReceipt } from "../../lib/doppelPolicy";
 import { doppelBilling } from "../../lib/doppelSetup";
 import { projectStore } from "../../stores/projectStore";
 import { initUsage, usageReport } from "../../stores/usageStore";
-import { DoppelLifecycleSetup, DoppelSetupSaved } from "../doppel-lifecycle";
+import { DoppelLifecycleSetup } from "../doppel-lifecycle";
 import { DoppelDisclaimer, DoppelPreviewTag } from "../doppel-parts";
 import { HARNESS_ICONS } from "../icons";
 import { Button } from "../ui/button";
@@ -61,10 +59,8 @@ export const DoppelSection: Component = () => {
   const [preferences, setPreferences] = createSignal<DoppelPreferences>();
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  // The setup, open: to switch doppel on the first time, or to review it.
-  const [setup, setSetup] = createSignal<"enable" | "review" | null>(
-    takeFreshDoppelSetup() ? "enable" : null,
-  );
+  // Switching doppel on the first time: a draft until the setup is saved.
+  const [enabling, setEnabling] = createSignal(takeFreshDoppelSetup());
   const [confirmReset, setConfirmReset] = createSignal(false);
   const [resetError, setResetError] = createSignal("");
   const reset = async () => {
@@ -78,9 +74,6 @@ export const DoppelSection: Component = () => {
       setSaving(false);
     }
   };
-  // What the last confirmed setup saved, until the setup opens again.
-  const [saved, setSaved] = createSignal<DoppelSetupReceipt | null>(null);
-
   const load = async () => {
     setError(null);
     try {
@@ -100,25 +93,25 @@ export const DoppelSection: Component = () => {
    *  preferences are read, so this is known before it can be flipped. */
   const setupRan = () => preferences()?.lifecycle != null;
 
+  /** The setup is there to edit: it ran, doppel is on, or it is being
+   *  switched on. Before that there is nothing to set. */
+  const setupShown = () => setupRan() || enabling() || (preferences()?.enabled ?? false);
+
   const switchOn = (enabled: boolean) => {
     if (enabled && !setupRan()) {
-      openSetup("enable");
+      setEnabling(true);
       return;
     }
-    if (!enabled && setup() === "enable") {
-      setSetup(null);
+    if (!enabled && enabling()) {
+      setEnabling(false);
       return;
     }
     void save({ enabled });
   };
-  const openSetup = (mode: "enable" | "review") => {
-    setSaved(null);
-    setSetup(mode);
-  };
-  const setupSaved = (receipt: DoppelSetupReceipt) => {
-    setSaved(receipt);
-    setSetup(null);
-    void load();
+  const setupSaved = async () => {
+    // Read first: the setup stays mounted, with what it saved in sight.
+    await load();
+    setEnabling(false);
   };
   const projects = () =>
     projectStore.items.filter((p) => !p.hidden).map((p) => ({ slug: p.slug, name: p.name }));
@@ -193,11 +186,11 @@ export const DoppelSection: Component = () => {
                   <ToggleRow
                     label="Enable doppel"
                     description={
-                      setup() === "enable"
-                        ? "Confirm the setup below to switch it on. Until then it stays off."
+                      enabling()
+                        ? "Save the setup below to switch it on. Until then it stays off."
                         : "Watches your projects in the background while raum is open."
                     }
-                    checked={cfg().enabled || setup() === "enable"}
+                    checked={cfg().enabled || enabling()}
                     disabled={saving()}
                     onChange={switchOn}
                   />
@@ -213,48 +206,27 @@ export const DoppelSection: Component = () => {
                   />
                 </div>
               </SettingsPanel>
-              <SettingsPanel title="Setup">
+              <SettingsPanel title="What doppel does">
                 <Show
-                  when={setup()}
+                  when={setupShown()}
                   fallback={
                     <div class="settings-list">
                       <div class="settings-row">
-                        <span>
-                          <span class="block settings-row-title">How much doppel does</span>
-                          <span class="settings-description mt-0.5 block">
-                            Each stage of your work, what it may do on its own, and what each
-                            project allows. Nothing changes until you confirm a review.
-                          </span>
+                        <span class="settings-description" data-testid="doppel-setup-waits">
+                          Switch doppel on to choose how much it takes off your hands.
                         </span>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openSetup("review")}
-                          data-testid="doppel-review-setup"
-                        >
-                          Review setup
-                        </Button>
                       </div>
-                      <Show when={saved()}>
-                        {(receipt) => (
-                          <div class="settings-row settings-description">
-                            <DoppelSetupSaved receipt={receipt()} />
-                          </div>
-                        )}
-                      </Show>
                     </div>
                   }
                 >
-                  {(mode) => (
-                    <div class="px-3.5 py-3" data-testid="doppel-settings-setup">
-                      <DoppelLifecycleSetup
-                        enable={mode() === "enable"}
-                        projects={mode() === "enable" ? undefined : projects()}
-                        onSaved={setupSaved}
-                        onCancel={() => setSetup(null)}
-                      />
-                    </div>
-                  )}
+                  <div class="px-3.5 pt-3" data-testid="doppel-settings-setup">
+                    <DoppelLifecycleSetup
+                      enable={enabling()}
+                      projects={projects()}
+                      onSaved={setupSaved}
+                      onCancel={enabling() ? () => setEnabling(false) : undefined}
+                    />
+                  </div>
                 </Show>
               </SettingsPanel>
               <SettingsPanel title="Backend">

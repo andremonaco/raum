@@ -146,7 +146,6 @@ it("offers the global controls in Settings even with doppel off and no project s
   await waitFor(() => expect(again).not.toBeDisabled());
   expect(again).toHaveAttribute("aria-checked", "true");
   expect(invoke).toHaveBeenCalledWith("doppel_set_enabled", { enabled: true });
-  expect(screen.queryByTestId("doppel-settings-setup")).toBeNull();
 
   const harness = await harnessPicker();
   expect(harness).toHaveTextContent("Same as the project");
@@ -396,7 +395,7 @@ it("switches doppel on the first time only through a confirmed setup", async () 
   // A draft: the setup opens, and nothing is written.
   const panel = await screen.findByTestId("doppel-settings-setup");
   expect(enabled).toHaveAttribute("aria-checked", "true");
-  expect(enabled.textContent).toContain("Confirm the setup below to switch it on");
+  expect(enabled.textContent).toContain("Save the setup below to switch it on");
   expect(called("doppel_set_enabled")).toEqual([]);
   // The first enable is for every project: no scope to pick.
   expect(within(panel).queryByRole("button", { name: /^Applies to/ })).toBeNull();
@@ -414,10 +413,11 @@ it("switches doppel on the first time only through a confirmed setup", async () 
   fireEvent.click(review);
   const confirm = await screen.findByTestId("doppel-setup-confirm");
   await waitFor(() => expect(confirm).not.toBeDisabled());
-  expect(confirm.textContent).toBe("Switch on with these");
+  expect(confirm.textContent).toBe("Switch on doppel");
   fireEvent.click(confirm);
-  await waitFor(() => expect(screen.queryByTestId("doppel-settings-setup")).toBeNull());
-  await waitFor(() => expect(enabled).toHaveAttribute("aria-checked", "true"));
+  await waitFor(() => expect(called("doppel_setup_apply")).toHaveLength(1));
+  await waitFor(() => expect(enabled.textContent).not.toContain("Save the setup below"));
+  expect(enabled).toHaveAttribute("aria-checked", "true");
   // One reviewed save, under its revision, switched it on with the setup.
   expect(called("doppel_setup_apply")).toEqual([
     {
@@ -426,7 +426,9 @@ it("switches doppel on the first time only through a confirmed setup", async () 
     },
   ]);
   expect(called("doppel_set_enabled")).toEqual([]);
-  // What it saved stays in sight under Review setup.
+  // The setup stays, there to edit, with what it saved in sight.
+  expect(screen.getByTestId("doppel-settings-setup")).toBeTruthy();
+  expect(screen.queryByTestId("doppel-setup-cancel")).toBeNull();
   const receipt = screen.getByTestId("doppel-setup-saved");
   expect(receipt.textContent).toContain("doppel: off → on");
   expect(receipt.textContent).toContain("Build: not set → Get it ready");
@@ -438,61 +440,67 @@ it("switches doppel on the first time only through a confirmed setup", async () 
   fireEvent.click(enabled);
   await waitFor(() => expect(enabled).not.toBeDisabled());
   expect(enabled).toHaveAttribute("aria-checked", "true");
-  expect(screen.queryByTestId("doppel-settings-setup")).toBeNull();
   expect(called("doppel_set_enabled")).toEqual([{ enabled: false }, { enabled: true }]);
   expect(called("doppel_setup_apply")).toHaveLength(1);
 });
 
-it("reviews the saved setup from Settings, and an unchanged review writes nothing", async () => {
+it("shows the saved setup to edit, and saves nothing until something changed", async () => {
   preferences.enabled = true;
   preferences.research = "auto";
   preferences.fix = "auto";
   lifecycle = doppelPresetLevels("handle_it");
   open();
-  fireEvent.click(await screen.findByTestId("doppel-review-setup"));
   const panel = await screen.findByTestId("doppel-settings-setup");
-  const review = within(panel).getByTestId("doppel-lifecycle-review");
-  await waitFor(() => expect(review).not.toBeDisabled());
   // It starts from what is saved, not from a starting point.
-  expect(within(panel).getAllByTestId("doppel-lifecycle-stage")[1]).toHaveTextContent(
-    "BuildHandle it",
+  await waitFor(() =>
+    expect(within(panel).getAllByTestId("doppel-lifecycle-stage")[1]).toHaveAttribute(
+      "data-level",
+      "handle",
+    ),
   );
-  fireEvent.click(review);
+  await waitFor(() => expect(within(panel).getAllByTestId("doppel-setup-grant")).toHaveLength(5));
+  const save = within(panel).getByTestId("doppel-lifecycle-review");
+  expect(save).toHaveTextContent("Review and save");
+  expect(save).toBeDisabled();
+  // Nothing to leave: it is part of the page.
+  expect(within(panel).queryByTestId("doppel-setup-cancel")).toBeNull();
+
+  // A change is saved through its review, and the setup stays.
+  const test = within(panel).getAllByTestId("doppel-lifecycle-stage")[3]!;
+  fireEvent.click(
+    within(test)
+      .getAllByTestId("doppel-lifecycle-level")
+      .find((b) => b.getAttribute("data-level") === "merge")!,
+  );
+  expect(save).not.toBeDisabled();
+  fireEvent.click(save);
   const confirm = await within(panel).findByTestId("doppel-setup-confirm");
   await waitFor(() => expect(confirm).not.toBeDisabled());
-  expect(confirm.textContent).toBe("Keep these");
+  expect(confirm.textContent).toBe("Save");
   fireEvent.click(confirm);
-  await waitFor(() => expect(screen.queryByTestId("doppel-settings-setup")).toBeNull());
-  expect(called("doppel_setup_preview")).toEqual([{ draft: { scope: { kind: "global" } } }]);
-  expect(called("doppel_setup_apply")).toEqual([]);
+  await waitFor(() =>
+    expect(called("doppel_setup_apply")).toEqual([
+      {
+        draft: { scope: { kind: "global" }, stages: [{ stage: "test", to: { set: "merge" } }] },
+        revision: "rev-1",
+      },
+    ]),
+  );
+  expect((await screen.findByTestId("doppel-setup-saved")).textContent).toContain(
+    "Test: Handle it → Merge it",
+  );
+  expect(screen.getByTestId("doppel-settings-setup")).toBeTruthy();
   expect(called("doppel_set_enabled")).toEqual([]);
   expect(called("doppel_configure")).toEqual([]);
-  // Back to the entry point, which says nothing changed.
-  expect(screen.getByTestId("doppel-review-setup")).toBeTruthy();
-  expect(screen.getByTestId("doppel-setup-saved").textContent).toBe(
-    "Kept as it was: nothing changed.",
-  );
-  // Opening the setup again starts from what is saved, without the old receipt.
-  fireEvent.click(screen.getByTestId("doppel-review-setup"));
-  await screen.findByTestId("doppel-settings-setup");
-  expect(screen.queryByTestId("doppel-setup-saved")).toBeNull();
 });
 
-it("leaves Review setup with Cancel, granting nothing", async () => {
+it("offers no setup while doppel is off and was never set up", async () => {
   open();
-  fireEvent.click(await screen.findByTestId("doppel-review-setup"));
-  const panel = await screen.findByTestId("doppel-settings-setup");
-  await waitFor(() =>
-    expect(within(panel).getByTestId("doppel-lifecycle-review")).not.toBeDisabled(),
+  expect((await screen.findByTestId("doppel-setup-waits")).textContent).toContain(
+    "Switch doppel on",
   );
-  fireEvent.click(within(panel).getByTestId("doppel-setup-cancel"));
-  await waitFor(() => expect(screen.queryByTestId("doppel-settings-setup")).toBeNull());
-  expect(called("doppel_setup_preview")).toEqual([]);
-  expect(called("doppel_setup_apply")).toEqual([]);
-  expect(screen.getByRole("switch", { name: /Enable doppel/ })).toHaveAttribute(
-    "aria-checked",
-    "false",
-  );
+  expect(screen.queryByTestId("doppel-settings-setup")).toBeNull();
+  expect(called("doppel_setup_context")).toEqual([]);
 });
 
 it("opens the keyboard shortcuts from the Settings header, where the chat's gear lands", async () => {
@@ -551,6 +559,6 @@ it("opens a fresh first setup once after reset and stays off on cancel", async (
   expect(called("doppel_set_enabled")).toHaveLength(0);
   cleanup();
   open();
-  await screen.findByTestId("doppel-review-setup");
+  await screen.findByTestId("doppel-setup-waits");
   expect(screen.queryByTestId("doppel-settings-setup")).toBeNull();
 });

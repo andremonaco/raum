@@ -1,7 +1,8 @@
 /**
- * doppel's setup, the same in onboarding, the chat and Settings: three
- * starting points that only set levels (none merges), the eight stages, the
- * grants beside them as their own choices, and the backend's review of
+ * doppel's setup, the same in onboarding and Settings: three starting
+ * points that only set levels (none merges), one grid of the eight stages
+ * against the four levels, the grants below it as their own choices, a save
+ * button that is off until something changed, and the backend's review of
  * exactly the draft those choices are before anything is saved. Cancel and
  * Back grant nothing; a review that went stale saves nothing and is made
  * again; an unchanged review writes nothing.
@@ -88,19 +89,32 @@ afterEach(() => {
 const called = (cmd: string) =>
   invoke.mock.calls.filter((c) => c[0] === cmd).map((c) => c[1] as Record<string, unknown>);
 const previewed = () => called("doppel_setup_preview").map((a) => a.draft as DoppelSetupDraft);
+const LEVEL_NAME: Record<string, string> = {
+  tell: "Tell me",
+  prepare: "Get it ready",
+  handle: "Handle it",
+  merge: "Merge it",
+};
+const rows = () => screen.getAllByTestId("doppel-lifecycle-stage");
+/** Each stage's row as its name and level: "BuildHandle it". */
 const stages = () =>
-  screen.getAllByTestId("doppel-lifecycle-stage").map((b) => b.textContent ?? "");
+  rows().map(
+    (r) =>
+      `${r.getAttribute("aria-label")}${LEVEL_NAME[r.getAttribute("data-level") ?? ""] ?? "Not set"}`,
+  );
 const preset = (name: string) =>
   screen.getAllByTestId("doppel-setup-preset").find((b) => b.textContent?.startsWith(name))!;
 const grant = (key: string) =>
   screen.getAllByTestId("doppel-setup-grant").find((g) => g.getAttribute("data-grant") === key)!;
-const option = (key: string, name: string | RegExp) =>
-  within(grant(key)).getByRole("radio", { name }) as HTMLInputElement;
-const level = (name: string) =>
-  screen
-    .getAllByTestId("doppel-lifecycle-level")
-    .find((b) => b.getAttribute("data-level") === name)!;
-const stageTab = (i: number) => screen.getAllByTestId("doppel-lifecycle-stage")[i]!;
+const grantSelect = (key: string) => within(grant(key)).getByRole("button") as HTMLButtonElement;
+/** What a grant's dropdown shows. */
+const chosen = (key: string) => grantSelect(key).textContent ?? "";
+const pick = (key: string, name: string | RegExp) => pickOption(grantSelect(key), name);
+/** The levels stage `i` offers, in order. */
+const levels = (i: number) => within(rows()[i]!).getAllByTestId("doppel-lifecycle-level");
+const level = (i: number, name: string) =>
+  levels(i).find((b) => b.getAttribute("data-level") === name)!;
+const stageName = (i: number) => within(rows()[i]!).getByTestId("doppel-lifecycle-name");
 const reviewButton = () => screen.getByTestId("doppel-lifecycle-review") as HTMLButtonElement;
 const confirmButton = () => screen.getByTestId("doppel-setup-confirm") as HTMLButtonElement;
 const changes = () =>
@@ -108,12 +122,16 @@ const changes = () =>
 const paidWith = (mode: BillingInfo["mode"]) =>
   applyUsageReport(report([harnessUsage("claude-code", { billing: { mode, source: "test" } })]));
 
+/** What is saved was read: the grants are there to choose. */
+const loaded = () =>
+  waitFor(() => expect(screen.getAllByTestId("doppel-setup-grant")).toHaveLength(5));
+
 /** Renders the setup and waits until what is saved was read. */
 async function open(props: Parameters<typeof DoppelLifecycleSetup>[0] = {}) {
   const onSaved = vi.fn<(receipt: DoppelSetupReceipt) => void>();
   const onCancel = vi.fn();
   render(() => <DoppelLifecycleSetup onSaved={onSaved} onCancel={onCancel} {...props} />);
-  await waitFor(() => expect(reviewButton()).not.toBeDisabled());
+  await loaded();
   return { onSaved, onCancel };
 }
 
@@ -140,20 +158,23 @@ describe("<DoppelLifecycleSetup> choosing", () => {
       "MaintainGet it ready",
     ]);
     // A first setup proposes what Get it ready needs, and says so.
-    expect(option("research", "On my own")).toBeChecked();
-    expect(option("fix", "On my own")).toBeChecked();
+    expect(chosen("research")).toContain("On my own");
+    expect(chosen("fix")).toContain("On my own");
     expect(within(grant("fix")).getByTestId("doppel-setup-raised").textContent).toContain(
-      "Proposed by Get it ready",
+      "Get it ready needs this.",
     );
-    expect(option("observe", "When you click")).toBeChecked();
-    expect(option("researchWeb", "Allowed")).toBeChecked();
-    expect(option("autoMergeDependabot", "None")).toBeChecked();
+    expect(chosen("observe")).toContain("When you click");
+    expect(chosen("researchWeb")).toContain("Allowed");
+    expect(chosen("autoMergeDependabot")).toContain("None");
     expect(screen.getByTestId("doppel-setup-preset-note").textContent).toContain(
-      "No starting point merges anything or works while raum is closed",
+      "I investigate and prepare fixes.",
     );
     expect(screen.getByTestId("doppel-setup-background").textContent).toContain(
       "I work only while raum is open",
     );
+    // A first setup always has something to save.
+    expect(reviewButton()).not.toBeDisabled();
+    expect(reviewButton().textContent).toBe("Review and save");
     expect(called("doppel_setup_context")).toEqual([{ projectSlug: null }]);
     expect(called("doppel_setup_preview")).toHaveLength(0);
     expect(called("doppel_setup_apply")).toHaveLength(0);
@@ -163,8 +184,8 @@ describe("<DoppelLifecycleSetup> choosing", () => {
     await open();
     await fireEvent.click(preset("Tell me"));
     expect(stages().every((s) => s.endsWith("Tell me"))).toBe(true);
-    expect(option("research", "When you click")).toBeChecked();
-    expect(option("fix", "When you click")).toBeChecked();
+    expect(chosen("research")).toContain("When you click");
+    expect(chosen("fix")).toContain("When you click");
 
     await fireEvent.click(preset("Handle it"));
     expect(stages()).toEqual([
@@ -177,17 +198,17 @@ describe("<DoppelLifecycleSetup> choosing", () => {
       "OperateHandle it",
       "MaintainHandle it",
     ]);
-    expect(option("fix", "On my own")).toBeChecked();
+    expect(chosen("fix")).toContain("On my own");
   });
 
   it("keeps a grant the owner chose while the starting point changes", async () => {
     await open();
-    await fireEvent.click(option("fix", "Never"));
+    await pick("fix", "Never");
     expect(grant("fix")).toHaveAttribute("data-changed");
     await fireEvent.click(preset("Handle it"));
-    expect(option("fix", "Never")).toBeChecked();
+    expect(chosen("fix")).toContain("Never");
     // The stage says what that holds back.
-    await fireEvent.click(stageTab(1));
+    await fireEvent.click(stageName(1));
     expect(screen.getByTestId("doppel-lifecycle-note").textContent).toContain(
       "Fixes on my own are off below, so I neither prepare nor push a fix here on my own.",
     );
@@ -196,35 +217,34 @@ describe("<DoppelLifecycleSetup> choosing", () => {
   it("keeps a grant the owner took back through a starting point, and says so", async () => {
     contextFor = () => context({ grants: { fix: "off" } });
     await open();
-    expect(option("fix", "Never")).toBeChecked();
+    expect(chosen("fix")).toContain("Never");
     expect(within(grant("fix")).getByTestId("doppel-setup-kept").textContent).toContain(
-      "Get it ready would do this on my own, but it stays as you set it",
+      "Stays as you set it; Get it ready would do it on its own.",
     );
     // Investigations were still at their default: proposed.
-    expect(option("research", "On my own")).toBeChecked();
+    expect(chosen("research")).toContain("On my own");
   });
 
   it("says when no installed agent can run a fix that cannot push", async () => {
     contextFor = () => context({ isolatedWorker: false });
     await open();
     expect(screen.getByTestId("doppel-setup-no-worker").textContent).toContain(
-      "wait until one is installed",
+      "Waits until an agent that can run a fix without pushing is installed.",
     );
-    await fireEvent.click(stageTab(1));
+    await fireEvent.click(stageName(1));
     expect(screen.getByTestId("doppel-lifecycle-note").textContent).toContain(
       "No installed agent can run a fix that cannot push",
     );
   });
 
-  it("customizes each of the eight stages; merging is a deliberate choice per stage", async () => {
+  it("shows every stage against the same four levels; merging is a choice per stage", async () => {
     await open();
-    const levels = () =>
-      screen.getAllByTestId("doppel-lifecycle-level").map((b) => b.getAttribute("data-level"));
-    const offered: Record<string, (string | null)[]> = {};
-    for (let i = 0; i < 8; i++) {
-      await fireEvent.click(stageTab(i));
-      offered[stages()[i]!.replace(/(Tell me|Get it ready|Handle it|Merge it)$/, "")] = levels();
-    }
+    const offered = Object.fromEntries(
+      rows().map((r, i) => [
+        r.getAttribute("aria-label"),
+        levels(i).map((b) => b.getAttribute("data-level")),
+      ]),
+    );
     expect(offered).toEqual({
       Plan: ["tell", "prepare"],
       Build: ["tell", "prepare", "handle", "merge"],
@@ -235,39 +255,75 @@ describe("<DoppelLifecycleSetup> choosing", () => {
       Operate: ["tell", "prepare", "handle"],
       Maintain: ["tell", "prepare", "handle", "merge"],
     });
+    // One level is chosen per stage.
+    expect(level(1, "prepare")).toHaveAttribute("aria-checked", "true");
+    expect(level(1, "handle")).toHaveAttribute("aria-checked", "false");
 
-    // The merge range waits for Maintain at Merge it, and says what it does first.
-    const range = grant("autoMergeDependabot") as HTMLFieldSetElement;
-    expect(range.disabled).toBe(true);
+    // The merge range waits for Maintain at Merge it.
+    expect(grant("autoMergeDependabot")).toHaveAttribute("aria-disabled", "true");
+    expect(grantSelect("autoMergeDependabot")).toBeDisabled();
+    expect(screen.getByTestId("doppel-setup-merge-disclosure").textContent).toBe(
+      "Set Maintain to Merge it first.",
+    );
+    await fireEvent.click(level(7, "merge"));
+    expect(stages()[7]).toBe("MaintainMerge it");
+    expect(grant("autoMergeDependabot")).not.toHaveAttribute("aria-disabled");
+    // It says what merging updates does first.
     const disclosure = screen.getByTestId("doppel-setup-merge-disclosure").textContent ?? "";
     expect(disclosure).toContain("in one pull request");
     expect(disclosure).toContain("@dependabot rebase");
-    expect(disclosure).toContain("re-run its failed GitHub Actions jobs once");
-    await fireEvent.click(level("merge"));
-    expect(stages()[7]).toBe("MaintainMerge it");
-    expect((grant("autoMergeDependabot") as HTMLFieldSetElement).disabled).toBe(false);
+    expect(disclosure).toContain("re-run failed jobs once");
     expect(preset("Get it ready")).toHaveAttribute("aria-checked", "false");
     expect(screen.getByTestId("doppel-setup-preset-note").textContent).toContain(
       "Your own level for each stage.",
     );
-    await fireEvent.click(option("autoMergeDependabot", "Patch updates"));
-    expect(option("autoMergeDependabot", "Patch updates")).toBeChecked();
+    await pick("autoMergeDependabot", "Patch updates");
+    expect(chosen("autoMergeDependabot")).toContain("Patch updates");
 
     // Lowering Maintain again drops the range back to what is saved.
-    await fireEvent.click(level("handle"));
-    expect(range.disabled).toBe(true);
-    expect(option("autoMergeDependabot", "None")).toBeChecked();
+    await fireEvent.click(level(7, "handle"));
+    expect(grant("autoMergeDependabot")).toHaveAttribute("aria-disabled", "true");
+    expect(chosen("autoMergeDependabot")).toContain("None");
   });
 
-  it("walks the stages with the arrow keys, keeping focus on the selected stage", async () => {
+  it("shows an example and what stays the owner's for the stage last touched", async () => {
     await open();
-    const rail = screen.getByRole("tablist", { name: "Stages of your work" });
-    stageTab(0).focus();
-    await fireEvent.keyDown(rail, { key: "ArrowRight" });
-    expect(stageTab(1)).toHaveAttribute("aria-selected", "true");
-    expect(document.activeElement).toBe(stageTab(1));
-    await fireEvent.keyDown(rail, { key: "ArrowLeft" });
-    expect(document.activeElement).toBe(stageTab(0));
+    const detail = () => screen.getByTestId("doppel-lifecycle-detail").textContent ?? "";
+    expect(detail()).toContain("Plan at Get it ready, for example");
+    expect(detail()).toContain("Answering anyone in your name");
+    await fireEvent.click(stageName(1));
+    expect(rows()[1]).toHaveAttribute("data-current");
+    expect(detail()).toContain("pushing it waits for you");
+    await fireEvent.click(level(3, "handle"));
+    expect(rows()[3]).toHaveAttribute("data-current");
+    expect(detail()).toContain("Test at Handle it, for example");
+    expect(detail()).toContain("Skipping or switching off a check.");
+  });
+
+  it("saves nothing while nothing changed, and Discard goes back to what is saved", async () => {
+    contextFor = () => context({ enabled: true, levels: READY });
+    render(() => <DoppelLifecycleSetup />);
+    await loaded();
+    expect(reviewButton()).toBeDisabled();
+    expect(screen.queryByTestId("doppel-setup-dirty")).toBeNull();
+    expect(screen.queryByTestId("doppel-setup-discard")).toBeNull();
+    // Nothing is suggested over a setup that ran.
+    expect(preset("Get it ready").textContent).not.toContain("Suggested");
+
+    await fireEvent.click(level(1, "handle"));
+    expect(reviewButton()).not.toBeDisabled();
+    expect(screen.getByTestId("doppel-setup-dirty").textContent).toBe("Unsaved changes");
+    // Choosing what is saved again leaves nothing to save.
+    await fireEvent.click(level(1, "prepare"));
+    expect(reviewButton()).toBeDisabled();
+
+    await fireEvent.click(level(1, "merge"));
+    await pick("fix", "Never");
+    await fireEvent.click(screen.getByTestId("doppel-setup-discard"));
+    expect(stages()[1]).toBe("BuildGet it ready");
+    expect(grant("fix")).not.toHaveAttribute("data-changed");
+    expect(reviewButton()).toBeDisabled();
+    expect(called("doppel_setup_preview")).toEqual([]);
   });
 
   it("renders the stages at once and reviews nothing on a backend without the setup", async () => {
@@ -291,11 +347,9 @@ describe("<DoppelLifecycleSetup> cancelling", () => {
     expect(onCancel).toHaveBeenCalledOnce();
 
     await toReview();
-    expect(document.activeElement).toBe(
-      screen.getByRole("heading", { name: "Before anything changes" }),
-    );
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Switch doppel on?" }));
     await fireEvent.click(screen.getByTestId("doppel-setup-back"));
-    // Back on the choice, with the draft kept and focus on Review.
+    // Back on the choice, with the draft kept and focus on the save button.
     expect(stages()[1]).toBe("BuildHandle it");
     expect(document.activeElement).toBe(reviewButton());
 
@@ -311,6 +365,7 @@ describe("<DoppelLifecycleSetup> cancelling", () => {
 describe("<DoppelLifecycleSetup> the review", () => {
   it("reviews exactly the draft, and saves only it, with its revision, on Confirm", async () => {
     const { onSaved } = await open({ enable: true });
+    expect(reviewButton().textContent).toBe("Review and switch on");
     await toReview();
     const [draft] = previewed();
     // The starting point, the switch, nothing the owner did not choose.
@@ -324,7 +379,7 @@ describe("<DoppelLifecycleSetup> the review", () => {
     expect(changes()).toContain(
       "Start investigations with a stronger agent: When you click → On my own",
     );
-    expect(confirmButton().textContent).toBe("Switch on with these");
+    expect(confirmButton().textContent).toBe("Switch on doppel");
     // Work it would finish, and where it would ask.
     const example = screen.getByTestId("doppel-review-example").textContent ?? "";
     expect(example).toContain("I would finish:");
@@ -349,10 +404,12 @@ describe("<DoppelLifecycleSetup> the review", () => {
     const { onSaved } = await open();
     // The saved levels, not the suggestion.
     expect(preset("Handle it")).toHaveAttribute("aria-checked", "true");
+    // Picking the starting point it already is changes nothing.
+    await fireEvent.click(preset("Handle it"));
     await toReview();
-    expect(previewed()[0]).toEqual({ scope: { kind: "global" } });
+    expect(previewed()[0]).toEqual({ scope: { kind: "global" }, preset: "handle_it" });
     expect(screen.getByTestId("doppel-review-unchanged")).toBeTruthy();
-    expect(confirmButton().textContent).toBe("Keep these");
+    expect(confirmButton().textContent).toBe("Keep as it is");
     await fireEvent.click(confirmButton());
     await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
     expect(onSaved.mock.calls[0]![0]).toEqual({
@@ -380,7 +437,7 @@ describe("<DoppelLifecycleSetup> the review", () => {
         : { projects: [doppelProjectEffectFixture()] };
     await open();
     await fireEvent.click(preset("Handle it"));
-    expect(option("fix", "Never")).toBeChecked();
+    expect(chosen("fix")).toContain("Never");
     await toReview();
     expect(previewed()[0]).toEqual({ scope: { kind: "global" }, preset: "handle_it" });
     expect(screen.getByTestId("doppel-review-kept").textContent).toContain(
@@ -390,7 +447,7 @@ describe("<DoppelLifecycleSetup> the review", () => {
     await fireEvent.click(screen.getByTestId("doppel-setup-back"));
 
     // Restoring it is its own choice, and the review says what it brings back.
-    await fireEvent.click(option("fix", "On my own"));
+    await pick("fix", "On my own");
     await toReview();
     expect(previewed()[1]!.grants).toEqual({ fix: { set: "auto" } });
     expect(screen.queryByTestId("doppel-review-kept")).toBeNull();
@@ -569,8 +626,9 @@ describe("<DoppelLifecycleSetup> cost and budget", () => {
     paidWith("api");
     contextFor = () => context({ enabled: true, levels: READY });
     const { onSaved } = await open();
+    await fireEvent.click(level(1, "handle"));
     await toReview();
-    expect(confirmButton().textContent).toBe("Keep these");
+    expect(confirmButton().textContent).toBe("Save");
     const limit = screen.getByRole("spinbutton", { name: DOLLARS });
     // A negative limit is refused here, and nothing is reviewed for it.
     fireEvent.change(limit, { target: { value: "-1" } });
@@ -579,18 +637,20 @@ describe("<DoppelLifecycleSetup> cost and budget", () => {
 
     fireEvent.change(limit, { target: { value: "5" } });
     await waitFor(() => expect(previewed()).toHaveLength(2));
-    expect(previewed()[1]).toEqual({ scope: { kind: "global" }, dailyBudgetCents: 500 });
+    const draft = {
+      scope: { kind: "global" },
+      stages: [{ stage: "build", to: { set: "handle" } }],
+      dailyBudgetCents: 500,
+    };
+    expect(previewed()[1]).toEqual(draft);
     await waitFor(() => expect(confirmButton()).not.toBeDisabled());
-    // Listed apart from the settings: nothing else changes.
+    // Listed apart from the settings.
     expect(limits()).toEqual(["Spending limit, rolling 24 hours: no limit → $5.00"]);
-    expect(changes()).toEqual([]);
-    expect(confirmButton().textContent).toBe("Use these");
+    expect(changes()).toEqual(["Build: Get it ready → Handle it"]);
 
     await fireEvent.click(confirmButton());
     await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
-    expect(called("doppel_setup_apply")).toEqual([
-      { draft: { scope: { kind: "global" }, dailyBudgetCents: 500 }, revision: "rev-2" },
-    ]);
+    expect(called("doppel_setup_apply")).toEqual([{ draft, revision: "rev-2" }]);
     expect(onSaved.mock.calls[0]![0].budget).toEqual([
       { field: "dailyBudgetCents", from: 0, to: 500, direction: "lower" },
     ]);
@@ -610,6 +670,7 @@ describe("<DoppelLifecycleSetup> cost and budget", () => {
       return answer(cmd, args);
     });
     await open();
+    await fireEvent.click(level(1, "handle"));
     await toReview();
     const plan = screen.getByRole("spinbutton", { name: PLAN });
     fireEvent.change(plan, { target: { value: "70" } });
@@ -619,17 +680,21 @@ describe("<DoppelLifecycleSetup> cost and budget", () => {
     // The review before it stands, with the threshold it showed.
     expect(screen.getByRole("spinbutton", { name: PLAN })).toHaveValue(85);
     await waitFor(() => expect(confirmButton()).not.toBeDisabled());
-    expect(confirmButton().textContent).toBe("Keep these");
+    expect(confirmButton().textContent).toBe("Save");
     // Going back and reviewing again asks for nothing that was refused.
     await fireEvent.click(screen.getByTestId("doppel-setup-back"));
     await toReview();
-    expect(previewed().at(-1)).toEqual({ scope: { kind: "global" } });
+    expect(previewed().at(-1)).toEqual({
+      scope: { kind: "global" },
+      stages: [{ stage: "build", to: { set: "handle" } }],
+    });
   });
 
   it("leaves the limits to every project's settings when one project is set", async () => {
     contextFor = (slug) =>
       context(slug === null ? { levels: READY } : { project: slug, levels: READY });
     await open({ projectSlug: "raum" });
+    await fireEvent.click(level(4, "handle"));
     await toReview();
     expect(screen.queryByRole("spinbutton", { name: PLAN })).toBeNull();
     expect(screen.getByTestId("doppel-review-budget-shared").textContent).toContain(
@@ -644,8 +709,7 @@ describe("<DoppelLifecycleSetup> a change made meanwhile", () => {
     contextFor = () => context({ enabled: true, levels: READY, grants: { research: "auto", fix } });
     applies = [{ kind: "stale" }];
     const { onSaved } = await open();
-    await fireEvent.click(stageTab(1));
-    await fireEvent.click(level("handle"));
+    await fireEvent.click(level(1, "handle"));
     await toReview();
     // The owner took fixes back in the chat while this review was open.
     fix = "ask";
@@ -706,15 +770,16 @@ describe("<DoppelLifecycleSetup> scope", () => {
         { projectSlug: "raum" },
       ]),
     );
-    await waitFor(() => expect(reviewButton()).not.toBeDisabled());
-    expect(screen.getByTestId("doppel-setup-preset-note").textContent).toContain(
-      "sets every stage for this project only",
-    );
+    await screen.findByTestId("doppel-setup-scope-note");
+    await loaded();
+    // Nothing of the project's own yet: nothing to save.
+    expect(reviewButton()).toBeDisabled();
     // Release follows every project's until set here.
-    await fireEvent.click(stageTab(4));
-    expect(level("inherit")).toHaveAttribute("aria-checked", "true");
-    expect(level("inherit").textContent).toContain("now Get it ready");
-    await fireEvent.click(level("handle"));
+    expect(level(4, "inherit")).toHaveAttribute("aria-checked", "true");
+    expect(level(4, "inherit")).toHaveAccessibleName("Like all projects, now Get it ready");
+    expect(rows()[4]).toHaveAttribute("data-inherited");
+    await fireEvent.click(level(4, "handle"));
+    expect(rows()[4]).not.toHaveAttribute("data-inherited");
     await toReview();
     expect(previewed()[0]).toEqual({
       scope: { kind: "project", slug: "raum" },
@@ -735,11 +800,10 @@ describe("<DoppelLifecycleSetup> scope", () => {
             ownGrants: { fix: "off" },
           });
     await open({ projectSlug: "raum" });
-    await fireEvent.click(stageTab(1));
-    expect(level("handle")).toHaveAttribute("aria-checked", "true");
-    expect(option("fix", "Never")).toBeChecked();
-    await fireEvent.click(level("inherit"));
-    await fireEvent.click(option("fix", /^Like every project \(When you click\)/));
+    expect(level(1, "handle")).toHaveAttribute("aria-checked", "true");
+    expect(chosen("fix")).toContain("Never");
+    await fireEvent.click(level(1, "inherit"));
+    await pick("fix", "All projects: When you click");
     await toReview();
     expect(previewed()[0]).toEqual({
       scope: { kind: "project", slug: "raum" },

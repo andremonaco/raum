@@ -173,17 +173,17 @@ export const DOPPEL_SETUP_PRESETS: readonly {
   {
     id: "tell_me",
     name: "Tell me",
-    means: "I watch, triage and tell you. Every investigation and fix waits for your click.",
+    means: "I watch and report. Everything else waits for your click.",
   },
   {
     id: "get_it_ready",
     name: "Get it ready",
-    means: "I investigate and prepare fixes in a sandbox. Pushing a fix waits for your Allow.",
+    means: "I investigate and prepare fixes. Pushing one waits for you.",
   },
   {
     id: "handle_it",
     name: "Handle it",
-    means: "I also push eligible fixes and open their pull requests. You merge them.",
+    means: "I also push my fixes and open their pull requests. You merge.",
   },
 ];
 

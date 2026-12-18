@@ -1,32 +1,34 @@
 /**
  * doppel's setup: how much it takes off the developer's hands in each stage
  * of their work, from a request to production, and what else it may do on
- * its own. The same setup in onboarding, in the chat while it never ran, and
- * under Settings → doppel → Review setup, for every project or for one
- * project's own exceptions.
+ * its own. The same setup in onboarding and, once it ran, always under
+ * Settings → doppel, for every project or for one project's own exceptions.
  *
  * Two steps. Choose, from what the scope starts from
  * (`loadDoppelSetupContext`): one of three starting points (Tell me, Get it
- * ready, Handle it; none merges), each stage's level (Merge it is a choice
- * per stage, never a starting point's), and the grants beside the levels,
- * each its own choice. Review: the backend's review of exactly the draft
- * those choices are (`previewDoppelSetup`): every field that changes, the
- * grants a starting point leaves as the owner set them, where doppel would
- * newly push or merge on its own, what it does in each project and what
- * holds it there, who does the work, and the cost. Every project's limits
- * are edited in the review: a changed limit is part of the draft, listed
- * apart from the settings, and the review is made again before Confirm; a
- * limit the backend refuses leaves the review before it standing. Only
- * Confirm saves, and only the draft that was reviewed, under its revision
- * (`applyDoppelSetup`); a review that went stale saves nothing and is made
- * again. Back, Cancel or leaving grants nothing and starts nothing. A first
- * enable (`enable`) switches doppel on with the same confirmation.
+ * ready, Handle it; none merges), then one grid of every stage against the
+ * same four levels, a stop wherever the stage can take the level (Merge it
+ * is a choice per stage, never a starting point's), and the grants below
+ * it, each a row with its dropdown. The bar at the bottom holds the one
+ * button that saves, off until the choices name something to save; Discard
+ * goes back to what is saved. Review: the backend's review of exactly the
+ * draft those choices are (`previewDoppelSetup`): every field that changes,
+ * the grants a starting point leaves as the owner set them, where doppel
+ * would newly push or merge on its own and the cost; what it does in each
+ * project, what holds it there and who does the work are folded below.
+ * Every project's limits are edited in the review: a changed limit is part
+ * of the draft, listed apart from the settings, and the review is made
+ * again before it can be saved; a limit the backend refuses leaves the
+ * review before it standing. Only the review's Save saves, and only the
+ * draft that was reviewed, under its revision (`applyDoppelSetup`); a
+ * review that went stale saves nothing and is made again. Back, Cancel or
+ * leaving grants nothing and starts nothing. A first enable (`enable`)
+ * switches doppel on with the same save.
  */
 
 import {
   type Component,
   For,
-  Index,
   type JSX,
   Show,
   createMemo,
@@ -89,6 +91,7 @@ import {
   doppelDailyLimitWords,
   doppelFieldLabel,
   doppelFieldState,
+  doppelFirstSetup,
   doppelFitLevel,
   doppelGrantChanged,
   doppelGrantChoice,
@@ -122,15 +125,26 @@ import { DoppelDisclaimer } from "./doppel-parts";
 import { Select, type SelectOption } from "./ui/select";
 import "./doppel-lifecycle.css";
 
-const LEVELS: readonly { level: DoppelLevel; means: string }[] = [
-  { level: "tell", means: "I watch, check what I find, and tell you when something needs you." },
+/** The levels, in order: each does what the one before does, and more. */
+const LEVELS: readonly { level: DoppelLevel; short: string; means: string }[] = [
+  {
+    level: "tell",
+    short: "Reports",
+    means: "I watch, check what I find, and tell you when something needs you.",
+  },
   {
     level: "prepare",
+    short: "Prepares a fix",
     means: "I investigate and prepare the fix or the answer. You make the call.",
   },
-  { level: "handle", means: "I push my fix and open the pull request. You merge it." },
+  {
+    level: "handle",
+    short: "Opens a pull request",
+    means: "I push my fix and open the pull request. You merge it.",
+  },
   {
     level: "merge",
+    short: "Merges when green",
     means: "I also merge it once its checks pass, when it is small and leaves CI alone.",
   },
 ];
@@ -390,15 +404,15 @@ export const DoppelLifecycleSetup: Component<{
     setChoices(next);
   };
   const choosePreset = (id: DoppelPreset) => choose({ ...choices(), preset: id, stages: {} });
-  const chooseLevel = (to: DoppelChoice<DoppelLevel>) => {
+  const chooseLevel = (key: DoppelWorkStage, to: DoppelChoice<DoppelLevel>) => {
     const c = choices();
     const ctx = context();
     const rest = { ...c.stages };
-    delete rest[at()];
+    delete rest[key];
     const without = { ...c, stages: rest };
     // Choosing what it already is names nothing.
-    const same = ctx ? doppelSameChoice(doppelStageChoice(ctx, without, at()), to) : false;
-    choose(same ? without : { ...c, stages: { ...rest, [at()]: to } });
+    const same = ctx ? doppelSameChoice(doppelStageChoice(ctx, without, key), to) : false;
+    choose(same ? without : { ...c, stages: { ...rest, [key]: to } });
   };
   const chooseGrant = (key: DoppelGrantKey, to: DoppelChoice<unknown>) => {
     const c = choices();
@@ -544,27 +558,40 @@ export const DoppelLifecycleSetup: Component<{
   const project = () => scope() !== null;
 
   const stage = () => STAGES[at()];
-  const stepStage = (by: number) => {
-    const next = DOPPEL_WORK_STAGES[DOPPEL_WORK_STAGES.indexOf(at()) + by];
-    if (next) setAt(next);
-  };
-  const stageChoice = (): DoppelChoice<DoppelLevel> | null => {
+  const stageChoice = (key: DoppelWorkStage): DoppelChoice<DoppelLevel> | null => {
     const ctx = context();
-    if (ctx) return doppelStageChoice(ctx, choices(), at());
-    return { set: levels()[at()] };
+    if (ctx) return doppelStageChoice(ctx, choices(), key);
+    return { set: levels()[key] };
   };
-  const levelChecked = (level: DoppelLevel) => {
-    const c = stageChoice();
-    return c !== null && c !== "inherit" && doppelFitLevel(at(), c.set) === level;
+  const levelChecked = (key: DoppelWorkStage, level: DoppelLevel) => {
+    const c = stageChoice(key);
+    return c !== null && c !== "inherit" && doppelFitLevel(key, c.set) === level;
   };
-  const everyLevel = () => {
+  const everyLevel = (key: DoppelWorkStage) => {
     const ctx = context();
-    const every = ctx ? doppelFieldState(ctx, { kind: "stage", stage: at() })?.every : null;
-    return every ? DOPPEL_LEVEL_NAME[doppelFitLevel(at(), every as DoppelLevel)] : "not set";
+    const every = ctx ? doppelFieldState(ctx, { kind: "stage", stage: key })?.every : null;
+    return every ? DOPPEL_LEVEL_NAME[doppelFitLevel(key, every as DoppelLevel)] : "not set";
   };
   const shownLevel = (s: DoppelWorkStage) => {
     const ctx = context();
     return ctx ? doppelStageLevel(ctx, choices(), s) : levels()[s];
+  };
+  /** A first setup of every project's settings, as far as is known. */
+  const firstSetup = () => {
+    const ctx = context();
+    return ctx ? doppelFirstSetup(ctx) : !props.initial;
+  };
+  /** The choices name something to save. */
+  const dirty = () => {
+    const d = draft();
+    return d !== null && Object.keys(d).length > 1;
+  };
+  /** Back to what is saved. */
+  const discard = () => {
+    const ctx = context();
+    touched = false;
+    setReceipt(null);
+    setChoices(ctx ? doppelStartingChoices(ctx, enabling()) : placeholder(props.initial));
   };
 
   return (
@@ -577,7 +604,9 @@ export const DoppelLifecycleSetup: Component<{
       <Show when={step() === "choose"}>
         <Show when={(props.projects?.length ?? 0) > 0 && !enabling()}>
           <div class="doppel-setup-scope">
-            <span aria-hidden="true">Applies to</span>
+            <span class="doppel-setup-label" aria-hidden="true">
+              Applies to
+            </span>
             <Select
               aria-label="Applies to"
               class="w-56"
@@ -586,135 +615,176 @@ export const DoppelLifecycleSetup: Component<{
               onChange={changeScope}
               data-testid="doppel-setup-scope"
             />
-            <span class="doppel-setup-muted">
-              {project()
-                ? `Only ${scopeName()}: its own settings, kept apart from every project's.`
-                : "Every project's settings: for each project without its own, and every project you add."}
-            </span>
+            <Show when={project()}>
+              <span class="doppel-setup-muted" data-testid="doppel-setup-scope-note">
+                Only what you set here differs from all projects.
+              </span>
+            </Show>
           </div>
         </Show>
 
-        <div
-          class="doppel-setup-presets"
-          role="radiogroup"
-          aria-label="Where to start"
-          data-testid="doppel-setup-presets"
-        >
-          <For each={DOPPEL_SETUP_PRESETS}>
-            {(p) => (
-              <button
-                type="button"
-                role="radio"
-                class="doppel-setup-preset"
-                aria-checked={preset() === p.id}
-                data-preset={p.id}
-                data-testid="doppel-setup-preset"
-                onClick={() => choosePreset(p.id)}
-              >
-                <b>
-                  {p.name}
-                  <Show when={p.id === DOPPEL_SETUP_SUGGESTED}>
-                    <span class="doppel-setup-tag">Suggested</span>
-                  </Show>
-                </b>
-                <span class="doppel-lifecycle-means">{p.means}</span>
-              </button>
-            )}
-          </For>
-        </div>
-        <p class="doppel-setup-muted" data-testid="doppel-setup-preset-note">
-          <Show when={preset() === null}>Your own level for each stage. </Show>
-          <Show when={project()}>
-            A starting point here sets every stage for this project only.{" "}
-          </Show>
-          No starting point merges anything or works while raum is closed: merging is a choice per
-          stage below.
-        </p>
-
-        <div
-          class="doppel-lifecycle-rail"
-          role="tablist"
-          aria-label="Stages of your work"
-          onKeyDown={(event) => {
-            if (event.key === "ArrowRight") stepStage(1);
-            else if (event.key === "ArrowLeft") stepStage(-1);
-            else return;
-            event.preventDefault();
-            event.currentTarget.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
-          }}
-        >
-          <For each={DOPPEL_WORK_STAGES}>
-            {(key) => (
-              <button
-                type="button"
-                role="tab"
-                class="doppel-lifecycle-seg"
-                aria-selected={at() === key}
-                tabIndex={at() === key ? 0 : -1}
-                data-level={shownLevel(key) ?? undefined}
-                data-testid="doppel-lifecycle-stage"
-                onClick={() => setAt(key)}
-              >
-                <span class="doppel-lifecycle-bar" aria-hidden="true" />
-                <span class="doppel-lifecycle-name">{DOPPEL_STAGE_NAME[key]}</span>
-                <span class="doppel-lifecycle-level">
-                  {shownLevel(key) ? DOPPEL_LEVEL_NAME[shownLevel(key)!] : "Not set"}
-                </span>
-              </button>
-            )}
-          </For>
-        </div>
-
-        <div class="doppel-lifecycle-stage" role="tabpanel" aria-label={DOPPEL_STAGE_NAME[at()]}>
-          <div>
-            <h4 class="doppel-lifecycle-title">{DOPPEL_STAGE_NAME[at()]}</h4>
-            <p class="doppel-lifecycle-what">{stage().what}</p>
-            <div
-              class="doppel-lifecycle-levels"
-              role="radiogroup"
-              aria-label={`${DOPPEL_STAGE_NAME[at()]}: how much I do`}
-            >
-              <Index each={LEVELS.filter((l) => l.level in stage().see)}>
-                {(l) => (
-                  <button
-                    type="button"
-                    role="radio"
-                    class="doppel-lifecycle-choice"
-                    aria-checked={levelChecked(l().level)}
-                    data-level={l().level}
-                    data-testid="doppel-lifecycle-level"
-                    onClick={() => chooseLevel({ set: l().level })}
-                  >
-                    <span class="doppel-lifecycle-glyph" aria-hidden="true" />
-                    <span>
-                      <b>{DOPPEL_LEVEL_NAME[l().level]}</b>
-                      <span class="doppel-lifecycle-means">{l().means}</span>
-                    </span>
-                  </button>
-                )}
-              </Index>
-              <Show when={project()}>
+        <div class="doppel-setup-start">
+          <span class="doppel-setup-label" aria-hidden="true">
+            Start from
+          </span>
+          <div
+            class="doppel-setup-presets"
+            role="radiogroup"
+            aria-label="Start from"
+            data-testid="doppel-setup-presets"
+          >
+            <For each={DOPPEL_SETUP_PRESETS}>
+              {(p) => (
                 <button
                   type="button"
                   role="radio"
-                  class="doppel-lifecycle-choice"
-                  aria-checked={stageChoice() === "inherit"}
-                  data-level="inherit"
-                  data-testid="doppel-lifecycle-level"
-                  onClick={() => chooseLevel("inherit")}
+                  class="doppel-setup-preset"
+                  aria-checked={preset() === p.id}
+                  data-preset={p.id}
+                  data-testid="doppel-setup-preset"
+                  onClick={() => choosePreset(p.id)}
                 >
-                  <span class="doppel-lifecycle-glyph" aria-hidden="true" />
-                  <span>
-                    <b>Like every project</b>
-                    <span class="doppel-lifecycle-means">
-                      Follow every project's setting, now {everyLevel()}.
-                    </span>
-                  </span>
+                  {p.name}
+                  <Show when={p.id === DOPPEL_SETUP_SUGGESTED && firstSetup()}>
+                    <span class="doppel-setup-tag">Suggested</span>
+                  </Show>
                 </button>
-              </Show>
+              )}
+            </For>
+          </div>
+          <span class="doppel-setup-muted" data-testid="doppel-setup-preset-note">
+            {DOPPEL_SETUP_PRESETS.find((p) => p.id === preset())?.means ??
+              "Your own level for each stage."}
+          </span>
+        </div>
+
+        <div class="doppel-matrix" role="group" aria-label="Stages of your work">
+          <div class="doppel-matrix-head" data-project={project() ? "" : undefined}>
+            <span />
+            <div class="doppel-matrix-cols" aria-hidden="true">
+              <For each={LEVELS}>
+                {(l) => (
+                  <span title={l.means}>
+                    <b>{DOPPEL_LEVEL_NAME[l.level]}</b>
+                    {l.short}
+                  </span>
+                )}
+              </For>
             </div>
+            <Show when={project()}>
+              <span class="doppel-matrix-inherit-head" aria-hidden="true">
+                All projects
+              </span>
+            </Show>
+          </div>
+          <For each={DOPPEL_WORK_STAGES}>
+            {(key) => {
+              const shown = () => shownLevel(key);
+              const reached = () => LEVELS.findIndex((l) => l.level === shown());
+              const stops = () => LEVELS.filter((l) => l.level in STAGES[key].see).length;
+              const inherited = () => stageChoice(key) === "inherit";
+              return (
+                <div
+                  class="doppel-matrix-row"
+                  role="radiogroup"
+                  aria-label={DOPPEL_STAGE_NAME[key]}
+                  data-stage={key}
+                  data-level={shown() ?? undefined}
+                  data-current={at() === key ? "" : undefined}
+                  data-inherited={inherited() ? "" : undefined}
+                  data-project={project() ? "" : undefined}
+                  data-testid="doppel-lifecycle-stage"
+                >
+                  <button
+                    type="button"
+                    class="doppel-matrix-name"
+                    aria-pressed={at() === key}
+                    data-testid="doppel-lifecycle-name"
+                    onClick={() => setAt(key)}
+                  >
+                    <b>{DOPPEL_STAGE_NAME[key]}</b>
+                    <span>{STAGES[key].what}</span>
+                  </button>
+                  <div
+                    class="doppel-matrix-track"
+                    style={{ "--stops": stops(), "--at": Math.max(reached(), 0) }}
+                  >
+                    <For each={LEVELS}>
+                      {(l, i) => (
+                        <Show
+                          when={l.level in STAGES[key].see}
+                          fallback={
+                            <span
+                              class="doppel-matrix-none"
+                              title={`Never without you: ${STAGES[key].never}`}
+                              aria-hidden="true"
+                            />
+                          }
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            class="doppel-matrix-stop"
+                            aria-label={DOPPEL_LEVEL_NAME[l.level]}
+                            aria-checked={levelChecked(key, l.level)}
+                            title={l.means}
+                            data-level={l.level}
+                            data-reached={i() <= reached() ? "" : undefined}
+                            data-at={shown() === l.level ? "" : undefined}
+                            data-testid="doppel-lifecycle-level"
+                            onClick={() => {
+                              setAt(key);
+                              chooseLevel(key, { set: l.level });
+                            }}
+                          >
+                            <span class="doppel-matrix-dot" aria-hidden="true" />
+                          </button>
+                        </Show>
+                      )}
+                    </For>
+                  </div>
+                  <Show when={project()}>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="doppel-matrix-stop doppel-matrix-inherit"
+                      aria-label={`Like all projects, now ${everyLevel(key)}`}
+                      aria-checked={inherited()}
+                      title={`Like all projects, now ${everyLevel(key)}`}
+                      data-level="inherit"
+                      data-testid="doppel-lifecycle-level"
+                      onClick={() => {
+                        setAt(key);
+                        chooseLevel(key, "inherit");
+                      }}
+                    >
+                      <span class="doppel-matrix-dot" aria-hidden="true" />
+                    </button>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+
+        <div
+          class="doppel-matrix-detail"
+          role="group"
+          aria-label={`${DOPPEL_STAGE_NAME[at()]}: an example`}
+          data-testid="doppel-lifecycle-detail"
+        >
+          <div>
+            <h5>
+              {DOPPEL_STAGE_NAME[at()]} at {DOPPEL_LEVEL_NAME[levels()[at()]]}, for example
+            </h5>
+            <p class="doppel-bubble doppel-lifecycle-see" data-side="doppel" data-wide="">
+              {stage().see[levels()[at()]]}
+            </p>
+          </div>
+          <div>
+            <h5>Never without you</h5>
             <p class="doppel-lifecycle-never" data-testid="doppel-lifecycle-never">
-              <b>Never without you:</b> {stage().never}
+              {stage().never}
             </p>
             <Show when={grants()}>
               {(g) => (
@@ -735,12 +805,6 @@ export const DoppelLifecycleSetup: Component<{
               )}
             </Show>
           </div>
-          <div class="doppel-lifecycle-side">
-            <h5>What you would see</h5>
-            <p class="doppel-bubble doppel-lifecycle-see" data-side="doppel" data-wide="">
-              {stage().see[levels()[at()]]}
-            </p>
-          </div>
         </div>
 
         <GrantsPanel
@@ -752,16 +816,32 @@ export const DoppelLifecycleSetup: Component<{
           onChange={chooseGrant}
         />
 
+        <Show when={receipt()}>{(r) => <DoppelSetupSaved receipt={r()} />}</Show>
         <div class="doppel-lifecycle-foot">
-          <p>
-            Whatever the level, I never push to your main branch or force anything: what I merge
-            goes through a pull request whose checks passed, and all of it stays inside your budget.
-            Change it any time in the chat: “merge dependency updates”, “only tell me about
-            deploys”, or ask “what do you handle?”.
+          <p class="doppel-setup-muted" data-testid="doppel-setup-background">
+            I work only while raum is open, and never push to your default branch.
           </p>
-          <Show when={receipt()}>{(r) => <DoppelSetupSaved receipt={r()} />}</Show>
           <div class="doppel-lifecycle-actions">
-            <Show when={props.onCancel}>
+            <Show when={dirty() && !enabling()}>
+              <span class="doppel-setup-muted" data-testid="doppel-setup-dirty">
+                Unsaved changes
+              </span>
+            </Show>
+            <Show
+              when={props.onCancel}
+              fallback={
+                <Show when={dirty()}>
+                  <button
+                    type="button"
+                    class="doppel-lifecycle-next"
+                    onClick={discard}
+                    data-testid="doppel-setup-discard"
+                  >
+                    Discard
+                  </button>
+                </Show>
+              }
+            >
               <button
                 type="button"
                 class="doppel-lifecycle-next"
@@ -771,27 +851,17 @@ export const DoppelLifecycleSetup: Component<{
                 Cancel
               </button>
             </Show>
-            <Show when={at() !== "maintain"}>
-              <button
-                type="button"
-                class="doppel-lifecycle-next"
-                onClick={() => stepStage(1)}
-                data-testid="doppel-lifecycle-next"
-              >
-                Next: {DOPPEL_STAGE_NAME[DOPPEL_WORK_STAGES[DOPPEL_WORK_STAGES.indexOf(at()) + 1]!]}
-              </button>
-            </Show>
             <button
               type="button"
               ref={(el) => {
                 reviewButton = el;
               }}
               class="doppel-lifecycle-save"
-              disabled={!context()}
+              disabled={!context() || !dirty()}
               onClick={toReview}
               data-testid="doppel-lifecycle-review"
             >
-              Review
+              {enabling() ? "Review and switch on" : "Review and save"}
             </button>
           </div>
         </div>
@@ -812,7 +882,7 @@ export const DoppelLifecycleSetup: Component<{
             tabIndex={-1}
             class="doppel-lifecycle-title"
           >
-            Before anything changes
+            {enabling() ? "Switch doppel on?" : "Save these changes?"}
           </h4>
           <Show when={stale()}>
             <p class="doppel-setup-warn" role="alert" data-testid="doppel-setup-stale">
@@ -878,10 +948,10 @@ export const DoppelLifecycleSetup: Component<{
               {applying()
                 ? "Saving…"
                 : review()?.unchanged
-                  ? "Keep these"
+                  ? "Keep as it is"
                   : doppelSwitchesOn(review()?.changes ?? [])
-                    ? "Switch on with these"
-                    : "Use these"}
+                    ? "Switch on doppel"
+                    : "Save"}
             </button>
           </div>
         </section>
@@ -919,6 +989,9 @@ const fieldKey = (f: DoppelField): string => (f.kind === "stage" ? `stage:${f.st
 
 // ── The grants beside the levels ───────────────────────────────────────────
 
+/** The dropdown's value for following every project's setting. */
+const INHERIT = "inherit";
+
 const AUTONOMY_OPTIONS = (["auto", "ask", "off"] as const).map((v) => ({
   value: v,
   label: DOPPEL_AUTONOMY_WORD[v],
@@ -943,13 +1016,12 @@ const GrantsPanel: Component<{
   const presetName = () =>
     DOPPEL_SETUP_PRESETS.find((p) => p.id === props.choices.preset)?.name ?? "This starting point";
   return (
-    <fieldset class="doppel-setup-grants" data-testid="doppel-setup-grants">
-      <legend class="doppel-lifecycle-title">What else I may do on my own</legend>
-      <p class="doppel-setup-muted">
-        Each is its own choice. A stage level never changes one; it only holds it back. A starting
-        point proposes investigations and fixes on my own only the first time, and never gives back
-        one you took back.
-      </p>
+    <section
+      class="doppel-setup-grants"
+      aria-label="What I may start on my own"
+      data-testid="doppel-setup-grants"
+    >
+      <h4 class="doppel-setup-heading">What I may start on my own</h4>
       <Show
         when={props.context}
         fallback={
@@ -1004,42 +1076,32 @@ const GrantsPanel: Component<{
               {row("fix", AUTONOMY_OPTIONS, {
                 note: (
                   <Show when={!ctx().isolatedWorker}>
-                    <p class="doppel-setup-muted" data-testid="doppel-setup-no-worker">
-                      No installed agent can run a fix that cannot push, so the fixes I would start
-                      on my own wait until one is installed. A fix you click still runs.
-                    </p>
+                    <span data-testid="doppel-setup-no-worker">
+                      Waits until an agent that can run a fix without pushing is installed.{" "}
+                    </span>
                   </Show>
                 ),
               })}
               {row("observe", AUTONOMY_OPTIONS)}
               {row("researchWeb", WEB_OPTIONS, {
-                note: (
-                  <p class="doppel-setup-muted">
-                    Its report then counts as outside text: no fix starts from it on its own.
-                  </p>
-                ),
+                note: <span>No fix starts on its own from a report that used the web. </span>,
               })}
               {row("autoMergeDependabot", MERGE_OPTIONS, {
                 disabled: !props.maintainMerges,
                 note: (
-                  <p class="doppel-setup-muted" data-testid="doppel-setup-merge-disclosure">
-                    <Show when={!props.maintainMerges}>Only where Maintain is Merge it. </Show>
-                    Where I merge updates, I merge two or more together in one pull request, comment
-                    “@dependabot rebase” on one that has conflicted for two hours, and re-run its
-                    failed GitHub Actions jobs once. Never a major upgrade, at most ten merges a
-                    project a day, none while CI on your default branch fails.
-                  </p>
+                  <span data-testid="doppel-setup-merge-disclosure">
+                    <Show when={props.maintainMerges} fallback="Set Maintain to Merge it first.">
+                      Merged together in one pull request once green. I may comment “@dependabot
+                      rebase” and re-run failed jobs once. Never a major upgrade.
+                    </Show>
+                  </span>
                 ),
               })}
-              <p class="doppel-setup-muted" data-testid="doppel-setup-background">
-                While raum is closed: nothing. I work only while raum is open; watching while it is
-                closed is not part of this version.
-              </p>
             </>
           );
         }}
       </Show>
-    </fieldset>
+    </section>
   );
 };
 
@@ -1059,69 +1121,54 @@ const GrantChoice: Component<{
   note?: JSX.Element;
   onChange: (to: DoppelChoice<unknown>) => void;
 }> = (props) => {
-  const name = createUniqueId();
   const noteId = createUniqueId();
-  const isSet = (value: unknown) => props.choice !== "inherit" && props.choice.set === value;
+  /** The options as the dropdown's: values by their words. */
+  const options = (): SelectOption<string>[] => [
+    ...props.options.map((o) => ({ value: String(o.value), label: o.label })),
+    ...(props.every === null ? [] : [{ value: INHERIT, label: `All projects: ${props.every}` }]),
+  ];
+  const value = () => (props.choice === "inherit" ? INHERIT : String(props.choice.set));
   return (
-    <fieldset
+    <div
       class="doppel-setup-choice"
-      disabled={props.disabled}
-      aria-describedby={noteId}
+      role="group"
+      aria-label={DOPPEL_GRANT_LABEL[props.grant]}
+      aria-disabled={props.disabled ? "true" : undefined}
       data-testid="doppel-setup-grant"
       data-grant={props.grant}
       data-changed={props.changed ? "" : undefined}
     >
-      <legend>{DOPPEL_GRANT_LABEL[props.grant]}</legend>
-      <div class="doppel-setup-options">
-        <For each={props.options}>
-          {(o) => (
-            <label class="doppel-setup-option">
-              <input
-                type="radio"
-                name={name}
-                value={String(o.value)}
-                checked={isSet(o.value)}
-                onChange={() => props.onChange({ set: o.value })}
-              />
-              {o.label}
-            </label>
-          )}
-        </For>
-        <Show when={props.every}>
-          {(every) => (
-            <label class="doppel-setup-option">
-              <input
-                type="radio"
-                name={name}
-                value="inherit"
-                checked={props.choice === "inherit"}
-                onChange={() => props.onChange("inherit")}
-              />
-              Like every project ({every()})
-            </label>
-          )}
-        </Show>
-      </div>
-      <div id={noteId}>
-        <Show when={props.raised}>
-          {(preset) => (
-            <p class="doppel-setup-muted" data-testid="doppel-setup-raised">
-              Proposed by {preset()}: it needs this to do what it says. Choose otherwise if you
-              want.
-            </p>
-          )}
-        </Show>
-        <Show when={props.kept}>
-          {(preset) => (
-            <p class="doppel-setup-note" data-testid="doppel-setup-kept">
-              {preset()} would do this on my own, but it stays as you set it. Choose “On my own”
-              here if you want that.
-            </p>
-          )}
-        </Show>
-        {props.note}
-      </div>
-    </fieldset>
+      <span class="doppel-setup-choice-text">
+        <span class="doppel-setup-choice-label">{DOPPEL_GRANT_LABEL[props.grant]}</span>
+        <span id={noteId} class="doppel-setup-muted">
+          <Show when={props.raised}>
+            {(preset) => <span data-testid="doppel-setup-raised">{preset()} needs this. </span>}
+          </Show>
+          <Show when={props.kept}>
+            {(preset) => (
+              <span data-testid="doppel-setup-kept">
+                Stays as you set it; {preset()} would do it on its own.{" "}
+              </span>
+            )}
+          </Show>
+          {props.note}
+        </span>
+      </span>
+      <Select
+        aria-label={DOPPEL_GRANT_LABEL[props.grant]}
+        class="w-56 shrink-0"
+        options={options()}
+        value={value()}
+        disabled={props.disabled}
+        onChange={(picked) =>
+          props.onChange(
+            picked === INHERIT
+              ? "inherit"
+              : { set: props.options.find((o) => String(o.value) === picked)!.value },
+          )
+        }
+      />
+    </div>
   );
 };
 
@@ -1264,62 +1311,6 @@ const ReviewBody: Component<{
         </div>
       </Show>
 
-      <div data-testid="doppel-review-example">
-        <h5>For example</h5>
-        <p>
-          <b>I would finish:</b>{" "}
-          {example().finishes ?? "Nothing on my own: I tell you what I find."}
-        </p>
-        <p>
-          <b>I would ask:</b> {example().asks}
-        </p>
-      </div>
-
-      <div>
-        <h5>Where it applies</h5>
-        <Show
-          when={props.review.projects.length > 0}
-          fallback={
-            <p class="doppel-setup-muted" data-testid="doppel-review-no-projects">
-              No projects yet. These become the settings of every project you add.
-            </p>
-          }
-        >
-          <For each={props.review.projects}>
-            {(p, i) => <ProjectReview project={p} open={i() === 0 || p.widened.length > 0} />}
-          </For>
-        </Show>
-      </div>
-
-      <Show when={props.context}>
-        {(ctx) => (
-          <div>
-            <h5>Who does the work</h5>
-            <ul class="doppel-setup-list">
-              <For each={ctx().roles}>
-                {(role) => (
-                  <li data-testid="doppel-review-role" data-role={role.role}>
-                    <b>{DOPPEL_SETUP_ROLE_WORD[role.role]}:</b>{" "}
-                    {role.harness === null
-                      ? role.role === "fix"
-                        ? "no installed agent can run a fix that cannot push, so I start none on my own"
-                        : "no installed agent can"
-                      : `${kindDisplayLabel(role.harness)}${role.model ? ` (${role.model})` : ""}`}
-                    <Show when={role.fallback}>
-                      <span class="doppel-setup-tag">fallback</span>
-                      <span class="doppel-setup-muted">
-                        {" "}
-                        The agent investigations run on cannot run a fix that cannot push.
-                      </span>
-                    </Show>
-                  </li>
-                )}
-              </For>
-            </ul>
-          </div>
-        )}
-      </Show>
-
       <CostReview
         context={props.context}
         budget={props.budget}
@@ -1327,6 +1318,65 @@ const ReviewBody: Component<{
         busy={props.busy}
         onBudget={props.onBudget}
       />
+
+      <details class="doppel-setup-more" data-testid="doppel-review-more">
+        <summary>What it means in each project</summary>
+        <div data-testid="doppel-review-example">
+          <h5>For example</h5>
+          <p>
+            <b>I would finish:</b>{" "}
+            {example().finishes ?? "Nothing on my own: I tell you what I find."}
+          </p>
+          <p>
+            <b>I would ask:</b> {example().asks}
+          </p>
+        </div>
+
+        <div>
+          <h5>Where it applies</h5>
+          <Show
+            when={props.review.projects.length > 0}
+            fallback={
+              <p class="doppel-setup-muted" data-testid="doppel-review-no-projects">
+                No projects yet. These become the settings of every project you add.
+              </p>
+            }
+          >
+            <For each={props.review.projects}>
+              {(p, i) => <ProjectReview project={p} open={i() === 0 || p.widened.length > 0} />}
+            </For>
+          </Show>
+        </div>
+
+        <Show when={props.context}>
+          {(ctx) => (
+            <div>
+              <h5>Who does the work</h5>
+              <ul class="doppel-setup-list">
+                <For each={ctx().roles}>
+                  {(role) => (
+                    <li data-testid="doppel-review-role" data-role={role.role}>
+                      <b>{DOPPEL_SETUP_ROLE_WORD[role.role]}:</b>{" "}
+                      {role.harness === null
+                        ? role.role === "fix"
+                          ? "no installed agent can run a fix that cannot push, so I start none on my own"
+                          : "no installed agent can"
+                        : `${kindDisplayLabel(role.harness)}${role.model ? ` (${role.model})` : ""}`}
+                      <Show when={role.fallback}>
+                        <span class="doppel-setup-tag">fallback</span>
+                        <span class="doppel-setup-muted">
+                          {" "}
+                          The agent investigations run on cannot run a fix that cannot push.
+                        </span>
+                      </Show>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </div>
+          )}
+        </Show>
+      </details>
     </div>
   );
 };
