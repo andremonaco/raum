@@ -19,8 +19,8 @@
  *     once per return, when something was raised or handled meanwhile; a
  *     return to nothing new says nothing. It stays in the chat,
  *   • the first look: a project doppel has never looked at gets one as soon
- *     as it is the active project, and its result arrives as a toast with
- *     the face reacting, instead of a list appearing in silence.
+ *     as it is the active project, and what it found arrives as a toast
+ *     with the face reacting; a look that found nothing says nothing.
  *
  * The face and its space are `doppel.tsx`, the chat `doppel-chat.tsx`.
  */
@@ -58,7 +58,6 @@ import {
   doppelInbox,
   doppelNeedsFirstLook,
   doppelReact,
-  doppelReceipt,
   doppelSnapshot,
   doppelStage,
   doppelToastPick,
@@ -248,8 +247,8 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
   );
 };
 
-/** A project's first look, arriving: what it found with its one action, or
- *  what "nothing" covers. Exported for tests. */
+/** A project's first look, arriving: what it found, with the most pressing
+ *  card and its one action. Exported for tests. */
 export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> = (props) => {
   const view = () => doppelView(props.slug);
   const project = () => projectBySlug().get(props.slug);
@@ -262,10 +261,6 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
     const t = top();
     return t ? doppelLiveAction(props.slug, t.item.id) : null;
   };
-  const receipt = () => {
-    const v = view();
-    return doppelReceipt(v ? [v] : [], Date.now(), nameOf);
-  };
   const found = () => open().length;
   const openInbox = () => {
     openDoppelInbox({ about: { project: props.slug } });
@@ -277,27 +272,12 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
       data-testid="doppel-first-look"
       onMouseDown={(e) => e.preventDefault()}
     >
-      <DoppelFigure
-        class="size-8 shrink-0 text-foreground"
-        depth={2}
-        mood="idle"
-        greet={untrack(found) > 0 ? "perk" : "cheer"}
-      />
+      <DoppelFigure class="size-8 shrink-0 text-foreground" depth={2} mood="idle" greet="perk" />
       <div class="flex min-w-0 flex-1 flex-col gap-1 text-[11.5px] leading-snug">
         <span class="text-[12.5px] font-medium text-foreground">
           doppel had a first look at {project()?.name ?? "this project"}
         </span>
-        <Show
-          when={top()}
-          fallback={
-            <span class="text-foreground-subtle" data-testid="doppel-first-look-text">
-              Nothing needs you right now. {receipt().line}.
-              <Show when={receipt().blind}>
-                {(line) => <span class="block text-muted-foreground">{line()}</span>}
-              </Show>
-            </span>
-          }
-        >
+        <Show when={top()}>
           {(t) => (
             <>
               <span class="text-foreground-subtle" data-testid="doppel-first-look-text">
@@ -540,8 +520,9 @@ export const DoppelRoot: Component = () => {
     await idle(slug);
     if (disposed) return;
     const view = doppelView(slug);
-    if (!view?.enabled) return;
-    doppelReact(view.items.some((i) => i.status === "open") ? "perk" : "cheer");
+    // Nothing found is nothing to say: no toast, no reaction.
+    if (!view?.enabled || !doppelTopCard([view], slug)) return;
+    doppelReact("perk");
     if (doppelInbox().open) return;
     toast(() => <DoppelFirstLookToast slug={slug} toastId={TOAST_ID} />, {
       id: TOAST_ID,

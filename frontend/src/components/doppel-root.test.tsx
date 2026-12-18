@@ -32,13 +32,7 @@ vi.mock("solid-sonner", () => ({
   }),
 }));
 
-import {
-  DoppelBriefingToast,
-  DoppelFirstLookToast,
-  DoppelFixToast,
-  DoppelRoot,
-  DoppelToast,
-} from "./doppel-root";
+import { DoppelBriefingToast, DoppelFixToast, DoppelRoot, DoppelToast } from "./doppel-root";
 import {
   DOPPEL_AWAY_MS,
   type DoppelBriefing,
@@ -580,6 +574,7 @@ describe("<DoppelRoot> first look", () => {
   });
 
   it("waits for a look that was already running before presenting it", async () => {
+    const found = item({ kind: "risk", watch: "ci", title: "CI is red on main" });
     localStorage.clear();
     __resetDoppelForTests();
     invoke.mockImplementation(async (cmd: unknown) => {
@@ -592,12 +587,29 @@ describe("<DoppelRoot> first look", () => {
     await waitFor(() => expect(called("doppel_run_now")).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 50));
     expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(false);
-    __setDoppelViewForTests(view({ running: false, checkedAtMs: { ci: Date.now() } }));
+    __setDoppelViewForTests(view({ running: false, items: [found] }));
     await waitFor(
       () => expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(true),
       { timeout: 3000 },
     );
-    expect(doppelReaction()?.kind).toBe("cheer");
+    expect(doppelReaction()?.kind).toBe("perk");
+  });
+
+  it("says nothing when the first look found nothing", async () => {
+    localStorage.clear();
+    __resetDoppelForTests();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_run_now") {
+        __setDoppelViewForTests(view({ checkedAtMs: { ci: Date.now() } }));
+      }
+      return null;
+    });
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    await waitFor(() => expect(called("doppel_run_now")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(false);
+    expect(doppelReaction()).toBeNull();
   });
 
   it("only looks at the active project, and not while doppel is off or paused", async () => {
@@ -608,15 +620,6 @@ describe("<DoppelRoot> first look", () => {
     render(() => <DoppelRoot />);
     await new Promise((r) => setTimeout(r, 0));
     expect(called("doppel_run_now")).toHaveLength(0);
-  });
-
-  it("says what nothing covers when the first look found nothing", () => {
-    __setDoppelViewForTests(view({ checkedAtMs: { ci: Date.now() } }));
-    render(() => <DoppelFirstLookToast slug="p" toastId="t" />);
-    expect(screen.getByTestId("doppel-first-look-text").textContent).toContain(
-      "Nothing needs you right now. All clear · checked CI just now.",
-    );
-    expect(screen.queryByTestId("doppel-first-look-primary")).toBeNull();
   });
 });
 

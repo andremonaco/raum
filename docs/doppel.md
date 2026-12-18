@@ -248,9 +248,9 @@ briefing stays in the chat as a message.
 
 **The first look.** When a project doppel has never looked at becomes the
 active one, doppel takes a first look at once instead of waiting for a
-heartbeat, and its result arrives under the face: what it found that nobody
-is handling, with the most pressing card and its action, or what "nothing"
-covers.
+heartbeat, and what it found that nobody is handling arrives under the
+face, with the most pressing card and its action. A first look that found
+nothing says nothing.
 
 A **toast** appears while the chat is closed only for what deserves it: a
 risk, a card in the review, ship or operate stage, a reply to something you
